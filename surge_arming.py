@@ -74,79 +74,85 @@ def _r(x, nd=2):
     return None if x is None or (isinstance(x, float) and not math.isfinite(x)) else round(float(x), nd)
 
 
-def criteria(b, j: int, rs_hist=None, sector_rank=None, regime_state=None) -> tuple[dict, dict]:
-    """(bools, values). A criterion whose inputs do not exist is False and listed in values['unknown'], never silently true."""
-    ok = {k: False for k in CRITERIA}
-    val: dict = {"unknown": []}
+def measure(b, j: int, rs_hist=None, sector_rank=None, regime_state=None) -> dict:
+    """The raw quantities behind the eight criteria, before any threshold. None where an input does not exist (named in `unknown`). The forward-returns study measures once with this and then
+    applies different thresholds to the same numbers (criteria_from), so the study and the live report cannot drift apart."""
+    m = {"distance_to_pivot_pct": None, "atr_pct_rank": None, "atr_contraction_pct_15d": None, "volume_ratio": None, "swing_lows": [], "lows_rising": None, "ma_alignment": None,
+         "rs_percentile": None, "rs_at_high": None, "close_range_pct": None, "sector_rank": sector_rank, "regime_state": regime_state, "unknown": []}
     c = float(b.c[j])
     h52 = float(b.high52[j]) if not np.isnan(b.high52[j]) else float("nan")
-    # 1. proximity
     if math.isfinite(h52) and h52 > 0:
-        dist = (h52 / c - 1.0) * 100.0
-        val["distance_to_pivot_pct"] = _r(dist)
-        ok["pivot_proximity"] = bool(0.0 < dist <= PROX_PCT)
+        m["distance_to_pivot_pct"] = _r((h52 / c - 1.0) * 100.0)
     else:
-        val["unknown"].append("pivot_proximity")
-    # 2. ATR contraction
+        m["unknown"].append("pivot_proximity")
     lo = j - ATR_LOOK + 1
     if lo >= 0 and not np.isnan(b.atr_pct[lo:j + 1]).any():
         w = b.atr_pct[lo:j + 1]
-        pctl = 100.0 * float((w <= w[-1]).sum()) / len(w)
-        val["atr_pct_rank"] = _r(pctl, 0)
-        ok["atr_contraction"] = bool(pctl <= ATR_PCTL_MAX)
+        m["atr_pct_rank"] = _r(100.0 * float((w <= w[-1]).sum()) / len(w), 0)
         if j >= 15 and b.atr14[j - 15] > 0:
-            val["atr_contraction_pct_15d"] = _r(100.0 * (1.0 - float(b.atr14[j]) / float(b.atr14[j - 15])), 0)
+            m["atr_contraction_pct_15d"] = _r(100.0 * (1.0 - float(b.atr14[j]) / float(b.atr14[j - 15])), 0)
     else:
-        val["unknown"].append("atr_contraction")
-    # 3. volume dry-up
+        m["unknown"].append("atr_contraction")
     if j >= VOL_SLOW - 1:
         slow = float(np.mean(b.v[j - VOL_SLOW + 1:j + 1]))
         if slow > 0:
-            ratio = float(np.mean(b.v[j - VOL_FAST + 1:j + 1])) / slow
-            val["volume_ratio"] = _r(ratio)
-            ok["volume_dryup"] = bool(ratio < VOL_DRY)
+            m["volume_ratio"] = _r(float(np.mean(b.v[j - VOL_FAST + 1:j + 1])) / slow)
         else:
-            val["unknown"].append("volume_dryup")
+            m["unknown"].append("volume_dryup")
     else:
-        val["unknown"].append("volume_dryup")
-    # 4. higher lows
+        m["unknown"].append("volume_dryup")
     idx = b.pivots_before("low", SWING_K, j, max(0, j - LOWS_LOOK))
+    m["swing_lows"] = [_r(float(b.l[i])) for i in idx[-LOWS_N:]] if len(idx) >= LOWS_N else [_r(float(b.l[i])) for i in idx]
     if len(idx) >= LOWS_N:
         lows = [float(b.l[i]) for i in idx[-LOWS_N:]]
-        val["swing_lows"] = [_r(x) for x in lows]
-        ok["higher_lows"] = bool(all(lows[k] > lows[k - 1] for k in range(1, len(lows))))
-    else:
-        val["swing_lows"] = [_r(float(b.l[i])) for i in idx]
-    # 5. moving averages
+        m["lows_rising"] = bool(all(lows[k] > lows[k - 1] for k in range(1, len(lows))))
     if j >= 200 and not any(np.isnan(x) for x in (b.sma50[j], b.sma200[j])):
-        ok["ma_alignment"] = bool(c > b.sma50[j] > b.sma200[j] and b.sma50_up[j] and b.sma200_up[j])
+        m["ma_alignment"] = bool(c > b.sma50[j] > b.sma200[j] and b.sma50_up[j] and b.sma200_up[j])
     else:
-        val["unknown"].append("ma_alignment")
-    # 6. relative strength at its window high (percentile rank)
+        m["unknown"].append("ma_alignment")
     if rs_hist is not None:
         x = np.asarray(rs_hist, float)[-(RS_WINDOW + 1):]
         if np.isfinite(x).sum() >= RS_WINDOW // 2 and np.isfinite(x[-1]):
-            val["rs_percentile"] = _r(float(x[-1]), 0)
-            ok["rs_leading"] = bool(x[-1] >= np.nanmax(x))
+            m["rs_percentile"] = _r(float(x[-1]), 0)
+            m["rs_at_high"] = bool(x[-1] >= np.nanmax(x))
         else:
-            val["unknown"].append("rs_leading")
+            m["unknown"].append("rs_leading")
     else:
-        val["unknown"].append("rs_leading")
-    # 7. tight closes
+        m["unknown"].append("rs_leading")
     if j >= CLOSES_N - 1:
         w = b.c[j - CLOSES_N + 1:j + 1]
-        rng = 100.0 * (float(w.max()) / float(w.min()) - 1.0)
-        val["close_range_pct"] = _r(rng)
-        ok["tight_closes"] = bool(rng <= TIGHT_PCT)
-    # 8. sector (and, if switched on, regime)
-    val["sector_rank"] = sector_rank
-    val["regime_state"] = regime_state
+        m["close_range_pct"] = _r(100.0 * (float(w.max()) / float(w.min()) - 1.0))
     if sector_rank is None:
-        val["unknown"].append("sector_regime")
-    else:
-        sector_ok = int(sector_rank) <= SECTOR_TOP
-        regime_ok = not (REGIME_BLOCKS and regime_state == "risk_off")
-        ok["sector_regime"] = bool(sector_ok and regime_ok)
+        m["unknown"].append("sector_regime")
+    return m
+
+
+def criteria_from(m: dict, prox=None, atr_max=None, vol_dry=None, tight=None, sector_top=None, regime_blocks=None) -> dict:
+    """The eight booleans from a measurement. Thresholds default to the module's (the live ones); the study passes others. A missing quantity is False, never silently True."""
+    prox = PROX_PCT if prox is None else prox
+    atr_max = ATR_PCTL_MAX if atr_max is None else atr_max
+    vol_dry = VOL_DRY if vol_dry is None else vol_dry
+    tight = TIGHT_PCT if tight is None else tight
+    sector_top = SECTOR_TOP if sector_top is None else sector_top
+    regime_blocks = REGIME_BLOCKS if regime_blocks is None else regime_blocks
+    d, a, v, t = m["distance_to_pivot_pct"], m["atr_pct_rank"], m["volume_ratio"], m["close_range_pct"]
+    sec = m["sector_rank"]
+    return {"pivot_proximity": bool(d is not None and 0.0 < d <= prox),
+            "atr_contraction": bool(a is not None and a <= atr_max),
+            "volume_dryup": bool(v is not None and v < vol_dry),
+            "higher_lows": bool(m["lows_rising"]),
+            "ma_alignment": bool(m["ma_alignment"]),
+            "rs_leading": bool(m["rs_at_high"]),
+            "tight_closes": bool(t is not None and t <= tight),
+            "sector_regime": bool(sec is not None and int(sec) <= sector_top and not (regime_blocks and m["regime_state"] == "risk_off"))}
+
+
+def criteria(b, j: int, rs_hist=None, sector_rank=None, regime_state=None) -> tuple[dict, dict]:
+    """(bools, values). A criterion whose inputs do not exist is False and listed in values['unknown'], never silently true."""
+    m = measure(b, j, rs_hist, sector_rank, regime_state)
+    ok = criteria_from(m)
+    val = {k: m[k] for k in ("distance_to_pivot_pct", "atr_pct_rank", "atr_contraction_pct_15d", "volume_ratio", "rs_percentile", "close_range_pct") if m[k] is not None}
+    val.update(swing_lows=m["swing_lows"], sector_rank=m["sector_rank"], regime_state=m["regime_state"], unknown=m["unknown"])
     return ok, val
 
 
