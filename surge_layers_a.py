@@ -438,3 +438,199 @@ def layer_accumulation(ctx, sym, i, horizon) -> LayerResult:
     return LayerResult("accumulation", score=float(score), reason=f"obv drift {drift if drift is None else round(drift, 3)}, price {'flat' if flat else 'moving'}, coverage {cov:.0%}", missing=miss,
                        detail={"parts": {k: round(v, 1) for k, v in parts.items()}, "coverage": round(cov, 3), "price_flat": flat, "obv_drift": None if drift is None else round(drift, 4),
                                "volume_ratio": None if d is None else round(d[0], 3), "spring_age": age, "higher_lows": hl, "delivery_sign": ACC_DELIV_SIGN})
+
+
+# ---------------------------------------------------------------- layer 7: smart money
+SM_W = {"deliv_spikes": 40, "promoter": 30, "dii": 30}        # hand-set; block deals have no feed (named as a gap every time)
+SM_DELIV_SIGN = int(os.environ.get("SURGE_SM_DELIV_SIGN", "1"))
+SM_SPIKE_Z = float(os.environ.get("SURGE_SM_SPIKE_Z", "1.5"))
+SM_WIN = int(os.environ.get("SURGE_SM_WIN", "60"))
+
+
+def _deliv_spikes(ctx, sym, j):
+    """(spikes on up days, spikes on down days) over the last 60 sessions known at bar j. A spike = delivery % at least 1.5 standard deviations above its own prior-60-session mean."""
+    b = ctx.bars(sym)
+    lag = int(os.environ.get("SURGE_DELIVERY_LAG", "1"))
+    dv = ctx.deliv(sym, 0)
+    if b is None or dv is None:
+        return None
+    end = j - lag                                         # the newest session whose delivery is known at the close of j
+    if end < SM_WIN + 60:
+        return None
+    up = dn = 0
+    seen = 0
+    for k in range(end - SM_WIN + 1, end + 1):
+        x = dv[k]
+        hist = dv[k - 60:k]
+        hist = hist[~np.isnan(hist)]
+        if np.isnan(x) or len(hist) < 30:
+            continue
+        seen += 1
+        sd = float(hist.std())
+        if sd <= 0 or (x - float(hist.mean())) / sd < SM_SPIKE_Z:
+            continue
+        if b.c[k] > b.c[k - 1]:
+            up += 1
+        elif b.c[k] < b.c[k - 1]:
+            dn += 1
+    return (up, dn) if seen >= 20 else None
+
+
+def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
+    """Footprints of informed buyers: delivery spikes on up days (net of those on down days), promoter holding rising over two quarters, and institutional (DII) holding rising.
+    DII is a weaker stand-in for mutual funds (the database holds the DII total only); block deals are not in any feed, so they are named as a gap, not guessed."""
+    d = ctx.day(i)
+    parts, miss, det = {}, ["block_deals"], {}
+    b, j = ctx.bars(sym), ctx.bi(sym, i)
+    sp = _deliv_spikes(ctx, sym, j) if (b is not None and j is not None) else None
+    if sp is None:
+        miss.append("sm_delivery")
+    else:
+        net = sp[0] - sp[1]
+        s = _ramp(net, -2.0, 4.0)
+        parts["deliv_spikes"] = s if SM_DELIV_SIGN >= 0 else 100.0 - s
+        det["spikes_up"], det["spikes_down"] = sp
+    sh = ctx.share.get(sym)
+    rows = sh.upto(d) if sh is not None else []
+    prom = [r["promoter_pct"] for r in rows if _isnum(r.get("promoter_pct"))]
+    if len(prom) >= 3:
+        det["promoter_change_pp"] = round(prom[-1] - prom[-3], 2)
+        parts["promoter"] = _ramp(prom[-1] - prom[-3], -1.0, 2.0)
+    else:
+        miss.append("sm_promoter")
+    dii = [r["dii_pct"] for r in rows if _isnum(r.get("dii_pct"))]
+    if len(dii) >= 3:
+        det["dii_change_pp"] = round(dii[-1] - dii[-3], 2)
+        parts["dii"] = _ramp(dii[-1] - dii[-3], -1.0, 3.0)
+    else:
+        miss.append("sm_dii")
+    w = {k: SM_W[k] for k in parts if SM_W[k] > 0}
+    if not w:
+        return LayerResult("smart_money", reason="no smart-money input (block deals: no feed)", missing=miss, detail=det)
+    cov = sum(w.values()) / sum(SM_W.values())
+    score = sum(w[k] * parts[k] for k in w) / sum(w.values())
+    det.update({"parts": {k: round(v, 1) for k, v in parts.items()}, "coverage": round(cov, 3), "delivery_sign": SM_DELIV_SIGN, "dii_is_mf_proxy": True})
+    return LayerResult("smart_money", score=float(score), reason=f"coverage {cov:.0%}; block deals not available", missing=miss, detail=det)
+
+
+# ---------------------------------------------------------------- layer 8: stage analysis (Weinstein)
+STAGE_SCORE = {                                           # stage -> score by horizon; hand-set. Near and medium take Stage 2 only; long also accepts a late Stage 1 base.
+    "near":   {1: 30.0, 2: 80.0, 3: 20.0, 4: 0.0},
+    "medium": {1: 30.0, 2: 80.0, 3: 20.0, 4: 0.0},
+    "long":   {1: 55.0, 2: 80.0, 3: 20.0, 4: 0.0},
+}
+STAGE_EARLY_BONUS = float(os.environ.get("SURGE_STAGE_EARLY_BONUS", "20"))
+STAGE_EARLY_BARS = int(os.environ.get("SURGE_STAGE_EARLY_BARS", "40"))
+STAGE_SLOPE = float(os.environ.get("SURGE_STAGE_SLOPE", "0.005"))       # 30-week average moving more than 0.5% over 20 sessions counts as up / down
+
+
+def stage_of(b, j) -> tuple[int | None, dict]:
+    """Weinstein stage on bar j from the 30-week (150-day) average: 2 = price above a rising average; 4 = a falling average; 3 / 1 = a flat average (or price below a rising
+    one) after the average rose / did not rise over the previous 100 sessions (a top / a base)."""
+    m = b.sma150
+    if j < 250 or np.isnan(m[j]) or np.isnan(m[j - 20]) or np.isnan(m[j - 100]) or m[j - 20] <= 0 or m[j - 100] <= 0:
+        return None, {}
+    slope = float(m[j] / m[j - 20] - 1.0)
+    trend100 = float(m[j] / m[j - 100] - 1.0)
+    above = bool(b.c[j] > m[j])
+    if slope > STAGE_SLOPE and above:
+        st = 2
+    elif slope < -STAGE_SLOPE:
+        st = 4                                                  # a falling average is a downtrend even when price pops above it
+    elif trend100 > 0.03:
+        st = 3
+    else:
+        st = 1
+    return st, {"slope": round(slope, 4), "above_30w": above, "avg_trend_100": round(trend100, 4)}
+
+
+def _early_stage2(b, j) -> tuple[bool, bool]:
+    """(crossed into Stage 2 within the last 40 bars, on volume). The cross = the last bar at or below the 30-week average inside the window, and the average now rising."""
+    m = b.sma150
+    below = [k for k in range(j - STAGE_EARLY_BARS, j + 1) if not np.isnan(m[k]) and b.c[k] <= m[k]]
+    if not below:
+        return False, False
+    k0 = below[-1]
+    if k0 >= j:
+        return False, False
+    rv = b.relvol[k0 + 1:min(k0 + 8, j) + 1]
+    vol_ok = bool(len(rv) and not np.isnan(rv).all() and np.nanmax(rv) >= 1.5)
+    return True, vol_ok
+
+
+def layer_stage(ctx, sym, i, horizon) -> LayerResult:
+    """Weinstein stage from the 30-week average. Near and medium horizons take Stage 2 only (stage 1/3/4 score low); long also accepts a Stage 1 base. A stock that moved
+    into Stage 2 in the last 40 sessions earns the early-Stage-2 bonus (+20, and the breakout volume is noted)."""
+    b, j = ctx.bars(sym), ctx.bi(sym, i)
+    if b is None or j is None:
+        return LayerResult("stage", reason="no price history", missing=["history"])
+    st, det = stage_of(b, j)
+    if st is None:
+        return LayerResult("stage", reason="needs 250 bars for the 30-week average, its slope and its 100-session trend", missing=["history"])
+    score = STAGE_SCORE[horizon][st]
+    early = vol = False
+    if st == 2:
+        early, vol = _early_stage2(b, j)
+        if early:
+            score = min(100.0, score + STAGE_EARLY_BONUS)
+    det.update({"stage": st, "early_stage2": early, "breakout_volume": vol})
+    return LayerResult("stage", score=float(score), reason=f"stage {st}" + (" (early)" if early else ""), detail=det)
+
+
+# ---------------------------------------------------------------- layer 9: technical structure
+TECH_DIV_BONUS = float(os.environ.get("SURGE_TECH_DIV_BONUS", "15"))
+TECH_STACK_BONUS = float(os.environ.get("SURGE_TECH_STACK_BONUS", "10"))
+
+
+def _rsi_points(r):
+    if r < 30:
+        return 20.0
+    if r < 45:
+        return 20.0 + (r - 30) / 15.0 * 30.0                 # 20 -> 50
+    if r < 55:
+        return 50.0 + (r - 45) / 10.0 * 30.0                 # 50 -> 80
+    if r <= 70:
+        return 100.0
+    if r <= 80:
+        return 100.0 - (r - 70) / 10.0 * 40.0                # 100 -> 60
+    return 40.0
+
+
+def _dist200_points(x):
+    """Distance above the 200-day average: best 0-25% above, falling off both ways (below the average, or stretched far above it)."""
+    if x < -0.10:
+        return 0.0
+    if x < 0.0:
+        return (x + 0.10) / 0.10 * 40.0
+    if x <= 0.25:
+        return 40.0 + x / 0.25 * 60.0
+    if x <= 0.60:
+        return 100.0 - (x - 0.25) / 0.35 * 70.0
+    return 30.0
+
+
+def bullish_rsi_divergence(b, j, window=60) -> bool:
+    """Price makes a lower low while RSI makes a higher low, on the last two confirmed swing lows (k=5) inside the window."""
+    piv = b.pivots_before("low", 5, j, lo=max(0, j - window))
+    if len(piv) < 2:
+        return False
+    a, c = piv[-2], piv[-1]
+    return bool(b.l[c] < b.l[a] and b.rsi14[c] > b.rsi14[a] and not np.isnan(b.rsi14[a]) and not np.isnan(b.rsi14[c]))
+
+
+def layer_technical(ctx, sym, i, horizon) -> LayerResult:
+    """RSI level, moving-average stack and slope, distance from the 200-day average, plus a bullish RSI divergence bonus (+15) and a 20>50>200 stack bonus (+10)."""
+    b, j = ctx.bars(sym), ctx.bi(sym, i)
+    if b is None or j is None or j < 220 or any(np.isnan(x) for x in (b.rsi14[j], b.sma200[j], b.sma50[j], b.sma20[j])):
+        return LayerResult("technical", reason="needs 220 bars (200-day average, its slope)", missing=["history"])
+    rsi, c = float(b.rsi14[j]), float(b.c[j])
+    stack = bool(b.sma20[j] > b.sma50[j] > b.sma200[j])
+    s50 = float(b.sma50[j] / b.sma50[j - 10] - 1.0) if b.sma50[j - 10] > 0 else 0.0
+    s200 = float(b.sma200[j] / b.sma200[j - 20] - 1.0) if b.sma200[j - 20] > 0 else 0.0
+    slope_pts = 0.5 * _ramp(s50, -0.02, 0.03) + 0.5 * _ramp(s200, -0.01, 0.02)
+    dist = c / float(b.sma200[j]) - 1.0
+    div = bullish_rsi_divergence(b, j)
+    base = 0.40 * _rsi_points(rsi) + 0.20 * slope_pts + 0.40 * _dist200_points(dist)
+    score = float(np.clip(base + (TECH_STACK_BONUS if stack else 0.0) + (TECH_DIV_BONUS if div else 0.0), 0.0, 100.0))
+    return LayerResult("technical", score=score, reason=f"RSI {rsi:.0f}, {'stack' if stack else 'no stack'}, {dist:+.0%} vs 200d" + (", bullish divergence" if div else ""),
+                       detail={"rsi": round(rsi, 1), "stack": stack, "slope50": round(s50, 4), "slope200": round(s200, 4), "dist200": round(dist, 4), "divergence": div, "base": round(base, 1)})
