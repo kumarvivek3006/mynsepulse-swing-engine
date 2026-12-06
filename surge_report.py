@@ -12,7 +12,8 @@ stated horizon rule); top half of the day's candidates by conviction (the contra
   ready          a close above the prior 52-week high on volume > 1.5x the 50-day average inside the last 5 sessions, and price still at or above that level
   watchlist      price within 3% of the 52-week high, or the relative-strength rank at a 6-month high, no breakout yet
   not_actionable everything else that passed layers 1-9 (counted only), and anything whose risk would exceed 8%
-Phase 1 levels: stop = the closer of the lowest low of the last 5 bars and entry - 2.5 x ATR14; T1 = entry + 2 x ATR14; T2 = entry + 3 x ATR14. The trail plan is text only.
+Phase 1 levels: stop = the closer of the lowest low of the last N bars and entry - N x ATR14 (by horizon); T1 / T2 = entry + 2 / 3 x the stop distance. Layer 13 (surge_layer13.py, SURGE_L13_MODE off | shadow | on, default on, 6 Dec 14:28 IST)
+replaces them with structural levels (stop under the breakout pivot / swing low, targets measured to resistance, R-ladder trail); Phase 1 stays beside them on every row and is the fallback, counted.
 
 Output: JSON in engine_settings (key surge_report) and `SURGE|REPORT|` log lines. Writes nothing else; publishes nothing; no signal row, no whitelist.
 """
@@ -28,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 
 import surge_core as S
+import surge_layer13 as L13
 import surge_layers_a as LA
 
 log = logging.getLogger("surge.report")
@@ -51,6 +53,12 @@ RISK_CAP = {"near": float(os.environ.get("SURGE_RISK_CAP_NEAR", "6")), "medium":
 T1_R = float(os.environ.get("SURGE_T1_R", "2"))
 T2_R = float(os.environ.get("SURGE_T2_R", "3"))
 CAP_REJECTS_MAX = 120
+# Layer 13 (risk and auto-trail, owner's order of 6 Dec 14:28 IST): off = Phase 1 mechanical levels only; shadow = Phase 1 levels on the row, structural ones beside them under `l13`; on = structural levels
+# on the row (Phase 1 beside them under `phase1_levels`). A symbol layer 13 cannot level falls back to Phase 1 and is counted (counts.l13_fallback), never silently.
+L13_MODE = os.environ.get("SURGE_L13_MODE", "on").strip().lower()
+if L13_MODE not in ("off", "shadow", "on"):
+    log.error("SURGE_L13_MODE=%r is not off|shadow|on; using off", L13_MODE)
+    L13_MODE = "off"
 STAGE_OK = {"near": (2,), "medium": (2,), "long": (1, 2)}
 TRAIL_PLAN = "At +2R move to breakeven+0.5R; at +3R trail 20EMA; at +5R trail 10EMA"
 MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "60"))             # per horizon and status; the counts are always complete
@@ -118,6 +126,34 @@ def levels(b, j: int, entry: float, horizon: str = "long") -> dict | None:
     t1, t2 = _tick(entry + T1_R * d), _tick(entry + T2_R * d)
     return {"entry_price": entry, "stop_price": stop, "t1_price": t1, "t2_price": t2, "risk_pct": _r(100.0 * d / entry), "rr_to_t1": _r((t1 - entry) / d), "rr_to_t2": _r((t2 - entry) / d),
             "stop_distance": _r(d), "stop_atr": _r(d / atr), "t1_pct": _r(100.0 * (t1 - entry) / entry), "t2_pct": _r(100.0 * (t2 - entry) / entry), "atr14": _r(atr), "stop_basis": basis}
+
+
+def levels_for(b, j: int, entry: float, hn: str, trig: dict) -> tuple[dict | None, dict]:
+    """The levels a row carries under the current layer-13 mode, plus a small report (method, phase1 levels, structural levels, fallback reason). None when Phase 1 has no levels (no ATR / stop)."""
+    p1 = levels(b, j, entry, hn)
+    info = {"method": "phase1_mechanical", "phase1": p1, "l13": None, "fallback": None}
+    if p1 is None or L13_MODE == "off":
+        return p1, info
+    try:
+        l13 = L13.risk_and_trail(b, j, entry, hn, trig, STOP_ATR[hn])
+    except Exception as exc:                                                       # noqa: BLE001
+        log.exception("layer 13 failed for a candidate; Phase 1 levels used")
+        l13, info["fallback"] = None, f"error: {type(exc).__name__}"
+    info["l13"] = l13
+    if l13 is None:
+        info["fallback"] = info["fallback"] or "no_structural_levels"
+        return p1, info
+    if L13_MODE == "on":
+        info["method"] = "structural"
+        return l13, info
+    return p1, info
+
+
+def late_entry_fields(trig: dict, lv: dict) -> dict:
+    """Display-only age of a ready setup (owner's review of 6 Dec): the broken level, sessions since the breakout bar, and how far the entry sits above that level. Nothing here gates anything."""
+    if trig.get("status") != "ready" or trig.get("pivot") is None:
+        return {"breakout_pivot": None, "sessions_since_breakout": None, "extension_pct": None}
+    return {"breakout_pivot": _r(trig["pivot"]), "sessions_since_breakout": int(trig["sessions_ago"]), "extension_pct": _r(100.0 * (lv["entry_price"] / trig["pivot"] - 1.0))}
 
 
 def next_session(d, is_holiday=None):
@@ -205,12 +241,16 @@ def key_thesis(res: dict[str, S.LayerResult], trig: dict) -> str:
     return "; ".join(parts + [head]) if parts else head
 
 
-def breakdown(res: dict[str, S.LayerResult], score: float, cov: float) -> dict:
+def breakdown(res: dict[str, S.LayerResult], score: float, cov: float, l13_mode: str | None = None) -> dict:
     out = {}
     for n in S.LAYERS:
         r = res.get(n)
         if n in ("price_action", "entry_refinement"):
             out[n] = {"status": "not_built", "score": None}
+        elif n == "risk_trail" and (L13_MODE if l13_mode is None else l13_mode) == "on":
+            out[n] = {"status": "built", "note": "structural stop, resistance targets, R-ladder trail; not backtested"}
+        elif n == "risk_trail" and (L13_MODE if l13_mode is None else l13_mode) == "shadow":
+            out[n] = {"status": "shadow", "note": "structural levels recorded beside the Phase 1 levels"}
         elif n in ("entry_timing", "risk_trail"):
             out[n] = {"status": "phase1_simplified"}
         elif n == "conviction":
@@ -229,13 +269,18 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     as_of = ctx.day(i)
     fill = next_session(as_of, is_holiday)
     syms = list(P.close.columns)
-    out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1, "layers_total": len(S.LAYERS), "layers_built": BUILT + ["conviction"],
-           "layers_not_built": ["price_action", "entry_refinement", "entry_timing", "risk_trail"],
-           "coverage_banner": "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship.",
+    l13_on = L13_MODE == "on"
+    out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1 + (1 if l13_on else 0), "layers_total": len(S.LAYERS), "layers_built": BUILT + (["risk_trail"] if l13_on else []) + ["conviction"],
+           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE,
+           "coverage_banner": ("Initial scan: 11 of 14 layers active. Stop, targets and trail come from layer 13 (structural, not yet backtested); entry uses simplified Phase 1 logic. Refines as layers 10-12 ship." if l13_on
+                               else "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship."),
            "phase1_rules": {"ready": f"close above prior 52w high on volume > {READY_VOL}x the 50d average within the last {READY_LOOK} sessions, still above that level",
                             "watchlist": f"within {NEAR_HIGH_PCT}% of the 52w high, or RS at a {RS_HIGH_WINDOW // 21}-month high",
                             "stop": f"closer of the lowest low of the last {SWING_LOOK} bars and entry - N x ATR14 (N by horizon)", "stop_atr": STOP_ATR,
-                            "t1": f"entry + {T1_R:g} x stop distance", "t2": f"entry + {T2_R:g} x stop distance", "max_risk_pct": RISK_CAP, "stage": {h: list(v) for h, v in STAGE_OK.items()},
+                            "t1": f"entry + {T1_R:g} x stop distance", "t2": f"entry + {T2_R:g} x stop distance",
+                            "layer13": {"mode": L13_MODE, "stop": f"below the breakout pivot / swing low and the {SWING_LOOK}-bar low, {L13.STOP_BUFFER_ATR:g} ATR buffer, capped at N x ATR, floor {L13.MIN_STOP_ATR:g} ATR",
+                                        "t1": f"first resistance paying >= {L13.T1_MIN_R:g}R (max {L13.T1_MAX_R:g}R)", "t2": f"next resistance paying >= {L13.T2_MIN_R:g}R (max {L13.T2_MAX_R:g}R)",
+                                        "fallback": "mechanical multiples, labelled", "not_backtested": True}, "max_risk_pct": RISK_CAP, "stage": {h: list(v) for h, v in STAGE_OK.items()},
                             "fill": "trigger confirmed on the as-of close; fill estimated at the next session's open"},
            "horizons": {}}
     for hn in horizons:
@@ -280,30 +325,34 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 nact += 1
                 continue
             entry = float(b.c[j]) if trig["status"] == "ready" else float(b.high52[j])
-            lv = levels(b, j, entry, hn)
+            lv, lvi = levels_for(b, j, entry, hn, trig)
             if lv is None:
                 no_lv += 1
                 continue
+            if lvi["fallback"]:
+                c["l13_fallback"] += 1
             if lv["risk_pct"] > RISK_CAP[hn]:
                 rejects.append({"symbol": s, "horizon": hn, "status": trig["status"], "reason": "risk_pct_exceeds_cap", "risk_pct_cap_violated": True, "risk_pct": lv["risk_pct"], "cap_pct": RISK_CAP[hn],
                                 "stop_basis": lv["stop_basis"], "stop_atr": lv["stop_atr"], "atr14": lv["atr14"], "entry_price": lv["entry_price"], "score": _r(score, 1), "tier": tier,
-                                "would_pass_at": [h2 for h2 in S.HORIZONS if h2 != hn and (lv2 := levels(b, j, entry, h2)) is not None and lv2["risk_pct"] <= RISK_CAP[h2] and
+                                "would_pass_at": [h2 for h2 in S.HORIZONS if h2 != hn and (lv2 := levels_for(b, j, entry, h2, trig)[0]) is not None and lv2["risk_pct"] <= RISK_CAP[h2] and
                                                   st in STAGE_OK[h2]]})
                 continue
             dis, capped = days_in_stage(b, j, st)
             sec = res["sector"].detail
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": trigger_text(trig, lv, as_of, fill), **lv, **trigger_fields(trig, lv, b, j, as_of, fill), "status": trig["status"],
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": trigger_text(trig, lv, as_of, fill), **lv, **trigger_fields(trig, lv, b, j, as_of, fill), **late_entry_fields(trig, lv), "status": trig["status"],
+                         "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
+                         **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
-                         "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": TRAIL_PLAN,
+                         "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
         rows.sort(key=lambda r: (-(r["status"] == "ready"), -r["score"]))
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
                   "quality_reasons": dict(gate_reasons.most_common(6)), "thin_coverage": c["thin_coverage"], "stage_unknown": c["stage_unknown"], "failed_stage": c["failed_stage"],
-                  "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_pct_exceeds_cap": len(rejects), "risk_too_wide": len(rejects), "levels_unavailable": no_lv,
+                  "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_pct_exceeds_cap": len(rejects), "risk_too_wide": len(rejects), "levels_unavailable": no_lv, "l13_fallback": c["l13_fallback"],
                   "ready": sum(r["status"] == "ready" for r in rows), "watchlist": sum(r["status"] == "watchlist" for r in rows)}
         ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
         watch = [r for r in rows if r["status"] == "watchlist"][:MAX_ROWS]
@@ -341,7 +390,7 @@ def render(out: dict) -> str:
     if out.get("error"):
         L.append(f"ERROR {out['error']}")
     for hn, h in (out.get("horizons") or {}).items():
-        L.append(f"[{hn} · {h['span']}] {h['rejection_line']}")
+        L.append(f"[{hn} · {h['span']}] {h['rejection_line']}" + (f" · layer 13 fell back to Phase 1 on {h['counts'].get('l13_fallback')} candidate(s)" if h["counts"].get("l13_fallback") else ""))
         if h["coverage_pct_range"]:
             L.append(f"  coverage {h['coverage_pct_range'][0]}-{h['coverage_pct_range'][1]}%")
         rr = [r["rr_to_t1"] for r in h["ready"] + h["watchlist"] if r.get("rr_to_t1") is not None]
@@ -353,7 +402,8 @@ def render(out: dict) -> str:
             L.append(f"  RISK-CAP REJECT {x['symbol']:12} {x['status']:9} risk {x['risk_pct']}% > cap {x['cap_pct']}% ({x['stop_basis']}, stop {x['stop_atr']} ATR, ATR {x['atr14']}, entry {x['entry_price']}) tier {x['tier']} score {x['score']}; would pass at: {', '.join(x['would_pass_at']) or 'none'}")
         for r in (h["ready"][:5] + h["watchlist"][:3]):
             L.append(f"  {r['status'].upper():9} {r['symbol']:12} tier {r['tier']} score {r['score']} cov {r['coverage_pct']}% entry {r['entry_price']} stop {r['stop_price']} "
-                     f"({r['risk_pct']}%) T1 {r['t1_price']} T2 {r['t2_price']} rr1 {r['rr_to_t1']} | {r['key_thesis']}")
+                     f"({r['risk_pct']}%) T1 {r['t1_price']} T2 {r['t2_price']} rr1 {r['rr_to_t1']} | {r.get('levels_method')}: stop {r.get('stop_basis')}, T1 {r.get('t1_basis', 'mechanical')}, T2 {r.get('t2_basis', 'mechanical')}"
+                     f"{'' if r.get('sessions_since_breakout') is None else f' | breakout {r['sessions_since_breakout']} session(s) ago, entry +{r.get('extension_pct')}% over the pivot'} | {r['key_thesis']}")
     L.append(f"summary {json.dumps(out.get('summary'))}")
     return "\n".join(L)
 

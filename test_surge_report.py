@@ -19,6 +19,7 @@ import surge_data as SD
 import surge_report as R
 
 PASS = FAIL = 0
+R.L13_MODE = "off"                                   # the Phase 1 tests below; layer 13 has its own block at the end and its own file
 
 
 def check(name, cond, detail=""):
@@ -159,6 +160,37 @@ out2 = R.compute(ctx2)
 found = [r for h in out2["horizons"].values() for r in h["ready"] if r["symbol"] == sym]
 check("it appears in Ready rows only if it passes layers 1-9 and risk; if present its levels use the broken level", (not found) or all(r["trigger"]["pivot"] > 0 for r in found), str(found[:1]))
 print(f"      (planted symbol surfaced in {len(found)} horizon(s); ready rows by horizon {[h['counts']['ready'] for h in out2['horizons'].values()]})")
+
+print("layer 13 wired into the report (modes off / shadow / on), late-entry fields")
+tl = R.classify(bars(c1, v1), 299)
+R.L13_MODE = "on"
+lv_on, info_on = R.levels_for(bars(c1, v1), 299, 162.0, "near", tl)
+check("mode on: the row levels are structural, Phase 1 levels kept beside them, no fallback", lv_on["levels_method"] == "structural" and info_on["method"] == "structural" and info_on["phase1"] is not None and info_on["fallback"] is None)
+R.L13_MODE = "shadow"
+lv_sh, info_sh = R.levels_for(bars(c1, v1), 299, 162.0, "near", tl)
+check("mode shadow: the row keeps the Phase 1 levels and the structural ones are recorded", "levels_method" not in lv_sh and info_sh["method"] == "phase1_mechanical" and info_sh["l13"] is not None and lv_sh["t1_price"] == info_sh["phase1"]["t1_price"])
+R.L13_MODE = "off"
+lv_off, info_off = R.levels_for(bars(c1, v1), 299, 162.0, "near", tl)
+check("mode off: Phase 1 only, layer 13 not run", info_off["l13"] is None and info_off["method"] == "phase1_mechanical")
+le = R.late_entry_fields(tl, {"entry_price": 162.0})
+check("late-entry fields: pivot, sessions since the breakout, extension over the pivot", le["breakout_pivot"] == round(tl["pivot"], 2) and le["sessions_since_breakout"] == 3 and abs(le["extension_pct"] - 100 * (162.0 / tl["pivot"] - 1)) < 0.01, str(le))
+check("a watchlist row carries nulls, not zeros", R.late_entry_fields({"status": "watchlist"}, {"entry_price": 100.0}) == {"breakout_pivot": None, "sessions_since_breakout": None, "extension_pct": None})
+R.L13_MODE = "on"
+out13 = R.compute(ctx)
+rows13 = [r for h in out13["horizons"].values() for r in h["ready"] + h["watchlist"]]
+print(f"      ({len(rows13)} candidate rows, {sum(r['levels_method'] == 'structural' for r in rows13)} structural, {sum(bool(r['l13_fallback']) for r in rows13)} fallback)")
+check("the synthetic market produces rows to test", len(rows13) > 0)
+check("mode on: banner says 11 of 14, risk_trail is no longer listed as not built, risk_trail is built on every row", out13["layers_active"] == 11 and "risk_trail" not in out13["layers_not_built"] and "11 of 14" in out13["coverage_banner"] and
+      all(r["layer_breakdown"]["risk_trail"]["status"] == "built" for r in rows13) and out13["l13_mode"] == "on")
+check("mode on: every row is structural or an explicit fallback, with a method label, and still 2:1 or better to T1 within the horizon cap", all((r["levels_method"] == "structural" or r["l13_fallback"]) and r["rr_to_t1"] >= 2.0 and r["stop_price"] < r["entry_price"] < r["t1_price"] < r["t2_price"] and
+      r["risk_pct"] <= R.RISK_CAP[r["horizon"]] for r in rows13))
+check("mode on: structural rows carry bases, the ladder, a time stop and the Phase 1 levels for comparison", all({"t1_basis", "t2_basis", "trail_ladder", "time_stop_sessions", "phase1_levels"} <= set(r) for r in rows13 if r["levels_method"] == "structural"))
+check("mode on: the trail plan on a structural row is the ladder text", all("Time stop" in r["trail_plan"] for r in rows13 if r["levels_method"] == "structural"))
+check("mode on: ready rows carry the late-entry fields, watchlist rows nulls", all(r["sessions_since_breakout"] is not None for r in rows13 if r["status"] == "ready") and all(r["sessions_since_breakout"] is None for r in rows13 if r["status"] == "watchlist"))
+check("mode on: the counts carry l13_fallback and the buckets still add up", all(h["counts"]["l13_fallback"] >= 0 and h["counts"]["passed_layers_1_9"] == h["counts"]["not_actionable"] + h["counts"]["risk_pct_exceeds_cap"] + h["counts"]["levels_unavailable"] +
+      h["counts"]["ready"] + h["counts"]["watchlist"] for h in out13["horizons"].values()))
+check("mode on: JSON serialisable and render prints the level bases", json.dumps(out13, default=str) and ("structural:" in R.render({**out13, "state": "done", "runtime_sec": 1}) or not rows13))
+R.L13_MODE = "off"
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

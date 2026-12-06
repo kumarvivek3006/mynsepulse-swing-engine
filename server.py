@@ -2049,7 +2049,7 @@ except Exception:                                    # noqa: BLE001
 # Surge Opportunities production report (read-only apart from starting its own job). Isolated like the others.
 try:
     import surge_routes
-    surge_routes.register(app, require_internal_key=require_internal_key)
+    surge_routes.register(app, require_internal_key=require_internal_key, store=store)
 except Exception:                                    # noqa: BLE001
     logging.getLogger("surge").exception("Surge routes not registered (live service unaffected)")
 
