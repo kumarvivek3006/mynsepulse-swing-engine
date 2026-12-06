@@ -38,6 +38,7 @@ LEG_LOOK = int(_f("SURGE_L13_LEG_LOOK", "120"))                # bars that make 
 T1_MIN_R = _f("SURGE_L13_T1_MIN_R", "2")
 T1_MAX_R = _f("SURGE_L13_T1_MAX_R", "4")
 T2_MIN_R = _f("SURGE_L13_T2_MIN_R", "3")
+T2_MIN_GAP_R = _f("SURGE_L13_T2_MIN_GAP_R", "0.75")            # T2 sits at least this many R above T1: a second target 0.3R past the first is not a second target (seen on the first live run)
 T2_MAX_R = _f("SURGE_L13_T2_MAX_R", "6")
 TIME_STOP = {"near": int(_f("SURGE_L13_TIME_STOP_NEAR", "40")), "medium": int(_f("SURGE_L13_TIME_STOP_MEDIUM", "130")), "long": int(_f("SURGE_L13_TIME_STOP_LONG", "250"))}
 LADDER = [(2.0, "stop to breakeven + 0.5R", None), (3.0, "trail the 20-day EMA, never below the +2R stop", "ema20"), (5.0, "trail the 10-day EMA, never below the +3R stage", "ema10"),
@@ -131,7 +132,7 @@ def resistance_pool(b, j: int, entry: float, atr: float, status: str, pivot: flo
 
 
 def pick_targets(pool: list[dict], entry: float, d: float) -> dict:
-    """T1 = the first level paying >= T1_MIN_R (and <= T1_MAX_R); T2 = the next level above T1 paying >= T2_MIN_R (and <= T2_MAX_R). Mechanical multiples, labelled, when no level fits."""
+    """T1 = the first level paying >= T1_MIN_R (and <= T1_MAX_R); T2 = the next level at least T2_MIN_GAP_R above T1 paying >= T2_MIN_R (and <= T2_MAX_R). Mechanical multiples, labelled, when no level fits."""
     t1 = next((x for x in pool if (x["price"] - entry) / d >= T1_MIN_R), None)
     if t1 is not None and (t1["price"] - entry) / d > T1_MAX_R:
         t1 = None
@@ -139,7 +140,7 @@ def pick_targets(pool: list[dict], entry: float, d: float) -> dict:
         t1p, t1b = t1["price"], t1["label"]
     else:
         t1p, t1b = _tick(entry + T1_MIN_R * d), f"{T1_MIN_R:g}R (no resistance between {T1_MIN_R:g}R and {T1_MAX_R:g}R)"
-    t2 = next((x for x in pool if x["price"] > t1p and (x["price"] - entry) / d >= T2_MIN_R), None)
+    t2 = next((x for x in pool if (x["price"] - t1p) / d >= T2_MIN_GAP_R and (x["price"] - entry) / d >= T2_MIN_R), None)
     if t2 is not None and (t2["price"] - entry) / d > T2_MAX_R:
         t2 = None
     if t2 is not None:

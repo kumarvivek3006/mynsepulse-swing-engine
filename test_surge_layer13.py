@@ -76,6 +76,18 @@ check("no levels at all: 2R / 3R mechanical, both labelled", tg["t1"] == 110.0 a
 tg = L13.pick_targets([lv(3.5)], entry, d)
 check("T1 at 3.5R: the fallback T2 sits at least 1R beyond it", tg["t1"] == 117.5 and tg["t2"] >= 122.5, str(tg))
 
+tg = L13.pick_targets([lv(2.4), lv(3.0), lv(3.1), lv(4.2)], entry, d)
+check("T2 is at least 0.75R above T1: the 3.0R and 3.1R levels are too close to 2.4R, the 4.2R level is used", tg["t1"] == 112.0 and tg["t2"] == 121.0 and tg["t2_basis"] == "swing high 4.2", str(tg))
+tg = L13.pick_targets([lv(2.4), lv(3.1)], entry, d)
+check("no level far enough above T1: the labelled fallback keeps T2 at least 1R beyond T1", tg["t2"] >= tg["t1"] + d and "no resistance" in tg["t2_basis"], str(tg))
+rng = np.random.default_rng(5)
+spacing_ok = True
+for _ in range(400):
+    pool_r = sorted(rng.uniform(0.5, 8.0, size=int(rng.integers(0, 7))))
+    t = L13.pick_targets([lv(float(r)) for r in pool_r], entry, d)
+    spacing_ok &= (t["t2"] - t["t1"]) / d >= L13.T2_MIN_GAP_R - 1e-9 and (t["t1"] - entry) / d >= L13.T1_MIN_R - 1e-9 and (t["t2"] - entry) / d >= L13.T2_MIN_R - 1e-9
+check("400 random pools: T2 always >= 0.75R above T1, T1 >= 2R, T2 >= 3R", spacing_ok)
+
 print("resistance pool")
 pk = np.concatenate([np.linspace(100, 200, 120), np.linspace(200, 140, 100), np.linspace(140, 170, 80)])          # a peak at 200, then a recovery to 170
 bp = bars(pk)
