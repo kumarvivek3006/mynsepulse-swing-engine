@@ -112,9 +112,9 @@ check("three horizons, the banner says 10 of 14 layers, the not-built layers are
 for hn, h in out["horizons"].items():
     c = h["counts"]
     accounted = (c["no_history"] + c["no_bar_on_as_of_day"] + c["failed_quality"] + c["thin_coverage"] + c["stage_unknown"] + c["failed_stage"] + c["below_tier_cut"] +
-                 c["not_actionable"] + c["risk_pct_exceeds_cap"] + c["levels_unavailable"] + c["ready"] + c["watchlist"])
+                 c["not_actionable"] + c["risk_pct_exceeds_cap"] + c["levels_unavailable"] + c["ready"] + c["watchlist"] + c["skipped_exhausted"])
     check(f"{hn}: every symbol is accounted for in exactly one rejection or outcome bucket", accounted == c["universe"], f"{accounted} vs {c['universe']} {c}")
-    check(f"{hn}: passed layers 1-9 = not actionable + too wide + ready + watchlist", c["passed_layers_1_9"] == c["not_actionable"] + c["risk_pct_exceeds_cap"] + c["levels_unavailable"] + c["ready"] + c["watchlist"], str(c))
+    check(f"{hn}: passed layers 1-9 = not actionable + too wide + ready + watchlist", c["passed_layers_1_9"] == c["not_actionable"] + c["risk_pct_exceeds_cap"] + c["levels_unavailable"] + c["ready"] + c["watchlist"] + c["skipped_exhausted"], str(c))
     check(f"{hn}: the rejected-by-risk-cap list matches its count, every entry is over this horizon's cap, and no row is", len(h["rejected_by_risk_cap"]) == c["risk_pct_exceeds_cap"] and
           all(x["risk_pct"] > R.RISK_CAP[hn] and x["risk_pct_cap_violated"] and x["reason"] == "risk_pct_exceeds_cap" for x in h["rejected_by_risk_cap"]) and
           all(r["risk_pct"] <= R.RISK_CAP[hn] and r["risk_pct_cap_violated"] is False for r in h["ready"] + h["watchlist"]))

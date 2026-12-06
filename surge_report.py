@@ -19,6 +19,7 @@ Output: JSON in engine_settings (key surge_report) and `SURGE|REPORT|` log lines
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -30,6 +31,8 @@ import numpy as np
 
 import surge_core as S
 import surge_arming as AR
+import surge_exhaustion as EX
+import surge_range as RG
 import surge_layer13 as L13
 import surge_layers_a as LA
 
@@ -37,8 +40,21 @@ log = logging.getLogger("surge.report")
 KEY = "surge_report"
 LOG_PREFIX = S.LOG_PREFIX + "REPORT|"
 
+def layer_technical_gated(ctx, sym, i, horizon):
+    """Layer 9 with the exhaustion gate's three hard triggers applied (owner's order of 6 Dec 16:17 IST): RSI above the horizon limit, price over-extended, or a bearish RSI divergence
+    -> technical score 0. A wrapper, so LA.layer_technical (and the layer study that calls it) is untouched. The original score stays in detail.score_before_exhaustion."""
+    r = LA.layer_technical(ctx, sym, i, horizon)
+    if EXH_MODE != "on" or r.score is None:
+        return r
+    b, j = ctx.bars(sym), ctx.bi(sym, i)
+    trig = EX.assess(b, j, horizon)["layer9_triggers"]
+    if not trig:
+        return r
+    return dataclasses.replace(r, score=0.0, reason=f"exhausted ({', '.join(trig)}): " + r.reason, detail={**r.detail, "exhaustion_zeroed": trig, "score_before_exhaustion": round(float(r.score), 1)})
+
+
 LAYER_FNS = {"regime": LA.layer_regime, "sector": LA.layer_sector, "fundamental": LA.layer_fundamental, "quality": LA.layer_quality, "rs": LA.layer_rs,
-             "accumulation": LA.layer_accumulation, "smart_money": LA.layer_smart_money, "stage": LA.layer_stage, "technical": LA.layer_technical}
+             "accumulation": LA.layer_accumulation, "smart_money": LA.layer_smart_money, "stage": LA.layer_stage, "technical": layer_technical_gated}
 BUILT = list(LAYER_FNS)
 SCORERS = [n for n in BUILT if n != "quality"]
 
@@ -66,6 +82,12 @@ ARM_MODE = os.environ.get("SURGE_ARM_MODE", "on").strip().lower()
 if ARM_MODE not in ("on", "off"):
     log.error("SURGE_ARM_MODE=%r is not on|off; using off", ARM_MODE)
     ARM_MODE = "off"
+# Exhaustion gate (sub-layer 10.5, owner's order of 6 Dec 16:17 IST): on = hard block (a fresh or armed candidate that fails it leaves READY / ARMED and is listed under skipped_exhausted; layer 9 technical score
+# is zeroed on RSI / extension / divergence); shadow = the fields on every row, nothing blocked, nothing zeroed; off = nothing. The thresholds are the order's, not calibrated (surge_exhaustion.py).
+EXH_MODE = os.environ.get("SURGE_EXH_MODE", "on").strip().lower()
+if EXH_MODE not in ("on", "shadow", "off"):
+    log.error("SURGE_EXH_MODE=%r is not on|shadow|off; using off", EXH_MODE)
+    EXH_MODE = "off"
 STAGE_OK = {"near": (2,), "medium": (2,), "long": (1, 2)}
 TRAIL_PLAN = "At +2R move to breakeven+0.5R; at +3R trail 20EMA; at +5R trail 10EMA"
 MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "60"))             # per horizon and status; the counts are always complete
@@ -269,6 +291,33 @@ def breakdown(res: dict[str, S.LayerResult], score: float, cov: float, l13_mode:
     return out
 
 
+def l9_impact(cand: dict, tiers: dict, hn: str) -> dict:
+    """What zeroing layer 9 on exhaustion did to this horizon's candidates: how many were zeroed, how many changed tier, how many fell below the tier cut. The pre-gate score is the technical
+    score the layer produced before the gate; everything else is unchanged."""
+    z = {s: v for s, v in cand.items() if v[0]["technical"].detail.get("exhaustion_zeroed")}
+    if not z:
+        return {"l9_exhaustion_zeroed": 0, "l9_tier_changed": 0, "l9_fell_below_cut": 0}
+    pre = {s: v[1] for s, v in cand.items()}
+    for s, (res, _score, _cov, _st, _b, _j) in z.items():
+        orig = dataclasses.replace(res["technical"], score=res["technical"].detail["score_before_exhaustion"])
+        pre[s] = S.conviction({**res, "technical": orig}, hn, "additive")[0]
+    pt = S.assign_tiers(pre)
+    return {"l9_exhaustion_zeroed": len(z), "l9_tier_changed": sum(1 for s in cand if pt[s][0] != tiers[s][0]),
+            "l9_fell_below_cut": sum(1 for s in cand if pt[s][0] is not None and tiers[s][0] is None)}
+
+
+def exhaustion_counts(rows: list, skipped: list) -> dict:
+    """Exhaustion pass / fail by setup state over every surfaced row (kept rows and the ones the gate removed), and the reasons that fired."""
+    allr = rows + skipped
+    out = {"exh_pass": sum(1 for r in allr if r.get("exhaustion_pass") is True), "exh_fail": sum(1 for r in allr if r.get("exhaustion_pass") is False)}
+    for st in AR.STATES:
+        sel = [r for r in allr if r.get("setup_state") == st]
+        out[f"exh_fail_{st}"] = sum(1 for r in sel if r.get("exhaustion_pass") is False)
+        out[f"exh_pass_{st}"] = sum(1 for r in sel if r.get("exhaustion_pass") is True)
+    out["exh_triggers"] = dict(Counter(t for r in allr for t in (r.get("exhaustion_triggers") or [])))
+    return out
+
+
 # ---------------------------------------------------------------------------------------------- the report
 def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     P = ctx.panels
@@ -278,7 +327,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     syms = list(P.close.columns)
     l13_on = L13_MODE == "on"
     out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1 + (1 if l13_on else 0), "layers_total": len(S.LAYERS), "layers_built": BUILT + (["risk_trail"] if l13_on else []) + ["conviction"],
-           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE, "arm_mode": ARM_MODE,
+           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE, "arm_mode": ARM_MODE, "exh_mode": EXH_MODE,
            "coverage_banner": ("Initial scan: 11 of 14 layers active. Stop, targets and trail come from layer 13 (structural, not yet backtested); entry uses simplified Phase 1 logic. Refines as layers 10-12 ship." if l13_on
                                else "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship."),
            "phase1_rules": {"ready": f"close above prior 52w high on volume > {READY_VOL}x the 50d average within the last {READY_LOOK} sessions, still above that level",
@@ -320,6 +369,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 continue
             cand[s] = (res, score, cov, st, b, j)
         tiers = S.assign_tiers({s: v[1] for s, v in cand.items()})
+        l9 = l9_impact(cand, tiers, hn)
         rows, nact, no_lv, rejects = [], 0, 0, []
         for s, (res, score, cov, st, b, j) in cand.items():
             tier, mult = tiers[s]
@@ -347,6 +397,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                                                   st in STAGE_OK[h2]]})
                 continue
             dis, capped = days_in_stage(b, j, st)
+            exh = EX.assess(b, j, hn) if EXH_MODE != "off" else {}
+            rng_f = RG.assess(b, j)
             sec = res["sector"].detail
             tf = trigger_fields(trig, lv, b, j, as_of, fill)
             tc = trigger_text(trig, lv, as_of, fill)
@@ -356,7 +408,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 tc = f"ARMED: coiling under {_px(pv)}, {arm['arming_criteria_met']}/{arm['arming_criteria_total']} criteria. Place a buy-stop at {_px(lv['entry_price'])} before the open; do not enter at market"
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}),
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}), **exh, **rng_f,
                          "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
@@ -364,16 +416,22 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
+        skipped = [r for r in rows if EXH_MODE == "on" and not r.get("exhaustion_pass", True) and (r.get("setup_state") in ("fresh", "armed") or (r.get("setup_state") is None and r["status"] == "ready"))]
+        if skipped:
+            sk = {id(r) for r in skipped}
+            rows = [r for r in rows if id(r) not in sk]
         rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
+        skipped.sort(key=lambda r: -r["score"])
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
                   "quality_reasons": dict(gate_reasons.most_common(6)), "thin_coverage": c["thin_coverage"], "stage_unknown": c["stage_unknown"], "failed_stage": c["failed_stage"],
                   "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_pct_exceeds_cap": len(rejects), "risk_too_wide": len(rejects), "levels_unavailable": no_lv, "l13_fallback": c["l13_fallback"],
                   "ready": sum(r["status"] == "ready" for r in rows), "watchlist": sum(r["status"] == "watchlist" for r in rows),
-                  **{f"setup_{st}": sum(r.get("setup_state") == st for r in rows) for st in AR.STATES}}
+                  **{f"setup_{st}": sum(r.get("setup_state") == st for r in rows) for st in AR.STATES},
+                  "skipped_exhausted": len(skipped), **exhaustion_counts(rows, skipped), **l9}
         ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
         watch = [r for r in rows if r["status"] == "watchlist"][:MAX_ROWS]
         covs = [r["coverage_pct"] for r in rows]
-        out["horizons"][hn] = {"span": S.HORIZON_SPAN[hn], "counts": counts, "ready": ready, "watchlist": watch,
+        out["horizons"][hn] = {"span": S.HORIZON_SPAN[hn], "counts": counts, "ready": ready, "watchlist": watch, "skipped_exhausted": skipped[:MAX_ROWS],
                                "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejected_by_risk_cap": rejects[:CAP_REJECTS_MAX],
                                "rejection_line": rejection_line(counts)}
     out["summary"] = summary(out)
@@ -427,6 +485,15 @@ def render(out: dict) -> str:
                      f" | thresholds: <= {AR.PROX_PCT}% / < {AR.VOL_DRY} / <= {AR.ATR_PCTL_MAX} / <= {AR.TIGHT_PCT}% / at 6-month high")
             L.append(f"  setup states: {c['setup_armed']} armed, {c['setup_watching']} watching, {c['setup_watchlist']} watchlist, {c['setup_fresh']} fresh, {c['setup_late']} late | "
                      f"criteria true among the {len(un)} un-broken rows: {rates}")
+        if c.get("exh_pass") is not None:
+            st_txt = ", ".join(f"{st} {c.get(f'exh_pass_{st}', 0)} pass / {c.get(f'exh_fail_{st}', 0)} fail" for st in AR.STATES)
+            L.append(f"  exhaustion gate ({out.get('exh_mode')}): {c['exh_pass']} pass, {c['exh_fail']} fail over {c['exh_pass'] + c['exh_fail']} surfaced rows | by state: {st_txt} | triggers fired: {c.get('exh_triggers')} | "
+                     f"{c.get('skipped_exhausted', 0)} fresh/armed removed from READY/ARMED | layer 9 zeroed on {c.get('l9_exhaustion_zeroed', 0)} candidate(s): {c.get('l9_tier_changed', 0)} changed tier, {c.get('l9_fell_below_cut', 0)} fell below the tier cut")
+        for r in (h.get("skipped_exhausted") or [])[:10]:
+            L.append(f"  SKIPPED: EXHAUSTED {r['symbol']:12} {r.get('setup_state')} tier {r['tier']} score {r['score']} | {'; '.join(r.get('exhaustion_reasons') or [])}")
+        for r in [r for r in h["ready"] if r.get("setup_state") == "late"][:15]:
+            L.append(f"  LATE exhaustion {r['symbol']:12} {'PASS' if r.get('exhaustion_pass') else 'FAIL'} score {r.get('exhaustion_score')} RSI {r.get('rsi_14')} ext50 {r.get('extension_50ema_pct')}% ext200 {r.get('extension_200ema_pct')}% "
+                     f"range52 {r.get('range_position_52w')} | {'; '.join(r.get('exhaustion_reasons') or []) or 'clean'}")
         shown = h["ready"][:15] + [r for r in h["watchlist"] if r.get("setup_state") == "armed"][:10] + [r for r in h["watchlist"] if r.get("setup_state") != "armed"][:3]
         for r in shown:
             arm_txt = f" | {r['setup_state'].upper()} {r['arming_criteria_met']}/8" + (f" arm order {r['arm_order_price']}" if r.get("arm_order_price") else "") + (f" retest {r['pullback_retest_zone']}" if r.get("pullback_retest_zone") else "") + \
