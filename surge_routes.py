@@ -9,12 +9,12 @@ from __future__ import annotations
 
 import logging
 
+from fastapi import HTTPException, Request          # module level: with postponed annotations FastAPI resolves `request: Request` from module globals, not from a local import
+
 log = logging.getLogger("surge.routes")
 
 
 def register(app, require_internal_key):
-    from fastapi import HTTPException, Request
-
     @app.get("/jobs/surge-report")
     def surge_report(request: Request):
         require_internal_key(request)

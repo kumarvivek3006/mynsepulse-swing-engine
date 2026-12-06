@@ -61,6 +61,11 @@ def _r(x, nd=2):
         return None
 
 
+def _ordinal(x: float) -> str:
+    n = int(round(x))
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
 def _tick(x: float) -> float:
     return round(round(x / 0.05) * 0.05, 2)
 
@@ -143,7 +148,7 @@ def _thesis_part(name: str, r: S.LayerResult) -> str | None:
         return ", ".join(bits) if bits else None
     if name == "rs":
         p = d.get("parts") or {}
-        bits = [f"RS {p['universe']:.0f}th percentile"] if "universe" in p else []
+        bits = [f"RS {_ordinal(p['universe'])} percentile"] if "universe" in p else []
         if d.get("pct_of_52w_high") is not None:
             bits.append(f"{d['pct_of_52w_high'] * 100:.0f}% of the 52-week high")
         return ", ".join(bits) or None
