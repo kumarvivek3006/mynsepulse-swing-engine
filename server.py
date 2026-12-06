@@ -358,7 +358,7 @@ def signals(request: Request):
                        s.t1, s.t2, s.r_multiple_t1, s.qty_suggested, s.risk_amount,
                        s.score_total, s.score_breakdown, s.regime_state,
                        s.notes, s.status, s.expires_on, s.base_low,
-                       s.base_start_date, s.pivot_bar_date,
+                       s.base_start_date, s.pivot_bar_date, s.generated_at as published_at,
                        l.adj_close as last_close, l.trade_date as last_bar,
                        o.entry_date, o.entry_price, o.exit_date, o.exit_price,
                        o.exit_reason, o.r_realised, o.max_favourable_r, o.max_adverse_r
