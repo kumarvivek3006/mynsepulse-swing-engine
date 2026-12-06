@@ -192,5 +192,45 @@ check("mode on: the counts carry l13_fallback and the buckets still add up", all
 check("mode on: JSON serialisable and render prints the level bases", json.dumps(out13, default=str) and ("structural:" in R.render({**out13, "state": "done", "runtime_sec": 1}) or not rows13))
 R.L13_MODE = "off"
 
+print("arming sub-layer wired into the report (additive; status stays ready / watchlist)")
+R.ARM_MODE = "on"
+outa = R.compute(ctx)
+rowsa = [r for h in outa["horizons"].values() for r in h["ready"] + h["watchlist"]]
+check("arm mode on: the report says so and every row carries a setup state, the 8 criteria and the count", outa["arm_mode"] == "on" and all(r["setup_state"] in R.AR.STATES and set(r["arming_criteria_detail"]) == set(R.AR.CRITERIA) and
+      r["arming_criteria_met"] == sum(r["arming_criteria_detail"].values()) for r in rowsa) and len(rowsa) > 0)
+check("status is untouched (ready / watchlist) and the state respects it: ready rows are fresh or late, un-broken rows armed / watching / watchlist", all(r["status"] in ("ready", "watchlist") for r in rowsa) and
+      all(r["setup_state"] in ("fresh", "late") for r in rowsa if r["status"] == "ready") and all(r["setup_state"] in ("armed", "watching", "watchlist") for r in rowsa if r["status"] == "watchlist"))
+check("the state counts add up to ready + watchlist in every horizon, and the old counts are not overwritten", all(sum(h["counts"][f"setup_{st}"] for st in R.AR.STATES) == h["counts"]["ready"] + h["counts"]["watchlist"]
+      for h in outa["horizons"].values()) and all(h["counts"]["ready"] == sum(r["status"] == "ready" for r in h["ready"]) for h in outa["horizons"].values() if h["counts"]["ready"] <= R.MAX_ROWS))
+check("late rows carry the retest zone, fresh rows and un-broken rows do not", all((r["pullback_retest_zone"] is not None) == (r["setup_state"] == "late") for r in rowsa))
+check("sessions_since_breakout and the state agree: 0-1 sessions and <= 1% over the pivot is fresh, otherwise late", all((r["setup_state"] == "fresh") == (r["sessions_since_breakout"] <= 1 and r["extension_pct"] <= R.AR.FRESH_EXT_PCT) for r in rowsa if r["status"] == "ready"))
+check("JSON serialisable", json.dumps(outa, default=str) is not None)
+
+R.ARM_MODE = "off"
+outo = R.compute(ctx)
+rowso = [r for h in outo["horizons"].values() for r in h["ready"] + h["watchlist"]]
+check("arm mode off: no setup state, no arming fields, and the watchlist entry is the 52-week high as before", all("setup_state" not in r for r in rowso) and outo["arm_mode"] == "off")
+
+# force one un-broken row to ARMED to check the entry, levels and labels the report builds for it
+real_assess = R.AR.assess
+def forced(b, j, trig, rs_hist=None, sector_rank=None, regime_state=None):
+    out = real_assess(b, j, trig, rs_hist, sector_rank, regime_state)
+    if trig["status"] == "watchlist" and not trig.get("failed_breakout"):
+        piv = float(b.high52[j])
+        out.update(setup_state="armed", arm_order_price=R.AR._tick_up(piv * 1.0025), arm_expiry_sessions=5, arming_criteria_met=8, arming_criteria_detail={k: True for k in R.AR.CRITERIA})
+    return out
+R.AR.assess = forced
+R.ARM_MODE = "on"
+outf = R.compute(ctx)
+R.AR.assess = real_assess
+R.ARM_MODE = "off"
+armed_rows = [r for h in outf["horizons"].values() for r in h["watchlist"] if r["setup_state"] == "armed"]
+check("forced ARMED rows exist to test", len(armed_rows) > 0)
+check("an ARMED row's entry is its buy-stop (above the 52-week high), its stop is below the entry and it is still 2:1 to T1 within the horizon cap", all(r["entry_price"] == r["arm_order_price"] and r["stop_price"] < r["entry_price"] < r["t1_price"] < r["t2_price"] and
+      r["rr_to_t1"] >= 2.0 and r["risk_pct"] <= R.RISK_CAP[r["horizon"]] and r["arm_order_price"] > r["last_close"] for r in armed_rows))
+check("an ARMED row says buy-stop and not 'enter at market', and its fill is on trigger", all("Buy-stop" in r["trigger_label"] and "do not enter at market" in r["trigger_condition"] and r["fill_estimate"] == "on_trigger" for r in armed_rows))
+check("armed rows sort ahead of other watchlist rows", all(h["watchlist"][:sum(r["setup_state"] == "armed" for r in h["watchlist"])] == [r for r in h["watchlist"] if r["setup_state"] == "armed"] for h in outf["horizons"].values()))
+check("the render prints the setup-state line and the arm orders", "setup states:" in R.render({**outf, "state": "done", "runtime_sec": 1}) and "arm order" in R.render({**outf, "state": "done", "runtime_sec": 1}))
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

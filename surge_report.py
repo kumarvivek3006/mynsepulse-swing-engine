@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 
 import surge_core as S
+import surge_arming as AR
 import surge_layer13 as L13
 import surge_layers_a as LA
 
@@ -59,6 +60,12 @@ L13_MODE = os.environ.get("SURGE_L13_MODE", "on").strip().lower()
 if L13_MODE not in ("off", "shadow", "on"):
     log.error("SURGE_L13_MODE=%r is not off|shadow|on; using off", L13_MODE)
     L13_MODE = "off"
+# Arming sub-layer (owner's order of 6 Dec 14:57 IST): sorts every surfaced candidate into armed / watching / watchlist (not broken out) or fresh / late (broken out). Additive row fields only; `status` stays
+# ready / watchlist. An ARMED row's entry is its buy-stop, pivot + 0.25%, and its stop and targets are computed from that entry. off = no classification, entries as before.
+ARM_MODE = os.environ.get("SURGE_ARM_MODE", "on").strip().lower()
+if ARM_MODE not in ("on", "off"):
+    log.error("SURGE_ARM_MODE=%r is not on|off; using off", ARM_MODE)
+    ARM_MODE = "off"
 STAGE_OK = {"near": (2,), "medium": (2,), "long": (1, 2)}
 TRAIL_PLAN = "At +2R move to breakeven+0.5R; at +3R trail 20EMA; at +5R trail 10EMA"
 MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "60"))             # per horizon and status; the counts are always complete
@@ -271,7 +278,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     syms = list(P.close.columns)
     l13_on = L13_MODE == "on"
     out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1 + (1 if l13_on else 0), "layers_total": len(S.LAYERS), "layers_built": BUILT + (["risk_trail"] if l13_on else []) + ["conviction"],
-           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE,
+           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE, "arm_mode": ARM_MODE,
            "coverage_banner": ("Initial scan: 11 of 14 layers active. Stop, targets and trail come from layer 13 (structural, not yet backtested); entry uses simplified Phase 1 logic. Refines as layers 10-12 ship." if l13_on
                                else "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship."),
            "phase1_rules": {"ready": f"close above prior 52w high on volume > {READY_VOL}x the 50d average within the last {READY_LOOK} sessions, still above that level",
@@ -324,7 +331,9 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if trig["status"] == "not_actionable":
                 nact += 1
                 continue
-            entry = float(b.c[j]) if trig["status"] == "ready" else float(b.high52[j])
+            arm = AR.assess(b, j, trig, rs_hist, res["sector"].detail.get("rank"), (res["regime"].detail or {}).get("state")) if ARM_MODE == "on" else None
+            armed = arm is not None and arm["setup_state"] == "armed"
+            entry = float(b.c[j]) if trig["status"] == "ready" else arm["arm_order_price"] if armed else float(b.high52[j])
             lv, lvi = levels_for(b, j, entry, hn, trig)
             if lv is None:
                 no_lv += 1
@@ -339,9 +348,15 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 continue
             dis, capped = days_in_stage(b, j, st)
             sec = res["sector"].detail
+            tf = trigger_fields(trig, lv, b, j, as_of, fill)
+            tc = trigger_text(trig, lv, as_of, fill)
+            if armed:
+                pv = float(b.high52[j])
+                tf.update(trigger_label=f"Buy-stop: ₹{_px(lv['entry_price'])} (pivot ₹{_px(pv)} + {AR.ARM_BUFFER * 100:.2f}%), valid {AR.ARM_EXPIRY_SESSIONS} sessions", fill_label="Fill: on trigger, at the stop price or the open if it gaps above (not yet triggered)")
+                tc = f"ARMED: coiling under {_px(pv)}, {arm['arming_criteria_met']}/{arm['arming_criteria_total']} criteria. Place a buy-stop at {_px(lv['entry_price'])} before the open; do not enter at market"
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": trigger_text(trig, lv, as_of, fill), **lv, **trigger_fields(trig, lv, b, j, as_of, fill), **late_entry_fields(trig, lv), "status": trig["status"],
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}),
                          "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
@@ -349,11 +364,12 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
-        rows.sort(key=lambda r: (-(r["status"] == "ready"), -r["score"]))
+        rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
                   "quality_reasons": dict(gate_reasons.most_common(6)), "thin_coverage": c["thin_coverage"], "stage_unknown": c["stage_unknown"], "failed_stage": c["failed_stage"],
                   "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_pct_exceeds_cap": len(rejects), "risk_too_wide": len(rejects), "levels_unavailable": no_lv, "l13_fallback": c["l13_fallback"],
-                  "ready": sum(r["status"] == "ready" for r in rows), "watchlist": sum(r["status"] == "watchlist" for r in rows)}
+                  "ready": sum(r["status"] == "ready" for r in rows), "watchlist": sum(r["status"] == "watchlist" for r in rows),
+                  **{f"setup_{st}": sum(r.get("setup_state") == st for r in rows) for st in AR.STATES}}
         ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
         watch = [r for r in rows if r["status"] == "watchlist"][:MAX_ROWS]
         covs = [r["coverage_pct"] for r in rows]
@@ -400,10 +416,19 @@ def render(out: dict) -> str:
                      f"stop {st[0]}/{st[len(st) // 2]}/{st[-1]} ATR (min/median/max); T1 {t1p[0]}/{t1p[len(t1p) // 2]}/{t1p[-1]}% from entry")
         for x in h.get("rejected_by_risk_cap") or []:
             L.append(f"  RISK-CAP REJECT {x['symbol']:12} {x['status']:9} risk {x['risk_pct']}% > cap {x['cap_pct']}% ({x['stop_basis']}, stop {x['stop_atr']} ATR, ATR {x['atr14']}, entry {x['entry_price']}) tier {x['tier']} score {x['score']}; would pass at: {', '.join(x['would_pass_at']) or 'none'}")
-        for r in (h["ready"][:5] + h["watchlist"][:3]):
+        c = h["counts"]
+        if c.get("setup_armed") is not None:
+            un = [r for r in h["watchlist"] if r.get("arming_criteria_detail")]
+            rates = ", ".join(f"{k} {sum(r['arming_criteria_detail'][k] for r in un)}" for k in AR.CRITERIA) if un else "none"
+            L.append(f"  setup states: {c['setup_armed']} armed, {c['setup_watching']} watching, {c['setup_watchlist']} watchlist, {c['setup_fresh']} fresh, {c['setup_late']} late | "
+                     f"criteria true among the {len(un)} un-broken rows: {rates}")
+        shown = h["ready"][:15] + [r for r in h["watchlist"] if r.get("setup_state") == "armed"][:10] + [r for r in h["watchlist"] if r.get("setup_state") != "armed"][:3]
+        for r in shown:
+            arm_txt = f" | {r['setup_state'].upper()} {r['arming_criteria_met']}/8" + (f" arm order {r['arm_order_price']}" if r.get("arm_order_price") else "") + (f" retest {r['pullback_retest_zone']}" if r.get("pullback_retest_zone") else "") + \
+                      (f" failing {[k for k, v in r['arming_criteria_detail'].items() if not v]}" if r.get("setup_state") in ("watching",) else "") if r.get("setup_state") else ""
             L.append(f"  {r['status'].upper():9} {r['symbol']:12} tier {r['tier']} score {r['score']} cov {r['coverage_pct']}% entry {r['entry_price']} stop {r['stop_price']} "
                      f"({r['risk_pct']}%) T1 {r['t1_price']} T2 {r['t2_price']} rr1 {r['rr_to_t1']} | {r.get('levels_method')}: stop {r.get('stop_basis')}, T1 {r.get('t1_basis', 'mechanical')}, T2 {r.get('t2_basis', 'mechanical')}"
-                     f"{'' if r.get('sessions_since_breakout') is None else f' | breakout {r['sessions_since_breakout']} session(s) ago, entry +{r.get('extension_pct')}% over the pivot'} | {r['key_thesis']}")
+                     f"{'' if r.get('sessions_since_breakout') is None else f' | breakout {r['sessions_since_breakout']} session(s) ago, entry +{r.get('extension_pct')}% over the pivot'}{arm_txt} | {r['key_thesis']}")
     L.append(f"summary {json.dumps(out.get('summary'))}")
     return "\n".join(L)
 
