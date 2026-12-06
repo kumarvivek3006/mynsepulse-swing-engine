@@ -225,7 +225,7 @@ def _fwd_if_idle() -> dict:
 
 def _fwddiag_if_idle() -> dict:
     """Boot job for the one-detector forward-return diagnosis (the detector under triage today)."""
-    if os.environ.get("E2_FWDDIAG_BOOT", "1") != "1":
+    if os.environ.get("E2_FWDDIAG_BOOT", "0") != "1":
         return {"skipped": "E2_FWDDIAG_BOOT is not 1"}
     if _running_here():
         return {"skipped": "a validation run is in progress; POST /jobs/engine2/fwddiag when it has finished"}
