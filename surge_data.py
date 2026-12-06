@@ -71,6 +71,7 @@ class SurgeCtx:
     data: object = None                              # e2_backtest.Data (frames per symbol, vix, industry)
     fund: dict[str, S.AsOf] = field(default_factory=dict)
     share: dict[str, S.AsOf] = field(default_factory=dict)
+    delivery: dict = field(default_factory=dict)         # symbol -> (dates datetime64[D], delivery_pct), as e2_t1study.load_delivery returns it
     cache: dict = field(default_factory=dict)            # per-run memo for cross-sectional work (percentiles per day, rolling highs)
 
     def day(self, i: int) -> date:
@@ -83,6 +84,28 @@ class SurgeCtx:
             import e2_features as F
             df = self.data.frames.get(sym) if self.data is not None else None
             self.cache[k] = F.compute_features(sym, df) if df is not None else None
+        return self.cache[k]
+
+    def deliv(self, sym: str, lag: int | None = None):
+        """Delivery % aligned to the symbol's own bars (NaN where the day has none), shifted by `lag` sessions so that bar j carries the value known at the close of bar j-lag.
+        Default lag = SURGE_DELIVERY_LAG (1): the bhavcopy is published after the close, so the live-feasible reading is the previous session's. None when the symbol has no
+        delivery data at all."""
+        import os
+        import numpy as np
+        lag = int(os.environ.get("SURGE_DELIVERY_LAG", "1")) if lag is None else lag
+        k = ("deliv", sym, lag)
+        if k not in self.cache:
+            b, dd = self.bars(sym), self.delivery.get(sym)
+            if b is None or dd is None or len(dd[0]) == 0:
+                self.cache[k] = None
+            else:
+                dates, pct = dd
+                pos = np.searchsorted(dates, b.date)
+                ok = (pos < len(dates)) & (dates[np.minimum(pos, len(dates) - 1)] == b.date)
+                x = np.where(ok, pct[np.minimum(pos, len(dates) - 1)], np.nan)
+                if lag > 0:
+                    x = np.concatenate([np.full(lag, np.nan), x[:-lag]])
+                self.cache[k] = x
         return self.cache[k]
 
     def bi(self, sym: str, i: int) -> int | None:
@@ -100,4 +123,7 @@ def build_ctx(conn, window_bars: int | None = None) -> SurgeCtx:
     """Production loader: daily bars -> panels (same builders the position engine uses), plus the as-of fundamentals and shareholding."""
     import e2_backtest as BT
     data = BT.load_from_db(conn, window_bars) if window_bars else BT.load_from_db(conn)
-    return SurgeCtx(panels=BT.build_panels(data), data=data, fund=load_fundamentals(conn), share=load_shareholding(conn))
+    import e2_t1study as T1
+    panels = BT.build_panels(data)
+    start = panels.cal[0].date()
+    return SurgeCtx(panels=panels, data=data, fund=load_fundamentals(conn), share=load_shareholding(conn), delivery=T1.load_delivery(conn, list(panels.close.columns), start))

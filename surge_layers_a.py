@@ -333,3 +333,108 @@ def layer_rs(ctx, sym, i, horizon) -> LayerResult:
     return LayerResult("rs", score=float(score), reason=f"universe {parts.get('universe', float('nan')):.0f}, sector {parts.get('sector', float('nan')):.0f}, 52w {parts.get('high52', float('nan')):.0f}",
                        missing=miss, detail={"parts": {k: round(v, 1) for k, v in parts.items()}, "coverage": round(w / sum(RS_W.values()), 3),
                                               "pct_of_52w_high": None if not _isnum(near.get(sym)) else round(float(near.get(sym)), 4)})
+
+
+# ---------------------------------------------------------------- layer 6: accumulation / Wyckoff
+ACC_W = {"obv": 25, "dryup": 20, "spring": 20, "higher_lows": 20, "delivery": 15}        # hand-set; the delivery weight is refitted per layer on the train half (zero if its sign is unstable)
+ACC_DELIV_SIGN = int(os.environ.get("SURGE_ACC_DELIV_SIGN", "1"))                       # +1 = rising delivery counts as accumulation (the order); the study fits the sign
+ACC_FLAT_PCT = float(os.environ.get("SURGE_ACC_FLAT_PCT", "0.10"))                      # "price flat": |move| over the window within 10%
+ACC_WIN = int(os.environ.get("SURGE_ACC_WIN", "60"))
+ACC_MIN_BARS = int(os.environ.get("SURGE_ACC_MIN_BARS", "130"))
+
+
+def _obv_flat(b, j):
+    """OBV drift over the window as a share of the window's volume (-1..1), and whether price was flat over it."""
+    a = j - ACC_WIN
+    vol = float(b.v[a + 1:j + 1].sum())
+    if vol <= 0:
+        return None, False
+    drift = float(b.obv[j] - b.obv[a]) / vol
+    ret = float(b.c[j] / b.c[a] - 1.0) if b.c[a] > 0 else np.nan
+    return drift, bool(abs(ret) <= ACC_FLAT_PCT)
+
+
+def _dryup(b, j):
+    """Volume of the last 10 sessions against the 50 before them, only meaningful inside a base (40-bar range within 25% of its mean)."""
+    recent = float(b.v[j - 9:j + 1].mean())
+    prior = float(b.v[j - 59:j - 9].mean())
+    if prior <= 0:
+        return None
+    ratio = recent / prior
+    lo, hi = float(b.l[j - 39:j + 1].min()), float(b.h[j - 39:j + 1].max())
+    mean = float(b.c[j - 39:j + 1].mean())
+    in_base = mean > 0 and (hi - lo) / mean <= 0.25
+    return ratio, in_base
+
+
+def _spring(b, j, look=30, support_win=60, recover=3):
+    """Undercut and recovery: a low below the lowest low of the prior 60 bars, with a close back above that old low within 3 bars, still above it today.
+    Returns the age in bars of the most recent such spring, or None."""
+    best = None
+    for k in range(j - look, j + 1):
+        sup = float(b.l[k - support_win:k].min())
+        if b.l[k] < sup:
+            back = next((m for m in range(k, min(k + recover, j) + 1) if b.c[m] > sup), None)
+            if back is not None and b.c[j] > sup:
+                best = j - k
+    return best
+
+
+def _higher_lows(b, j):
+    """Share of the last three confirmed swing lows (k=5, last 120 bars) that step up. None when fewer than two pivots exist."""
+    piv = b.pivots_before("low", 5, j, lo=max(0, j - 120))
+    if len(piv) < 2:
+        return None
+    lows = b.l[piv[-3:]]
+    steps = np.diff(lows)
+    return float((steps > 0).mean())
+
+
+def layer_accumulation(ctx, sym, i, horizon) -> LayerResult:
+    """Wyckoff-style accumulation: OBV rising while price is flat, volume drying up inside a base, a spring (undercut of support that recovers), higher swing lows, and
+    delivery % rising while price is flat. Each part is 0-100; a part without data is left out and the coverage says so. The delivery part carries the sign the study fits."""
+    b, j = ctx.bars(sym), ctx.bi(sym, i)
+    if b is None or j is None or j < ACC_MIN_BARS:
+        return LayerResult("accumulation", reason="not enough price history", missing=["history"])
+    parts, miss = {}, []
+    drift, flat = _obv_flat(b, j)
+    if drift is None:
+        miss.append("acc_obv")
+    else:
+        s = _ramp(drift, 0.0, 0.25)
+        parts["obv"] = s if flat else 0.5 * s
+    d = _dryup(b, j)
+    if d is None:
+        miss.append("acc_dryup")
+    else:
+        ratio, in_base = d
+        s = _ramp(1.0 - ratio, 0.0, 0.5)
+        parts["dryup"] = s if in_base else 0.5 * s
+    age = _spring(b, j)
+    parts["spring"] = 0.0 if age is None else float(100.0 * (1.0 - age / 30.0))
+    hl = _higher_lows(b, j)
+    if hl is None:
+        miss.append("acc_higher_lows")
+    else:
+        parts["higher_lows"] = 100.0 * hl
+    dv = ctx.deliv(sym)
+    if dv is not None and not np.isnan(dv[max(0, j - 59):j + 1]).all():
+        rec, pri = dv[j - 19:j + 1], dv[j - 59:j - 19]
+        if np.isnan(rec).sum() <= 10 and np.isnan(pri).sum() <= 20 and not np.isnan(rec).all() and not np.isnan(pri).all():
+            delta = float(np.nanmean(rec) - np.nanmean(pri))
+            s = _ramp(delta, 0.0, 8.0)
+            s = s if flat else 0.5 * s
+            parts["delivery"] = s if ACC_DELIV_SIGN >= 0 else 100.0 - s
+            ddelta = round(delta, 2)
+        else:
+            miss.append("acc_delivery")
+    else:
+        miss.append("acc_delivery")
+    w = {k: ACC_W[k] for k in parts if ACC_W[k] > 0}
+    if not w:
+        return LayerResult("accumulation", reason="no accumulation input", missing=miss)
+    cov = sum(w.values()) / sum(ACC_W.values())
+    score = sum(w[k] * parts[k] for k in w) / sum(w.values())
+    return LayerResult("accumulation", score=float(score), reason=f"obv drift {drift if drift is None else round(drift, 3)}, price {'flat' if flat else 'moving'}, coverage {cov:.0%}", missing=miss,
+                       detail={"parts": {k: round(v, 1) for k, v in parts.items()}, "coverage": round(cov, 3), "price_flat": flat, "obv_drift": None if drift is None else round(drift, 4),
+                               "volume_ratio": None if d is None else round(d[0], 3), "spring_age": age, "higher_lows": hl, "delivery_sign": ACC_DELIV_SIGN})
