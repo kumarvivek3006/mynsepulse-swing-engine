@@ -1,0 +1,352 @@
+"""
+surge_report.py — SURGE OPPORTUNITIES production report (owner's order of 6 Dec 2026, 11:51 IST). "What passes the available layers right now?" — as opposed to
+surge_study.py, which asks "does each layer predict forward returns?" and is untouched.
+
+Runs layers 1-9 on the latest stored daily bar (end of day, stored tables only: no live quotes, no Upstox token) for each of the three horizons, scores the funnel with the
+contract's conviction (weighted mean renormalised over the layers that scored, coverage reported), assigns tiers, then applies the PHASE 1 simplified entry / stop / target
+rules until layers 12-13 exist. Layers 10-13 are not built: price_action and entry_refinement carry weight but have no score (coverage says so); entry_timing and risk_trail are
+replaced by the Phase 1 rules below and flagged as such on every candidate.
+
+Eligibility after the quality gate (stated, not hidden): coverage >= SURGE_MIN_COVERAGE; Weinstein stage 2 for near and medium, stage 1 or 2 for long (the stage layer's own
+stated horizon rule); top half of the day's candidates by conviction (the contract's tiers A/B/C). Trigger status (Phase 1 entry):
+  ready          a close above the prior 52-week high on volume > 1.5x the 50-day average inside the last 5 sessions, and price still at or above that level
+  watchlist      price within 3% of the 52-week high, or the relative-strength rank at a 6-month high, no breakout yet
+  not_actionable everything else that passed layers 1-9 (counted only), and anything whose risk would exceed 8%
+Phase 1 levels: stop = the closer of the lowest low of the last 5 bars and entry - 2.5 x ATR14; T1 = entry + 2 x ATR14; T2 = entry + 3 x ATR14. The trail plan is text only.
+
+Output: JSON in engine_settings (key surge_report) and `SURGE|REPORT|` log lines. Writes nothing else; publishes nothing; no signal row, no whitelist.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import time
+from collections import Counter
+from datetime import datetime, timezone
+
+import numpy as np
+
+import surge_core as S
+import surge_layers_a as LA
+
+log = logging.getLogger("surge.report")
+KEY = "surge_report"
+LOG_PREFIX = S.LOG_PREFIX + "REPORT|"
+
+LAYER_FNS = {"regime": LA.layer_regime, "sector": LA.layer_sector, "fundamental": LA.layer_fundamental, "quality": LA.layer_quality, "rs": LA.layer_rs,
+             "accumulation": LA.layer_accumulation, "smart_money": LA.layer_smart_money, "stage": LA.layer_stage, "technical": LA.layer_technical}
+BUILT = list(LAYER_FNS)
+SCORERS = [n for n in BUILT if n != "quality"]
+
+READY_VOL = float(os.environ.get("SURGE_READY_VOL", "1.5"))
+READY_LOOK = int(os.environ.get("SURGE_READY_LOOK", "5"))
+NEAR_HIGH_PCT = float(os.environ.get("SURGE_WATCH_NEAR_HIGH_PCT", "3.0"))
+RS_HIGH_WINDOW = int(os.environ.get("SURGE_WATCH_RS_WINDOW", "126"))
+SWING_LOOK = int(os.environ.get("SURGE_STOP_SWING_BARS", "5"))
+ATR_STOP_MULT = float(os.environ.get("SURGE_STOP_ATR_MULT", "2.5"))
+T1_ATR = float(os.environ.get("SURGE_T1_ATR", "2"))
+T2_ATR = float(os.environ.get("SURGE_T2_ATR", "3"))
+MAX_RISK_PCT = float(os.environ.get("SURGE_MAX_RISK_PCT", "8"))
+STAGE_OK = {"near": (2,), "medium": (2,), "long": (1, 2)}
+TRAIL_PLAN = "At +2R move to breakeven+0.5R; at +3R trail 20EMA; at +5R trail 10EMA"
+MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "60"))             # per horizon and status; the counts are always complete
+STALE_DAYS = 4
+
+
+def _r(x, nd=2):
+    try:
+        return None if x is None or (isinstance(x, float) and np.isnan(x)) else round(float(x), nd)
+    except (TypeError, ValueError):
+        return None
+
+
+def _tick(x: float) -> float:
+    return round(round(x / 0.05) * 0.05, 2)
+
+
+# ---------------------------------------------------------------------------------------------- Phase 1 entry / levels (pure; unit tested)
+def classify(b, j: int, rs_hist=None) -> dict:
+    """Trigger status on bar j. rs_hist: the symbol's relative-strength percentile over the last RS_HIGH_WINDOW+1 sessions ending at j (or None)."""
+    breakout = None
+    for k in range(max(1, j - READY_LOOK + 1), j + 1):
+        prior_high, rv = b.high52[k - 1], b.relvol[k]
+        if np.isnan(prior_high) or np.isnan(rv):
+            continue
+        if b.c[k] > prior_high and rv > READY_VOL:
+            breakout = {"bar": k, "pivot": float(prior_high), "relvol": float(rv)}          # the latest qualifying bar wins
+    if breakout is not None and b.c[j] >= breakout["pivot"]:
+        return {"status": "ready", **breakout, "sessions_ago": j - breakout["bar"]}
+    h52 = b.high52[j]
+    near = bool(not np.isnan(h52) and h52 > 0 and b.c[j] >= (1.0 - NEAR_HIGH_PCT / 100.0) * h52)
+    rs_high = False
+    if rs_hist is not None:
+        x = np.asarray(rs_hist, float)
+        if np.isfinite(x).sum() >= RS_HIGH_WINDOW // 2 and np.isfinite(x[-1]):
+            rs_high = bool(x[-1] >= np.nanmax(x))
+    if near or rs_high:
+        return {"status": "watchlist", "near_high": near, "rs_6m_high": rs_high, "pct_below_52w_high": _r((1.0 - b.c[j] / h52) * 100.0) if not np.isnan(h52) and h52 > 0 else None,
+                "failed_breakout": breakout is not None}
+    return {"status": "not_actionable"}
+
+
+def levels(b, j: int, entry: float) -> dict | None:
+    """Phase 1 stop / targets from the entry. None when ATR is unavailable or the stop would not sit below the entry."""
+    atr = b.atr14[j]
+    if np.isnan(atr) or atr <= 0 or entry <= 0:
+        return None
+    swing = float(np.min(b.l[max(0, j - SWING_LOOK + 1):j + 1]))
+    atr_stop = entry - ATR_STOP_MULT * atr
+    stop = max(swing, atr_stop) if swing < entry else atr_stop                    # "whichever is closer" to the entry
+    if stop >= entry:
+        return None
+    basis = "5-bar low" if (swing < entry and swing >= atr_stop) else f"{ATR_STOP_MULT:g} x ATR"
+    entry, stop = _tick(entry), _tick(stop)
+    t1, t2 = _tick(entry + T1_ATR * atr), _tick(entry + T2_ATR * atr)
+    risk = entry - stop
+    return {"entry_price": entry, "stop_price": stop, "t1_price": t1, "t2_price": t2, "risk_pct": _r(100.0 * risk / entry), "rr_to_t1": _r((t1 - entry) / risk),
+            "rr_to_t2": _r((t2 - entry) / risk), "atr14": _r(atr), "stop_basis": basis}
+
+
+def trigger_text(trig: dict, lv: dict) -> str:
+    if trig["status"] == "ready":
+        return (f"Broke the 52-week high of {trig['pivot']:,.2f} on {trig['relvol']:.1f}x volume {trig['sessions_ago']} session(s) ago; hold above {trig['pivot']:,.2f}, "
+                f"reference entry {lv['entry_price']:,.2f}")
+    return f"Breakout above {lv['entry_price']:,.2f} (52-week high) on at least {READY_VOL:.1f}x the 50-day average volume"
+
+
+def days_in_stage(b, j: int, stage: int, cap: int = 260) -> tuple[int, bool]:
+    """Consecutive sessions ending at j on the same Weinstein stage. (n, capped): capped means the history ran out (or hit the cap), so the true figure is at least n."""
+    n = 0
+    for k in range(j, -1, -1):
+        st, _ = LA.stage_of(b, k)
+        if st is None:
+            return n, True
+        if st != stage:
+            return n, False
+        n += 1
+        if n >= cap:
+            return n, True
+    return n, True
+
+
+# ---------------------------------------------------------------------------------------------- thesis and breakdown
+def _thesis_part(name: str, r: S.LayerResult) -> str | None:
+    d = r.detail or {}
+    if name == "stage":
+        return "early Stage 2 (crossed in the last 40 sessions)" if d.get("early_stage2") else f"Stage {d.get('stage')} base" if d.get("stage") else None
+    if name == "sector":
+        return f"sector {d.get('sector')} rank {d.get('rank')}/{d.get('n_sectors')}" if d.get("rank") else None
+    if name == "fundamental":
+        m = d.get("metrics") or {}
+        bits = [f"{lbl} {v * 100:+.0f}% YoY" for lbl, v in (("revenue", m.get("rev_yoy")), ("PAT", m.get("pat_yoy"))) if v is not None]
+        return ", ".join(bits) if bits else None
+    if name == "rs":
+        p = d.get("parts") or {}
+        bits = [f"RS {p['universe']:.0f}th percentile"] if "universe" in p else []
+        if d.get("pct_of_52w_high") is not None:
+            bits.append(f"{d['pct_of_52w_high'] * 100:.0f}% of the 52-week high")
+        return ", ".join(bits) or None
+    if name == "accumulation":
+        return "accumulation signs in the base"
+    if name == "smart_money":
+        return "delivery / institutional buying"
+    if name == "technical":
+        return "technical structure intact"
+    return None
+
+
+def key_thesis(res: dict[str, S.LayerResult], trig: dict) -> str:
+    ranked = sorted(((n, r) for n, r in res.items() if n in SCORERS and n != "regime" and r.score is not None and r.score >= 60), key=lambda t: -t[1].score)
+    parts = [p for p in (_thesis_part(n, r) for n, r in ranked[:4]) if p]
+    head = "breakout on volume" if trig["status"] == "ready" else "setting up near the high"
+    return "; ".join(parts + [head]) if parts else head
+
+
+def breakdown(res: dict[str, S.LayerResult], score: float, cov: float) -> dict:
+    out = {}
+    for n in S.LAYERS:
+        r = res.get(n)
+        if n in ("price_action", "entry_refinement"):
+            out[n] = {"status": "not_built", "score": None}
+        elif n in ("entry_timing", "risk_trail"):
+            out[n] = {"status": "phase1_simplified"}
+        elif n == "conviction":
+            out[n] = {"score": _r(score, 1), "coverage_pct": _r(100 * cov, 1)}
+        elif n == "quality":
+            out[n] = {"passed": True, "note": (r.reason or "")[:90], "unchecked": list(r.missing)[:6]}
+        elif r is not None:
+            out[n] = {"score": _r(r.score, 1), "note": (r.reason or "")[:90], "missing": list(r.missing)[:6]}
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- the report
+def compute(ctx, horizons=S.HORIZONS, prog=None) -> dict:
+    P = ctx.panels
+    i = len(P.cal) - 1
+    as_of = ctx.day(i)
+    syms = list(P.close.columns)
+    out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1, "layers_total": len(S.LAYERS), "layers_built": BUILT + ["conviction"],
+           "layers_not_built": ["price_action", "entry_refinement", "entry_timing", "risk_trail"],
+           "coverage_banner": "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship.",
+           "phase1_rules": {"ready": f"close above prior 52w high on volume > {READY_VOL}x the 50d average within the last {READY_LOOK} sessions, still above that level",
+                            "watchlist": f"within {NEAR_HIGH_PCT}% of the 52w high, or RS at a {RS_HIGH_WINDOW // 21}-month high",
+                            "stop": f"closer of the lowest low of the last {SWING_LOOK} bars and entry - {ATR_STOP_MULT} x ATR14", "t1": f"entry + {T1_ATR} x ATR14",
+                            "t2": f"entry + {T2_ATR} x ATR14", "max_risk_pct": MAX_RISK_PCT, "stage": {h: list(v) for h, v in STAGE_OK.items()}},
+           "horizons": {}}
+    for hn in horizons:
+        c = Counter()
+        gate_reasons = Counter()
+        cand = {}
+        for si, s in enumerate(syms):
+            b, j = ctx.bars(s), ctx.bi(s, i)
+            if b is None or j is None or j < 250:
+                c["no_history"] += 1
+                continue
+            if b.date[j] != np.datetime64(as_of, "D"):
+                c["no_bar_on_as_of_day"] += 1
+                continue
+            res, gate = S.run_funnel(LAYER_FNS, ctx, s, i, hn)
+            if gate:
+                c["failed_quality"] += 1
+                gate_reasons[gate.split(";")[0][:70]] += 1
+                continue
+            score, cov, missing = S.conviction(res, hn, "additive")
+            if score is None or cov < S.MIN_COVERAGE:
+                c["thin_coverage"] += 1
+                continue
+            st = res["stage"].detail.get("stage")
+            if st is None:
+                c["stage_unknown"] += 1
+                continue
+            if st not in STAGE_OK[hn]:
+                c["failed_stage"] += 1
+                continue
+            cand[s] = (res, score, cov, st, b, j)
+        tiers = S.assign_tiers({s: v[1] for s, v in cand.items()})
+        rows, nact, too_wide = [], 0, 0
+        for s, (res, score, cov, st, b, j) in cand.items():
+            tier, mult = tiers[s]
+            if tier is None:
+                c["below_tier_cut"] += 1
+                continue
+            rs_hist = P.rs_pct[s].to_numpy(float)[max(0, i - RS_HIGH_WINDOW):i + 1] if s in P.rs_pct.columns else None
+            trig = classify(b, j, rs_hist)
+            if trig["status"] == "not_actionable":
+                nact += 1
+                continue
+            entry = float(b.c[j]) if trig["status"] == "ready" else float(b.high52[j])
+            lv = levels(b, j, entry)
+            if lv is None or lv["risk_pct"] > MAX_RISK_PCT:
+                too_wide += 1
+                continue
+            dis, capped = days_in_stage(b, j, st)
+            sec = res["sector"].detail
+            rows.append({"symbol": s, "horizon": hn, "trigger_status": trig["status"], "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
+                         "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": trigger_text(trig, lv), **lv,
+                         "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": TRAIL_PLAN,
+                         "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
+            if prog and len(rows) % 20 == 0:
+                prog(f"{hn}: {len(rows)} rows")
+        rows.sort(key=lambda r: (-(r["trigger_status"] == "ready"), -r["score"]))
+        counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
+                  "quality_reasons": dict(gate_reasons.most_common(6)), "thin_coverage": c["thin_coverage"], "stage_unknown": c["stage_unknown"], "failed_stage": c["failed_stage"],
+                  "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_too_wide": too_wide,
+                  "ready": sum(r["trigger_status"] == "ready" for r in rows), "watchlist": sum(r["trigger_status"] == "watchlist" for r in rows)}
+        ready = [r for r in rows if r["trigger_status"] == "ready"][:MAX_ROWS]
+        watch = [r for r in rows if r["trigger_status"] == "watchlist"][:MAX_ROWS]
+        covs = [r["coverage_pct"] for r in rows]
+        out["horizons"][hn] = {"span": S.HORIZON_SPAN[hn], "counts": counts, "ready": ready, "watchlist": watch,
+                               "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejection_line": rejection_line(counts)}
+    out["summary"] = summary(out)
+    return out
+
+
+def rejection_line(c: dict) -> str:
+    return (f"{c['failed_quality']} failed quality, {c['failed_stage']} failed stage, {c['thin_coverage'] + c['stage_unknown'] + c['no_history'] + c['no_bar_on_as_of_day']} lacked data, "
+            f"{c['below_tier_cut']} below the conviction cut, {c['passed_layers_1_9']} passed layers 1-9 — {c['ready']} ready, {c['watchlist']} watchlist, "
+            f"{c['not_actionable']} not actionable, {c['risk_too_wide']} risk over {MAX_RISK_PCT:g}%")
+
+
+def summary(out: dict) -> dict:
+    ready, watch, na = set(), set(), 0
+    covs = []
+    for hn, h in out["horizons"].items():
+        ready |= {r["symbol"] for r in h["ready"]}
+        watch |= {r["symbol"] for r in h["watchlist"]}
+        na += h["counts"]["not_actionable"]
+        if h["coverage_pct_range"]:
+            covs += h["coverage_pct_range"]
+    return {"ready_rows": sum(h["counts"]["ready"] for h in out["horizons"].values()), "watchlist_rows": sum(h["counts"]["watchlist"] for h in out["horizons"].values()),
+            "not_actionable_rows": na, "ready_symbols": len(ready), "watchlist_symbols": len(watch - ready),
+            "coverage_pct_range": [min(covs), max(covs)] if covs else None}
+
+
+def render(out: dict) -> str:
+    L = [f"as of {out.get('as_of')} close · {out.get('universe')} symbols · layers active {out.get('layers_active')}/{out.get('layers_total')} · state {out.get('state')} · "
+         f"{out.get('runtime_sec')}s"]
+    if out.get("error"):
+        L.append(f"ERROR {out['error']}")
+    for hn, h in (out.get("horizons") or {}).items():
+        L.append(f"[{hn} · {h['span']}] {h['rejection_line']}")
+        if h["coverage_pct_range"]:
+            L.append(f"  coverage {h['coverage_pct_range'][0]}-{h['coverage_pct_range'][1]}%")
+        for r in (h["ready"][:5] + h["watchlist"][:3]):
+            L.append(f"  {r['trigger_status'].upper():9} {r['symbol']:12} tier {r['tier']} score {r['score']} cov {r['coverage_pct']}% entry {r['entry_price']} stop {r['stop_price']} "
+                     f"({r['risk_pct']}%) T1 {r['t1_price']} T2 {r['t2_price']} rr1 {r['rr_to_t1']} | {r['key_thesis']}")
+    L.append(f"summary {json.dumps(out.get('summary'))}")
+    return "\n".join(L)
+
+
+def log_markdown(md: str) -> int:
+    n = 0
+    for line in md.splitlines():
+        for i in range(0, max(len(line), 1), 1400):
+            log.info("%s%s", LOG_PREFIX, line[i:i + 1400])
+            n += 1
+    return n
+
+
+def run(conn=None, trigger: str = "manual") -> dict:
+    from ingest import connect
+    import surge_data as SD
+    own = conn is None
+    conn = conn or connect()
+    t0 = time.time()
+    out = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "trigger": trigger, "state": "running", "note": "End-of-day report on stored data. Not a trade signal."}
+    try:
+        ctx = SD.build_ctx(conn)
+        out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m)))
+        last = ctx.day(len(ctx.panels.cal) - 1)
+        out["stale"] = (datetime.now(timezone.utc).date() - last).days > STALE_DAYS
+        out["state"] = "done"
+    except Exception as e:                                                             # noqa: BLE001
+        log.exception("surge report failed")
+        out["state"], out["error"] = "failed", f"{type(e).__name__}: {e}"[:300]
+    out["runtime_sec"] = round(time.time() - t0)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("insert into engine_settings (key, value, updated_at) values (%s, %s::jsonb, now()) "
+                        "on conflict (key) do update set value = excluded.value, updated_at = now()", (KEY, json.dumps(out, default=str)))
+        conn.commit()
+    except Exception:                                                                  # noqa: BLE001
+        conn.rollback()
+        log.exception("could not store the surge report")
+    try:
+        log_markdown(render(out))
+    finally:
+        if own:
+            conn.close()
+    return out
+
+
+def read_latest(conn) -> dict | None:
+    with conn.cursor() as cur:
+        cur.execute("select value, updated_at from engine_settings where key = %s", (KEY,))
+        r = cur.fetchone()
+    if not r:
+        return None
+    v = r[0] if isinstance(r[0], dict) else json.loads(r[0])
+    v["stored_at"] = str(r[1])
+    return v

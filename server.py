@@ -2046,6 +2046,13 @@ try:
 except Exception:                                    # noqa: BLE001
     logging.getLogger("verification").exception("Verification routes not registered (live service unaffected)")
 
+# Surge Opportunities production report (read-only apart from starting its own job). Isolated like the others.
+try:
+    import surge_routes
+    surge_routes.register(app, require_internal_key=require_internal_key)
+except Exception:                                    # noqa: BLE001
+    logging.getLogger("surge").exception("Surge routes not registered (live service unaffected)")
+
 # Engine 2 (shadow-mode research engine). Isolated: its failure to load cannot affect the live service.
 try:
     import e2_service

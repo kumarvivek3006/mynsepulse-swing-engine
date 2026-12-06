@@ -268,6 +268,17 @@ def _surge_study_if_idle() -> dict:
     return _spawn("surge_study", "boot")
 
 
+def _surge_report_if_idle(trigger: str = "boot") -> dict:
+    """Surge Opportunities production report (owner's order of 6 Dec 11:51 IST): layers 1-9 on the stored end-of-day data. Reads stored tables only, no Upstox token, writes one
+    engine_settings row. Boot run and the 19:30 IST daily run both land here; switch off with SURGE_REPORT_BOOT=0 / SURGE_REPORT_DAILY=0."""
+    flag = "SURGE_REPORT_BOOT" if trigger == "boot" else "SURGE_REPORT_DAILY"
+    if os.environ.get(flag, "1") != "1":
+        return {"skipped": f"{flag} is not 1"}
+    if _running_here():
+        return {"skipped": "a validation run is in progress"}
+    return _spawn("surge_report", trigger)
+
+
 def _t1cov_if_idle() -> dict:
     """Boot job: Tier 1 data coverage probe (delivery %, results calendar, sector map). Read-only; measurement only."""
     if os.environ.get("E2_T1COV_BOOT", "0") != "1":
@@ -564,6 +575,11 @@ def schedule(scheduler, guarded, ist) -> None:
                           args=["engine2_t1inv", _t1inv_if_idle], id="engine2_t1inv_boot", replace_existing=True)
         scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=47), timezone=ist),
                           args=["surge_study", _surge_study_if_idle], id="surge_study_boot", replace_existing=True)
+        scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=8), timezone=ist),
+                          args=["surge_report", lambda: _surge_report_if_idle("boot")], id="surge_report_boot", replace_existing=True)
+        scheduler.add_job(guarded, CronTrigger(hour=19, minute=30, timezone=ist),
+                          args=["surge_report", lambda: _surge_report_if_idle("daily")], id="surge_report_daily", replace_existing=True,
+                          misfire_grace_time=3600, coalesce=True, max_instances=1)
         scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=12), timezone=ist),
                           args=["engine2_probe30", _probe30_if_idle], id="engine2_probe30_boot", replace_existing=True)
         scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour=20, minute=5, timezone=ist),
@@ -1178,6 +1194,9 @@ if __name__ == "__main__":                                    # the child proces
     elif kind == "t1inv":
         import e2_t1inv
         print(json.dumps({k: v for k, v in e2_t1inv.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
+    elif kind == "surge_report":
+        import surge_report
+        print(json.dumps({k: v for k, v in surge_report.run(trigger=trig).items() if k in ("state", "runtime_sec", "error", "as_of", "summary")}, default=str))
     elif kind == "surge_study":
         import surge_study
         print(json.dumps({k: v for k, v in surge_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
