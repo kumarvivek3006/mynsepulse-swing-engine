@@ -71,9 +71,29 @@ class SurgeCtx:
     data: object = None                              # e2_backtest.Data (frames per symbol, vix, industry)
     fund: dict[str, S.AsOf] = field(default_factory=dict)
     share: dict[str, S.AsOf] = field(default_factory=dict)
+    cache: dict = field(default_factory=dict)            # per-run memo for cross-sectional work (percentiles per day, rolling highs)
 
     def day(self, i: int) -> date:
         return self.panels.cal[i].date()
+
+    def bars(self, sym: str):
+        """Per-symbol arrays (e2_features.Bars), built once. None when the symbol has too little history."""
+        k = ("bars", sym)
+        if k not in self.cache:
+            import e2_features as F
+            df = self.data.frames.get(sym) if self.data is not None else None
+            self.cache[k] = F.compute_features(sym, df) if df is not None else None
+        return self.cache[k]
+
+    def bi(self, sym: str, i: int) -> int | None:
+        """Index of the symbol's own bar for panel day i: the bar on that date, else the latest one before it (never after). None when there is none."""
+        import numpy as np
+        b = self.bars(sym)
+        if b is None:
+            return None
+        d = np.datetime64(self.panels.cal[i].date(), "D")
+        j = int(np.searchsorted(b.date, d, side="right")) - 1
+        return j if j >= 0 else None
 
 
 def build_ctx(conn, window_bars: int | None = None) -> SurgeCtx:
