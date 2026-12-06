@@ -420,6 +420,11 @@ def render(out: dict) -> str:
         if c.get("setup_armed") is not None:
             un = [r for r in h["watchlist"] if r.get("arming_criteria_detail")]
             rates = ", ".join(f"{k} {sum(r['arming_criteria_detail'][k] for r in un)}" for k in AR.CRITERIA) if un else "none"
+            def spread(key, src="arming_values"):
+                xs = sorted(r[src][key] for r in un if r.get(src) and r[src].get(key) is not None)
+                return f"{key} {xs[0]}/{xs[len(xs) // 2]}/{xs[-1]}" if xs else f"{key} n/a"
+            L.append("  arming values among un-broken rows (min/median/max): " + ", ".join(spread(k) for k in ("distance_to_pivot_pct", "volume_ratio", "atr_pct_rank", "close_range_pct", "rs_percentile")) +
+                     f" | thresholds: <= {AR.PROX_PCT}% / < {AR.VOL_DRY} / <= {AR.ATR_PCTL_MAX} / <= {AR.TIGHT_PCT}% / at 6-month high")
             L.append(f"  setup states: {c['setup_armed']} armed, {c['setup_watching']} watching, {c['setup_watchlist']} watchlist, {c['setup_fresh']} fresh, {c['setup_late']} late | "
                      f"criteria true among the {len(un)} un-broken rows: {rates}")
         shown = h["ready"][:15] + [r for r in h["watchlist"] if r.get("setup_state") == "armed"][:10] + [r for r in h["watchlist"] if r.get("setup_state") != "armed"][:3]
