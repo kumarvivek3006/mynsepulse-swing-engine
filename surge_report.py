@@ -344,6 +344,13 @@ def render(out: dict) -> str:
         L.append(f"[{hn} · {h['span']}] {h['rejection_line']}")
         if h["coverage_pct_range"]:
             L.append(f"  coverage {h['coverage_pct_range'][0]}-{h['coverage_pct_range'][1]}%")
+        rr = [r["rr_to_t1"] for r in h["ready"] + h["watchlist"] if r.get("rr_to_t1") is not None]
+        if rr:
+            st, t1p = sorted(r["stop_atr"] for r in h["ready"] + h["watchlist"] if r.get("stop_atr") is not None), sorted(r["t1_pct"] for r in h["ready"] + h["watchlist"] if r.get("t1_pct") is not None)
+            L.append(f"  R:R to T1 over {len(rr)} rows: at 2.0 {sum(1.999 <= x < 2.25 for x in rr)}, at 2.5 {sum(2.25 <= x < 2.75 for x in rr)}, at 3.0+ {sum(x >= 2.75 for x in rr)}, below 2 {sum(x < 1.999 for x in rr)}; "
+                     f"stop {st[0]}/{st[len(st) // 2]}/{st[-1]} ATR (min/median/max); T1 {t1p[0]}/{t1p[len(t1p) // 2]}/{t1p[-1]}% from entry")
+        for x in h.get("rejected_by_risk_cap") or []:
+            L.append(f"  RISK-CAP REJECT {x['symbol']:12} {x['status']:9} risk {x['risk_pct']}% > cap {x['cap_pct']}% ({x['stop_basis']}, stop {x['stop_atr']} ATR, ATR {x['atr14']}, entry {x['entry_price']}) tier {x['tier']} score {x['score']}; would pass at: {', '.join(x['would_pass_at']) or 'none'}")
         for r in (h["ready"][:5] + h["watchlist"][:3]):
             L.append(f"  {r['status'].upper():9} {r['symbol']:12} tier {r['tier']} score {r['score']} cov {r['coverage_pct']}% entry {r['entry_price']} stop {r['stop_price']} "
                      f"({r['risk_pct']}%) T1 {r['t1_price']} T2 {r['t2_price']} rr1 {r['rr_to_t1']} | {r['key_thesis']}")
