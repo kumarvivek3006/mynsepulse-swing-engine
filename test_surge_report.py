@@ -64,18 +64,37 @@ rs_up = np.linspace(50, 90, 127)
 check("RS at a 6-month high puts a far-from-high stock on the watchlist", R.classify(bars(far), 299, rs_up)["status"] == "watchlist" and R.classify(bars(far), 299, rs_up)["rs_6m_high"])
 check("RS below its own 6-month peak does not", R.classify(bars(far), 299, np.concatenate([rs_up[:-5], [50] * 5]))["status"] == "not_actionable")
 
-print("Phase 1 levels")
-lv = R.levels(b0, 299, float(b0.c[299]))
-check("stop below entry, T1 < T2 above entry, 2x and 3x ATR", lv is not None and lv["stop_price"] < lv["entry_price"] < lv["t1_price"] < lv["t2_price"])
-check("T1 is entry + 2 ATR and T2 is entry + 3 ATR (to the 0.05 tick)", abs(lv["t1_price"] - (lv["entry_price"] + 2 * b0.atr14[299])) < 0.06 and abs(lv["t2_price"] - (lv["entry_price"] + 3 * b0.atr14[299])) < 0.06)
-check("stop is the closer of the 5-bar low and entry - 2.5 ATR", lv["stop_price"] >= round(round((lv["entry_price"] - 2.5 * b0.atr14[299]) / 0.05) * 0.05, 2) - 0.051 and
-      lv["stop_price"] >= round(round(float(np.min(b0.l[295:300])) / 0.05) * 0.05, 2) - 0.051)
-check("risk percentage and R:R are internally consistent", abs(lv["risk_pct"] - 100 * (lv["entry_price"] - lv["stop_price"]) / lv["entry_price"]) < 0.01 and
-      abs(lv["rr_to_t1"] - (lv["t1_price"] - lv["entry_price"]) / (lv["entry_price"] - lv["stop_price"])) < 0.02)
+print("levels by horizon (stop by ATR width, targets at 2x / 3x the stop distance)")
+for hn in ("near", "medium", "long"):
+    lv = R.levels(b0, 299, float(b0.c[299]), hn)
+    atr = b0.atr14[299]
+    check(f"{hn}: stop below entry, T1 < T2 above entry", lv is not None and lv["stop_price"] < lv["entry_price"] < lv["t1_price"] < lv["t2_price"])
+    d = lv["entry_price"] - lv["stop_price"]
+    check(f"{hn}: T1 = entry + 2 x stop distance and T2 = entry + 3 x (to the tick); R:R is 2.0 and 3.0", abs(lv["t1_price"] - (lv["entry_price"] + 2 * d)) < 0.011 and
+          abs(lv["t2_price"] - (lv["entry_price"] + 3 * d)) < 0.011 and lv["rr_to_t1"] == 2.0 and lv["rr_to_t2"] == 3.0, str(lv))
+    check(f"{hn}: stop no wider than {R.STOP_ATR[hn]:g} x ATR (to the tick) and no wider than the 5-bar low", d <= R.STOP_ATR[hn] * atr + 0.051 and
+          lv["stop_price"] >= round(round(float(np.min(b0.l[295:300])) / 0.05) * 0.05, 2) - 0.051)
+    check(f"{hn}: risk percentage is the stop distance over entry", abs(lv["risk_pct"] - 100 * d / lv["entry_price"]) < 0.01)
 wide = bars(np.concatenate([np.linspace(100, 150, 295), [150, 120, 100, 160, 150]]), spread=0.06)
-lw = R.levels(wide, 299, 150.0)
-check("a volatile stock's stop is far (the report skips it above 8% risk)", lw is not None and lw["risk_pct"] > R.MAX_RISK_PCT, str(lw))
+lws = {h: R.levels(wide, 299, 150.0, h) for h in ("near", "medium", "long")}
+check("a volatile stock's stop is wider for a longer horizon, and it breaks the near-term cap while a calmer stock does not",
+      lws["near"]["risk_pct"] < lws["medium"]["risk_pct"] < lws["long"]["risk_pct"] and lws["near"]["risk_pct"] > 0 and lws["long"]["risk_pct"] > R.RISK_CAP["long"], str(lws))
+check("risk caps are 6 / 7 / 8 and stops 1.5 / 2.0 / 2.5 ATR", R.RISK_CAP == {"near": 6.0, "medium": 7.0, "long": 8.0} and R.STOP_ATR == {"near": 1.5, "medium": 2.0, "long": 2.5})
 check("no ATR, no levels", R.levels(bars(np.linspace(100, 110, 8)), 7, 110.0) is None)
+
+print("trigger / fill labelling")
+import datetime as dt
+check("next session after a Friday is Monday", R.next_session(dt.date(2026, 12, 4)) == dt.date(2026, 12, 7))
+check("next session skips a closure", R.next_session(dt.date(2026, 12, 24), lambda d: d == dt.date(2026, 12, 25)) == dt.date(2026, 12, 28))
+trg = {"status": "ready", "bar": 297, "pivot": 150.0, "relvol": 2.4, "sessions_ago": 2}
+lv0 = R.levels(b0, 299, float(b0.c[299]), "long")
+tf = R.trigger_fields(trg, lv0, b0, 299, dt.date(2026, 12, 4), dt.date(2026, 12, 7))
+check("ready: trigger confirmed, fill at the next open, both prices equal the last close, dates present", tf["trigger_status"] == "confirmed" and tf["fill_status"] == "next_open" and
+      tf["fill_estimate"] == "next_open" and tf["trigger_date"] == "2026-12-04" and tf["fill_date"] == "2026-12-07" and tf["trigger_price"] == tf["fill_price_estimate"] == tf["estimated_fill"] == lv0["entry_price"], str(tf))
+check("ready labels read 'Trigger: ... (4 Dec close)' and 'Fill: ... at 7 Dec open (est.)'", "(4 Dec close)" in tf["trigger_label"] and tf["trigger_label"].startswith("Trigger:") and
+      "7 Dec open (est.)" in tf["fill_label"] and tf["fill_label"].startswith("Fill:"), tf["trigger_label"] + " | " + tf["fill_label"])
+tw = R.trigger_fields({"status": "watchlist"}, lv0, b0, 299, dt.date(2026, 12, 4), dt.date(2026, 12, 7))
+check("watchlist: pending, no fill price, no trigger date", tw["trigger_status"] == "pending" and tw["fill_price_estimate"] is None and tw["trigger_date"] is None and tw["fill_date"] is None)
 
 print("report on a synthetic market")
 data = SM.make_market(n_stocks=70, n_days=760, seed=21)
@@ -92,17 +111,21 @@ check("three horizons, the banner says 10 of 14 layers, the not-built layers are
 for hn, h in out["horizons"].items():
     c = h["counts"]
     accounted = (c["no_history"] + c["no_bar_on_as_of_day"] + c["failed_quality"] + c["thin_coverage"] + c["stage_unknown"] + c["failed_stage"] + c["below_tier_cut"] +
-                 c["not_actionable"] + c["risk_too_wide"] + c["ready"] + c["watchlist"])
+                 c["not_actionable"] + c["risk_pct_exceeds_cap"] + c["levels_unavailable"] + c["ready"] + c["watchlist"])
     check(f"{hn}: every symbol is accounted for in exactly one rejection or outcome bucket", accounted == c["universe"], f"{accounted} vs {c['universe']} {c}")
-    check(f"{hn}: passed layers 1-9 = not actionable + too wide + ready + watchlist", c["passed_layers_1_9"] == c["not_actionable"] + c["risk_too_wide"] + c["ready"] + c["watchlist"], str(c))
+    check(f"{hn}: passed layers 1-9 = not actionable + too wide + ready + watchlist", c["passed_layers_1_9"] == c["not_actionable"] + c["risk_pct_exceeds_cap"] + c["levels_unavailable"] + c["ready"] + c["watchlist"], str(c))
+    check(f"{hn}: the rejected-by-risk-cap list matches its count, every entry is over this horizon's cap, and no row is", len(h["rejected_by_risk_cap"]) == c["risk_pct_exceeds_cap"] and
+          all(x["risk_pct"] > R.RISK_CAP[hn] and x["risk_pct_cap_violated"] and x["reason"] == "risk_pct_exceeds_cap" for x in h["rejected_by_risk_cap"]) and
+          all(r["risk_pct"] <= R.RISK_CAP[hn] and r["risk_pct_cap_violated"] is False for r in h["ready"] + h["watchlist"]))
 rows = [r for h in out["horizons"].values() for r in h["ready"] + h["watchlist"]]
 print(f"      ({len(rows)} candidate rows on the synthetic market)")
 check("coverage never exceeds what the built layers can carry (no price_action / entry_refinement weight)", all(r["coverage_pct"] <= 94.01 for r in rows) and
       all(set(r["missing_layers"]) >= {"price_action", "entry_refinement"} for r in rows))
-check("every row: stop < entry < T1 < T2, risk <= 8%, tier A/B/C, score 0-100", all(r["stop_price"] < r["entry_price"] < r["t1_price"] < r["t2_price"] and r["risk_pct"] <= R.MAX_RISK_PCT and
+check("every row: stop < entry < T1 < T2, risk within its horizon cap, R:R to T1 >= 2, tier A/B/C, score 0-100", all(r["stop_price"] < r["entry_price"] < r["t1_price"] < r["t2_price"] and r["risk_pct"] <= R.RISK_CAP[r["horizon"]] and r["rr_to_t1"] >= 2.0 and
       r["tier"] in "ABC" and 0 <= r["score"] <= 100 for r in rows))
 check("rows carry the order's fields", all({"symbol", "horizon", "score", "tier", "coverage_pct", "layer_breakdown", "sector_name", "sector_rank", "stage", "key_thesis", "entry_price", "stop_price",
-                                          "t1_price", "t2_price", "risk_pct", "rr_to_t1", "trigger_condition", "days_in_stage", "trail_plan", "trigger_status"} <= set(r) for r in rows))
+                                          "t1_price", "t2_price", "risk_pct", "rr_to_t1", "trigger_condition", "days_in_stage", "trail_plan", "trigger_status", "status", "trigger_date", "trigger_price", "fill_estimate",
+                                          "fill_price_estimate", "risk_pct_cap_violated"} <= set(r) for r in rows))
 check("stage rule: near and medium rows are Stage 2; long rows Stage 1 or 2", all(r["stage"] == 2 for h in ("near", "medium") for r in out["horizons"][h]["ready"] + out["horizons"][h]["watchlist"]) and
       all(r["stage"] in (1, 2) for r in out["horizons"]["long"]["ready"] + out["horizons"]["long"]["watchlist"]))
 check("layer breakdown lists all 14 layers with the unbuilt ones flagged", all(len(r["layer_breakdown"]) == 14 and r["layer_breakdown"]["price_action"]["status"] == "not_built" and

@@ -23,7 +23,7 @@ import logging
 import os
 import time
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 
@@ -44,10 +44,13 @@ READY_LOOK = int(os.environ.get("SURGE_READY_LOOK", "5"))
 NEAR_HIGH_PCT = float(os.environ.get("SURGE_WATCH_NEAR_HIGH_PCT", "3.0"))
 RS_HIGH_WINDOW = int(os.environ.get("SURGE_WATCH_RS_WINDOW", "126"))
 SWING_LOOK = int(os.environ.get("SURGE_STOP_SWING_BARS", "5"))
-ATR_STOP_MULT = float(os.environ.get("SURGE_STOP_ATR_MULT", "2.5"))
-T1_ATR = float(os.environ.get("SURGE_T1_ATR", "2"))
-T2_ATR = float(os.environ.get("SURGE_T2_ATR", "3"))
-MAX_RISK_PCT = float(os.environ.get("SURGE_MAX_RISK_PCT", "8"))
+# Horizon-specific stop width and risk cap (owner's order of 6 Dec 12:29 IST, replacing the single 2.5 ATR / 8% / T1 = 2 ATR rule). Targets are multiples of the stop distance, so every
+# card is at least 2:1 to T1 by construction.
+STOP_ATR = {"near": float(os.environ.get("SURGE_STOP_ATR_NEAR", "1.5")), "medium": float(os.environ.get("SURGE_STOP_ATR_MEDIUM", "2.0")), "long": float(os.environ.get("SURGE_STOP_ATR_LONG", "2.5"))}
+RISK_CAP = {"near": float(os.environ.get("SURGE_RISK_CAP_NEAR", "6")), "medium": float(os.environ.get("SURGE_RISK_CAP_MEDIUM", "7")), "long": float(os.environ.get("SURGE_RISK_CAP_LONG", "8"))}
+T1_R = float(os.environ.get("SURGE_T1_R", "2"))
+T2_R = float(os.environ.get("SURGE_T2_R", "3"))
+CAP_REJECTS_MAX = 120
 STAGE_OK = {"near": (2,), "medium": (2,), "long": (1, 2)}
 TRAIL_PLAN = "At +2R move to breakeven+0.5R; at +3R trail 20EMA; at +5R trail 10EMA"
 MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "60"))             # per horizon and status; the counts are always complete
@@ -95,29 +98,63 @@ def classify(b, j: int, rs_hist=None) -> dict:
     return {"status": "not_actionable"}
 
 
-def levels(b, j: int, entry: float) -> dict | None:
-    """Phase 1 stop / targets from the entry. None when ATR is unavailable or the stop would not sit below the entry."""
+def levels(b, j: int, entry: float, horizon: str = "long") -> dict | None:
+    """Stop / targets from the entry. Stop = the closer of the lowest low of the last SWING_LOOK bars and entry - STOP_ATR[horizon] x ATR14; T1 / T2 = entry + 2 / 3 x the stop distance.
+    None when ATR is unavailable or the stop would not sit below the entry."""
     atr = b.atr14[j]
     if np.isnan(atr) or atr <= 0 or entry <= 0:
         return None
+    mult = STOP_ATR[horizon]
     swing = float(np.min(b.l[max(0, j - SWING_LOOK + 1):j + 1]))
-    atr_stop = entry - ATR_STOP_MULT * atr
+    atr_stop = entry - mult * atr
     stop = max(swing, atr_stop) if swing < entry else atr_stop                    # "whichever is closer" to the entry
     if stop >= entry:
         return None
-    basis = "5-bar low" if (swing < entry and swing >= atr_stop) else f"{ATR_STOP_MULT:g} x ATR"
+    basis = f"{SWING_LOOK}-bar low" if (swing < entry and swing >= atr_stop) else f"{mult:g} x ATR"
     entry, stop = _tick(entry), _tick(stop)
-    t1, t2 = _tick(entry + T1_ATR * atr), _tick(entry + T2_ATR * atr)
-    risk = entry - stop
-    return {"entry_price": entry, "stop_price": stop, "t1_price": t1, "t2_price": t2, "risk_pct": _r(100.0 * risk / entry), "rr_to_t1": _r((t1 - entry) / risk),
-            "rr_to_t2": _r((t2 - entry) / risk), "atr14": _r(atr), "stop_basis": basis}
+    d = _tick(entry - stop)                                                       # stop_d, a whole number of ticks
+    if d <= 0:
+        return None
+    t1, t2 = _tick(entry + T1_R * d), _tick(entry + T2_R * d)
+    return {"entry_price": entry, "stop_price": stop, "t1_price": t1, "t2_price": t2, "risk_pct": _r(100.0 * d / entry), "rr_to_t1": _r((t1 - entry) / d), "rr_to_t2": _r((t2 - entry) / d),
+            "stop_distance": _r(d), "stop_atr": _r(d / atr), "t1_pct": _r(100.0 * (t1 - entry) / entry), "t2_pct": _r(100.0 * (t2 - entry) / entry), "atr14": _r(atr), "stop_basis": basis}
 
 
-def trigger_text(trig: dict, lv: dict) -> str:
+def next_session(d, is_holiday=None):
+    """The next weekday after d that is not a full market closure (is_holiday(date) -> bool, optional). An estimate: it cannot know an unscheduled closure."""
+    n = d + timedelta(days=1)
+    for _ in range(21):
+        if n.weekday() < 5 and not (is_holiday and is_holiday(n)):
+            return n
+        n += timedelta(days=1)
+    return n
+
+
+def _dm(d) -> str:
+    return f"{d.day} {d:%b}"
+
+
+def _px(x) -> str:
+    return f"{x:,.2f}"
+
+
+def trigger_text(trig: dict, lv: dict, as_of=None, fill=None) -> str:
     if trig["status"] == "ready":
-        return (f"Broke the 52-week high of {trig['pivot']:,.2f} on {trig['relvol']:.1f}x volume {trig['sessions_ago']} session(s) ago; hold above {trig['pivot']:,.2f}, "
-                f"reference entry {lv['entry_price']:,.2f}")
-    return f"Breakout above {lv['entry_price']:,.2f} (52-week high) on at least {READY_VOL:.1f}x the 50-day average volume"
+        return (f"Trigger confirmed: {_dm(as_of)} close. Fill at: {_dm(fill)} open (estimate). Broke the 52-week high of {_px(trig['pivot'])} on {trig['relvol']:.1f}x volume "
+                f"{trig['sessions_ago']} session(s) ago; hold above {_px(trig['pivot'])}")
+    return f"Breakout above {_px(lv['entry_price'])} (52-week high) on at least {READY_VOL:.1f}x the 50-day average volume"
+
+
+def trigger_fields(trig: dict, lv: dict, b, j: int, as_of, fill) -> dict:
+    """Trigger / fill labelling (owner's order of 6 Dec 12:29 IST). Ready: the trigger is confirmed by the as-of close; the fill is the next session's open, estimated at that close
+    (the real open can gap). Watchlist: nothing has triggered yet."""
+    if trig["status"] == "ready":
+        px = lv["entry_price"]
+        return {"trigger_status": "confirmed", "fill_status": "next_open", "trigger_date": str(as_of), "breakout_date": str(np.datetime_as_string(b.date[trig["bar"]], unit="D")),
+                "trigger_price": px, "estimated_fill": px, "fill_estimate": "next_open", "fill_price_estimate": px, "fill_date": str(fill),
+                "trigger_label": f"Trigger: ₹{_px(px)} ({_dm(as_of)} close)", "fill_label": f"Fill: ₹{_px(px)} at {_dm(fill)} open (est.)"}
+    return {"trigger_status": "pending", "fill_status": "on_trigger", "trigger_date": None, "breakout_date": None, "trigger_price": lv["entry_price"], "estimated_fill": None, "fill_estimate": "on_trigger", "fill_price_estimate": None, "fill_date": None,
+            "trigger_label": f"Trigger: above ₹{_px(lv['entry_price'])} (52-week high) on volume", "fill_label": "Fill: next open after the trigger (not yet triggered)"}
 
 
 def days_in_stage(b, j: int, stage: int, cap: int = 260) -> tuple[int, bool]:
@@ -186,18 +223,20 @@ def breakdown(res: dict[str, S.LayerResult], score: float, cov: float) -> dict:
 
 
 # ---------------------------------------------------------------------------------------------- the report
-def compute(ctx, horizons=S.HORIZONS, prog=None) -> dict:
+def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     P = ctx.panels
     i = len(P.cal) - 1
     as_of = ctx.day(i)
+    fill = next_session(as_of, is_holiday)
     syms = list(P.close.columns)
     out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1, "layers_total": len(S.LAYERS), "layers_built": BUILT + ["conviction"],
            "layers_not_built": ["price_action", "entry_refinement", "entry_timing", "risk_trail"],
            "coverage_banner": "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship.",
            "phase1_rules": {"ready": f"close above prior 52w high on volume > {READY_VOL}x the 50d average within the last {READY_LOOK} sessions, still above that level",
                             "watchlist": f"within {NEAR_HIGH_PCT}% of the 52w high, or RS at a {RS_HIGH_WINDOW // 21}-month high",
-                            "stop": f"closer of the lowest low of the last {SWING_LOOK} bars and entry - {ATR_STOP_MULT} x ATR14", "t1": f"entry + {T1_ATR} x ATR14",
-                            "t2": f"entry + {T2_ATR} x ATR14", "max_risk_pct": MAX_RISK_PCT, "stage": {h: list(v) for h, v in STAGE_OK.items()}},
+                            "stop": f"closer of the lowest low of the last {SWING_LOOK} bars and entry - N x ATR14 (N by horizon)", "stop_atr": STOP_ATR,
+                            "t1": f"entry + {T1_R:g} x stop distance", "t2": f"entry + {T2_R:g} x stop distance", "max_risk_pct": RISK_CAP, "stage": {h: list(v) for h, v in STAGE_OK.items()},
+                            "fill": "trigger confirmed on the as-of close; fill estimated at the next session's open"},
            "horizons": {}}
     for hn in horizons:
         c = Counter()
@@ -229,7 +268,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None) -> dict:
                 continue
             cand[s] = (res, score, cov, st, b, j)
         tiers = S.assign_tiers({s: v[1] for s, v in cand.items()})
-        rows, nact, too_wide = [], 0, 0
+        rows, nact, no_lv, rejects = [], 0, 0, []
         for s, (res, score, cov, st, b, j) in cand.items():
             tier, mult = tiers[s]
             if tier is None:
@@ -241,29 +280,37 @@ def compute(ctx, horizons=S.HORIZONS, prog=None) -> dict:
                 nact += 1
                 continue
             entry = float(b.c[j]) if trig["status"] == "ready" else float(b.high52[j])
-            lv = levels(b, j, entry)
-            if lv is None or lv["risk_pct"] > MAX_RISK_PCT:
-                too_wide += 1
+            lv = levels(b, j, entry, hn)
+            if lv is None:
+                no_lv += 1
+                continue
+            if lv["risk_pct"] > RISK_CAP[hn]:
+                rejects.append({"symbol": s, "horizon": hn, "status": trig["status"], "reason": "risk_pct_exceeds_cap", "risk_pct_cap_violated": True, "risk_pct": lv["risk_pct"], "cap_pct": RISK_CAP[hn],
+                                "stop_basis": lv["stop_basis"], "stop_atr": lv["stop_atr"], "atr14": lv["atr14"], "entry_price": lv["entry_price"], "score": _r(score, 1), "tier": tier,
+                                "would_pass_at": [h2 for h2 in S.HORIZONS if h2 != hn and (lv2 := levels(b, j, entry, h2)) is not None and lv2["risk_pct"] <= RISK_CAP[h2] and
+                                                  st in STAGE_OK[h2]]})
                 continue
             dis, capped = days_in_stage(b, j, st)
             sec = res["sector"].detail
-            rows.append({"symbol": s, "horizon": hn, "trigger_status": trig["status"], "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
+            rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": trigger_text(trig, lv), **lv,
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": trigger_text(trig, lv, as_of, fill), **lv, **trigger_fields(trig, lv, b, j, as_of, fill), "status": trig["status"],
+                         "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
-        rows.sort(key=lambda r: (-(r["trigger_status"] == "ready"), -r["score"]))
+        rows.sort(key=lambda r: (-(r["status"] == "ready"), -r["score"]))
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
                   "quality_reasons": dict(gate_reasons.most_common(6)), "thin_coverage": c["thin_coverage"], "stage_unknown": c["stage_unknown"], "failed_stage": c["failed_stage"],
-                  "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_too_wide": too_wide,
-                  "ready": sum(r["trigger_status"] == "ready" for r in rows), "watchlist": sum(r["trigger_status"] == "watchlist" for r in rows)}
-        ready = [r for r in rows if r["trigger_status"] == "ready"][:MAX_ROWS]
-        watch = [r for r in rows if r["trigger_status"] == "watchlist"][:MAX_ROWS]
+                  "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_pct_exceeds_cap": len(rejects), "risk_too_wide": len(rejects), "levels_unavailable": no_lv,
+                  "ready": sum(r["status"] == "ready" for r in rows), "watchlist": sum(r["status"] == "watchlist" for r in rows)}
+        ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
+        watch = [r for r in rows if r["status"] == "watchlist"][:MAX_ROWS]
         covs = [r["coverage_pct"] for r in rows]
         out["horizons"][hn] = {"span": S.HORIZON_SPAN[hn], "counts": counts, "ready": ready, "watchlist": watch,
-                               "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejection_line": rejection_line(counts)}
+                               "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejected_by_risk_cap": rejects[:CAP_REJECTS_MAX],
+                               "rejection_line": rejection_line(counts)}
     out["summary"] = summary(out)
     return out
 
@@ -271,7 +318,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None) -> dict:
 def rejection_line(c: dict) -> str:
     return (f"{c['failed_quality']} failed quality, {c['failed_stage']} failed stage, {c['thin_coverage'] + c['stage_unknown'] + c['no_history'] + c['no_bar_on_as_of_day']} lacked data, "
             f"{c['below_tier_cut']} below the conviction cut, {c['passed_layers_1_9']} passed layers 1-9 — {c['ready']} ready, {c['watchlist']} watchlist, "
-            f"{c['not_actionable']} not actionable, {c['risk_too_wide']} risk over {MAX_RISK_PCT:g}%")
+            f"{c['not_actionable']} not actionable, {c['risk_pct_exceeds_cap']} over the horizon risk cap, {c['levels_unavailable']} without usable levels")
 
 
 def summary(out: dict) -> dict:
@@ -298,7 +345,7 @@ def render(out: dict) -> str:
         if h["coverage_pct_range"]:
             L.append(f"  coverage {h['coverage_pct_range'][0]}-{h['coverage_pct_range'][1]}%")
         for r in (h["ready"][:5] + h["watchlist"][:3]):
-            L.append(f"  {r['trigger_status'].upper():9} {r['symbol']:12} tier {r['tier']} score {r['score']} cov {r['coverage_pct']}% entry {r['entry_price']} stop {r['stop_price']} "
+            L.append(f"  {r['status'].upper():9} {r['symbol']:12} tier {r['tier']} score {r['score']} cov {r['coverage_pct']}% entry {r['entry_price']} stop {r['stop_price']} "
                      f"({r['risk_pct']}%) T1 {r['t1_price']} T2 {r['t2_price']} rr1 {r['rr_to_t1']} | {r['key_thesis']}")
     L.append(f"summary {json.dumps(out.get('summary'))}")
     return "\n".join(L)
@@ -322,7 +369,15 @@ def run(conn=None, trigger: str = "manual") -> dict:
     out = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "trigger": trigger, "state": "running", "note": "End-of-day report on stored data. Not a trade signal."}
     try:
         ctx = SD.build_ctx(conn)
-        out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m)))
+
+        def is_holiday(d):                                                             # the fill date is an estimate: a failed calendar lookup falls back to weekdays only
+            try:
+                import market_calendar as MC
+                return MC.is_trading_holiday(conn, d)
+            except Exception:                                                          # noqa: BLE001
+                conn.rollback()
+                return False
+        out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m), is_holiday=is_holiday))
         last = ctx.day(len(ctx.panels.cal) - 1)
         out["stale"] = (datetime.now(timezone.utc).date() - last).days > STALE_DAYS
         out["state"] = "done"
