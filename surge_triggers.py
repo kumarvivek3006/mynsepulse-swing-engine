@@ -21,6 +21,11 @@ stateful: it is detected from the quote's day low (ohlc.low <= 20EMA) or LTP <= 
 pullback_touched_at) so a dip between two 15-minute polls, or a restart, is not forgotten. Every other row has the single pivot leg (an ARMED row's is its buy-stop). The volume dry-up in the pullback
 wording is NOT checked intraday (a partial-day volume against a full-day average would be meaningless); the leg is price-only. The quote's ohlc.low is used best-effort and its availability is reported in the heartbeat.
 
+TOUCH DETECTION (owner's order of 7 Dec 21:11 IST), reported as touch_detection_method: 'ohlc_low' when the quote carries the day's low (ohlc.low <= 20EMA); else 'daily_low_fallback': some LTP of the last
+5 polls was under yesterday's (the report bar's) daily low from ohlcv_daily AND the current LTP is within 1% of the 20EMA; else 'ltp_only' (LTP <= 20EMA at a poll). An LTP at or under the 20EMA is a
+touch under every method, and a row whose report close was already at or under the 20EMA is 'report_close'. The last 5 LTPs per symbol live in engine_settings key surge_trigger_ltps (today's polls only). The
+heartbeat logs the raw quote keys (quote_keys, ohlc_keys) so the real Upstox shape is on record.
+
 Not changed anywhere: funnel classification, ARMED detection, Layer 13, the exhaustion gate's rules. Writes only `surge_state` and the heartbeat key engine_settings.surge_trigger_check.
 Switch: SURGE_TRIGGER_MODE=on|off (default on). off = no cron, the check endpoint refuses, the report merge is skipped.
 
@@ -52,6 +57,9 @@ LATE_FROM = dtime(*(int(x) for x in os.environ.get("SURGE_TRIGGER_LATE_FROM", "1
 GAP_UNTIL = dtime(9, 20)                    # a trigger seen on a poll up to here crossed at the open
 MAX_REPORT_AGE_DAYS = 7
 HEARTBEAT_KEY = "surge_trigger_check"
+LTPS_KEY = "surge_trigger_ltps"
+LTP_HISTORY = 5                              # polls of LTP kept per symbol for the daily-low fallback
+FALLBACK_NEAR_EMA_PCT = 1.0                  # the fallback needs the current LTP within this % of the 20EMA
 STATES = ("WATCHLIST", "ARMED", "READY", "LATE", "WATCHING")
 BARS_LOOKBACK = 700
 
@@ -84,10 +92,11 @@ create table if not exists surge_state (
 create index if not exists surge_state_fired_idx on surge_state (trigger_fired_at);
 alter table surge_state add column if not exists pullback_touched_at timestamptz;
 alter table surge_state add column if not exists trigger_leg text;
+alter table surge_state add column if not exists touch_method text;
 """
 NUMERIC = ("trigger_price", "entry_price", "stop_price", "t1_price", "t2_price", "trigger_volume_ratio", "last_ltp")
 COLS = ("symbol", "report_date", "horizon", "state", "state_changed_at", "eod_state", "trigger_kind", "trigger_price", "entry_price", "stop_price", "t1_price", "t2_price",
-        "trigger_fired_at", "trigger_volume_ratio", "reverted", "late_trigger", "fired_at_open", "risk_cap_violated", "levels", "note", "last_ltp", "last_checked_at", "pullback_touched_at", "trigger_leg")
+        "trigger_fired_at", "trigger_volume_ratio", "reverted", "late_trigger", "fired_at_open", "risk_cap_violated", "levels", "note", "last_ltp", "last_checked_at", "pullback_touched_at", "trigger_leg", "touch_method")
 
 
 def _tick(x: float) -> float:
@@ -167,7 +176,16 @@ def monitored(report: dict) -> list[dict]:
     return out
 
 
-def evaluate(item: dict, ltp: float | None, prior: dict | None, now: datetime, low: float | None = None) -> dict:
+def touch_method_for(low: float | None, daily_low: float | None, hist: list | None) -> str:
+    """Which detection applies to a symbol on this poll: the quote's day low, else the daily-low fallback (needs yesterday's low and some LTP history), else LTP only."""
+    if low is not None:
+        return "ohlc_low"
+    if daily_low is not None and hist:
+        return "daily_low_fallback"
+    return "ltp_only"
+
+
+def evaluate(item: dict, ltp: float | None, prior: dict | None, now: datetime, low: float | None = None, daily_low: float | None = None, hist: list | None = None) -> dict:
     """Decide what this poll does for one item. prior = its surge_state row if it has one (a fired row, or a row that only records the pullback touch). low = the day's low so far, if the quote has it.
       no_quote  nothing known, nothing changed
       wait      neither leg is met
@@ -187,12 +205,22 @@ def evaluate(item: dict, ltp: float | None, prior: dict | None, now: datetime, l
     pb = item.get("pullback")
     if pb:
         recorded = prior is not None and prior.get("pullback_touched_at") is not None
-        seen_now = ltp <= pb["ema20"] or (low is not None and 0 < low <= pb["ema20"] and low <= ltp)
+        method = touch_method_for(low, daily_low, hist)
+        ema = pb["ema20"]
+        if ltp <= ema:
+            seen_now = True                                                              # an LTP at or under the 20EMA is a touch under every method
+        elif method == "ohlc_low":
+            seen_now = 0 < low <= ema and low <= ltp
+        elif method == "daily_low_fallback":
+            seen_now = min(list(hist) + [ltp]) < daily_low and abs(ltp / ema - 1.0) * 100.0 <= FALLBACK_NEAR_EMA_PCT
+        else:
+            seen_now = False
         touched = pb["touched_at_report"] or recorded or seen_now
+        used = (prior or {}).get("touch_method") if recorded and not seen_now else ("report_close" if pb["touched_at_report"] and not seen_now else method)
         if touched and ltp > pb["reclaim"]:
-            return {"action": "fire", "leg": "pullback_reclaim", "price": pb["reclaim"], "entry": _tick(ltp), "late": is_late(now), "at_open": is_open_poll(now)}
+            return {"action": "fire", "leg": "pullback_reclaim", "price": pb["reclaim"], "entry": _tick(ltp), "late": is_late(now), "at_open": is_open_poll(now), "method": used}
         if seen_now and not recorded and not pb["touched_at_report"]:
-            return {"action": "touch"}
+            return {"action": "touch", "method": method}
     return {"action": "wait"}
 
 
@@ -269,12 +297,31 @@ class PgStore:
         self.conn.commit()
         return n == 1
 
-    def touch(self, symbol: str, report_date: date, horizon: str, eod_state: str, ltp: float, now: datetime) -> None:
-        """Record the first touch of the 20EMA (state WATCHING, nothing fired). Idempotent: the first touch time is kept."""
+    def touch(self, symbol: str, report_date: date, horizon: str, eod_state: str, ltp: float, now: datetime, method: str | None = None) -> None:
+        """Record the first touch of the 20EMA (state WATCHING, nothing fired). Idempotent: the first touch time and method are kept."""
         with self.conn.cursor() as cur:
-            cur.execute("insert into surge_state (symbol, report_date, horizon, state, eod_state, pullback_touched_at, last_ltp, last_checked_at) values (%s, %s, %s, 'WATCHING', %s, %s, %s, %s) "
-                        "on conflict (symbol, report_date, horizon) do update set pullback_touched_at = coalesce(surge_state.pullback_touched_at, excluded.pullback_touched_at) "
-                        "where surge_state.trigger_fired_at is null", (symbol, report_date, horizon, eod_state, now, ltp, now))
+            cur.execute("insert into surge_state (symbol, report_date, horizon, state, eod_state, pullback_touched_at, touch_method, last_ltp, last_checked_at) values (%s, %s, %s, 'WATCHING', %s, %s, %s, %s, %s) "
+                        "on conflict (symbol, report_date, horizon) do update set touch_method = case when surge_state.pullback_touched_at is null then excluded.touch_method else surge_state.touch_method end, "
+                        "pullback_touched_at = coalesce(surge_state.pullback_touched_at, excluded.pullback_touched_at) "
+                        "where surge_state.trigger_fired_at is null", (symbol, report_date, horizon, eod_state, now, method, ltp, now))
+        self.conn.commit()
+
+    def daily_lows(self, symbols: list[str], as_of: date) -> dict:
+        """symbol -> the adjusted daily low of the report's bar (yesterday's low from the intraday point of view), for the daily-low fallback."""
+        with self.conn.cursor() as cur:
+            cur.execute("select symbol, adj_low from ohlcv_daily where trade_date = %s and symbol = any(%s)", (as_of, symbols))
+            return {r[0]: _f(r[1]) for r in cur.fetchall() if _f(r[1]) is not None}
+
+    def read_ltps(self) -> dict:
+        with self.conn.cursor() as cur:
+            cur.execute("select value from engine_settings where key = %s", (LTPS_KEY,))
+            r = cur.fetchone()
+        return {} if not r else (r[0] if isinstance(r[0], dict) else json.loads(r[0]))
+
+    def write_ltps(self, blob: dict) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("insert into engine_settings (key, value, updated_at) values (%s, %s::jsonb, now()) on conflict (key) do update set value = excluded.value, updated_at = now()",
+                        (LTPS_KEY, json.dumps(blob, default=str)))
         self.conn.commit()
 
     def track(self, symbol: str, report_date: date, horizon: str, ltp: float, reverted: bool | None, now: datetime) -> None:
@@ -379,16 +426,32 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
     if not ltp:
         raise RuntimeError(f"surge_trigger_no_quotes: 0 of {len(wanted)} symbols quoted ({len(no_key)} without an instrument key)")
     prior = store.states(as_of)
+    pb_syms = sorted({i["symbol"] for i in items if i.get("pullback")})
+    day = str(now.astimezone(IST).date())
+    try:                                                                                 # the daily-low fallback's inputs; a failure leaves the symbols on ltp_only, loudly
+        blob = store.read_ltps() if hasattr(store, "read_ltps") else {}
+        hist = blob.get("ltps", {}) if blob.get("day") == day else {}
+        dlows = store.daily_lows(pb_syms, as_of) if pb_syms and hasattr(store, "daily_lows") else {}
+    except Exception:                                                                    # noqa: BLE001
+        log.exception("fallback inputs (ltp history / daily lows) unavailable")
+        hist, dlows = {}, {}
     bars_for = bars_for or (lambda sym: store.bars_for(sym, as_of))
     cache: dict = {}
     fired, tracked, reverted, problems, touches = [], 0, 0, [], []
+    methods = {"ohlc_low": 0, "daily_low_fallback": 0, "ltp_only": 0}
+    qmap = _quote_map(rows, quotes)
+    quote_keys = sorted({k for q in qmap.values() for k in q})
+    ohlc_keys = sorted({k for q in qmap.values() if isinstance(q.get("ohlc"), dict) for k in q["ohlc"]})
     for it in items:
         sym, hn = it["symbol"], it["horizon"]
         px = ltp.get(sym)
         p = prior.get((sym, hn))
-        d = evaluate(it, px, p, now, lows.get(sym))
+        h5 = list(hist.get(sym) or [])[-LTP_HISTORY:]
+        if it.get("pullback") and px is not None:
+            methods[touch_method_for(lows.get(sym), dlows.get(sym), h5)] += 1
+        d = evaluate(it, px, p, now, lows.get(sym), dlows.get(sym), h5)
         if d["action"] == "touch":
-            store.touch(sym, as_of, hn, it["eod_state"], px, now)
+            store.touch(sym, as_of, hn, it["eod_state"], px, now, d.get("method"))
             touches.append(f"{sym}/{hn}")
             continue
         if d["action"] == "track":
@@ -422,13 +485,20 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
                "trigger_price": d["price"], "entry_price": d["entry"], "stop_price": lv.get("stop_price") if pack else None, "t1_price": lv.get("t1_price") if pack else None,
                "t2_price": lv.get("t2_price") if pack else None, "trigger_fired_at": now, "trigger_volume_ratio": vr, "reverted": False, "late_trigger": d["late"], "fired_at_open": d["at_open"],
                "risk_cap_violated": bool(pack is not None and note is not None), "levels": pack, "note": note, "last_ltp": px, "last_checked_at": now,
-               "pullback_touched_at": (p or {}).get("pullback_touched_at"), "trigger_leg": d["leg"]}
+               "pullback_touched_at": (p or {}).get("pullback_touched_at"), "trigger_leg": d["leg"], "touch_method": d.get("method")}
         if store.insert_fire(rec):
             fired.append({"symbol": sym, "horizon": hn, "kind": rec["trigger_kind"], "leg": d["leg"], "trigger_price": d["price"], "ltp": px, "entry": d["entry"], "late": d["late"], "at_open": d["at_open"],
                           "promoted": ok, "note": note, "volume_ratio": vr})
         if note:
             problems.append(f"{sym}/{hn}: {note}")
+    try:                                                                                 # keep the last LTP_HISTORY polls of every polled symbol, today's only
+        if hasattr(store, "write_ltps"):
+            store.write_ltps({"day": day, "ltps": {s: (list(hist.get(s) or []) + [px])[-LTP_HISTORY:] for s, px in ltp.items() if px is not None}})
+    except Exception:                                                                    # noqa: BLE001
+        log.exception("could not store the ltp history")
+    top = max(methods, key=lambda m: (methods[m], m == "ohlc_low", m == "daily_low_fallback")) if any(methods.values()) else None
     return {"status": "ok", "at": now.isoformat(), "report_as_of": str(as_of), "monitored": len(items), "symbols": len(wanted), "quotes": len(ltp), "missing": (unmatched + no_key)[:20],
+            "touch_detection_method": top, "touch_methods": methods, "quote_keys": quote_keys, "ohlc_keys": ohlc_keys, "ohlc_low_present": len(lows), "daily_lows_loaded": len(dlows),
             "legs": {"pivot": len(items), "pullback": sum(1 for i in items if i.get("pullback")), "triggers_watched": len(items) + sum(1 for i in items if i.get("pullback"))},
             "low_quotes": len(lows), "new_touches": touches[:20], "fired": fired, "tracked": tracked, "reverted": reverted, "problems": problems[:20]}
 
@@ -593,7 +663,13 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
             excl.sort(key=lambda r: -(r.get("score") or 0))
             h["excluded"] = excl
     out["summary"] = R.summary(out)
-    out["intraday"] = {"merged": True, "fired_states": len(states), "promoted": promoted, "held_on_watchlist": held, "routed_to_skipped_exhausted": exhausted, "last_check": heartbeat}
+    hb_method = (heartbeat or {}).get("touch_detection_method")
+    for h in (out.get("horizons") or {}).values():
+        for r in (h.get("watchlist") or []) + (h.get("ready") or []):
+            if r.get("pullback_zone") or r.get("trigger_leg") == "pullback_reclaim":
+                st = states.get((r.get("symbol"), str(r.get("horizon"))))
+                r["touch_detection_method"] = (st or {}).get("touch_method") or hb_method
+    out["intraday"] = {"merged": True, "touch_detection_method": hb_method, "fired_states": len(states), "promoted": promoted, "held_on_watchlist": held, "routed_to_skipped_exhausted": exhausted, "last_check": heartbeat}
     return out
 
 

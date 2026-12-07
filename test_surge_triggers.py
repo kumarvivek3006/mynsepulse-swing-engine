@@ -80,14 +80,27 @@ class FakeStore:
         self.rows[k] = {**rec, "pullback_touched_at": (old or {}).get("pullback_touched_at") or rec.get("pullback_touched_at")}
         return True
 
-    def touch(self, symbol, report_date, horizon, eod_state, ltp, now):
+    def touch(self, symbol, report_date, horizon, eod_state, ltp, now, method=None):
         k = (symbol, horizon, report_date)
         if k not in self.rows:
             self.rows[k] = {"symbol": symbol, "report_date": report_date, "horizon": horizon, "state": "WATCHING", "eod_state": eod_state, "trigger_fired_at": None, "pullback_touched_at": now,
-                            "trigger_price": None, "levels": None, "reverted": False}
+                            "touch_method": method, "trigger_price": None, "levels": None, "reverted": False}
         elif self.rows[k].get("pullback_touched_at") is None:
             self.rows[k]["pullback_touched_at"] = now
+            self.rows[k]["touch_method"] = method
         self.touched = getattr(self, "touched", 0) + 1
+
+    dlows: dict = {}
+    ltps: dict = {}
+
+    def daily_lows(self, symbols, as_of):
+        return {s_: v for s_, v in self.dlows.items() if s_ in symbols}
+
+    def read_ltps(self):
+        return self.ltps
+
+    def write_ltps(self, blob):
+        self.ltps = blob
 
     def track(self, symbol, report_date, horizon, ltp, reverted, now):
         r = self.rows[(symbol, horizon, report_date)]
@@ -389,6 +402,50 @@ mx = ST.merge(rx, {kk[:2]: v for kk, v in {(a, b): v for (a, b, c), v in stx.row
 hx = mx["horizons"]["near"]
 check("a trigger on an exhausted row is EXCLUDED with its reason (not READY), in both lists, size 0", hx["ready"] == [] and [r["symbol"] for r in hx["excluded"]] == ["EXH"] and [r["symbol"] for r in hx["skipped_exhausted"]] == ["EXH"] and
       hx["excluded"][0]["exhaustion_excluded_reason"] == "rsi 82 (limit 75)" and hx["excluded"][0]["range_size_multiplier"] == 0.0 and hx["counts"]["excluded"] == 1, str(hx["counts"]))
+
+print("TOUCH DETECTION: ohlc.low, then the daily-low fallback, then LTP only; the method is reported")
+st = FakeStore()
+st.dlows, st.ltps = {}, {}
+o = run_poll(rp, st, quotes(PBK=(150.0, 1e6, 149.5), PLAIN=150.0, ARM=150.0), at("09:30"))
+check("quotes with ohlc.low: the method is ohlc_low and the raw quote keys are in the heartbeat", o["touch_detection_method"] == "ohlc_low" and o["touch_methods"]["ohlc_low"] == 1 and "ohlc" in o["quote_keys"] and "last_price" in o["quote_keys"] and
+      o["ohlc_keys"] == ["close", "high", "low", "open"] and o["ohlc_low_present"] == 1, str(o))
+o = run_poll(rp, st, quotes(PBK=(148.4, 1e6, 147.6)), at("09:45"))
+check("a day low under the 20EMA records the touch with method ohlc_low", st.rows[("PBK", "near", AS_OF)]["touch_method"] == "ohlc_low")
+
+# --- no ohlc in the quote: the fallback
+fb = FakeStore()
+fb.dlows = {"PBK": 149.0}                                                               # yesterday's (the report bar's) low
+o = run_poll(rp, fb, quotes(PBK=150.0), at("09:30"))
+check("no ohlc.low and no LTP history: ltp_only; nothing is touched", o["touch_detection_method"] == "ltp_only" and o["ohlc_low_present"] == 0 and o["quote_keys"] == ["instrument_token", "last_price", "volume"] and fb.rows == {} and o["daily_lows_loaded"] == 1, str(o))
+o = run_poll(rp, fb, quotes(PBK=148.7), at("09:45"))
+check("the history now exists: the method is daily_low_fallback; LTP 148.7 is not under the EMA (148) so no touch yet, but it IS under yesterday's low and within 1% of the EMA -> touch", o["touch_detection_method"] == "daily_low_fallback"
+      and fb.rows[("PBK", "near", AS_OF)]["touch_method"] == "daily_low_fallback" and fb.rows[("PBK", "near", AS_OF)]["pullback_touched_at"] == at("09:45"), str(fb.rows))
+o = run_poll(rp, fb, quotes(PBK=149.7), at("10:00"))
+check("the reclaim then fires the pullback leg; the fired row keeps the touch method", len(o["fired"]) == 1 and fb.rows[("PBK", "near", AS_OF)]["touch_method"] == "daily_low_fallback" and fb.rows[("PBK", "near", AS_OF)]["trigger_leg"] == "pullback_reclaim")
+fb2 = FakeStore()
+fb2.dlows = {"PBK": 149.0}
+run_poll(rp, fb2, quotes(PBK=150.0), at("09:30"))
+o = run_poll(rp, fb2, quotes(PBK=151.0), at("09:45"))
+check("fallback: LTP never under yesterday's low -> no touch, even though it is within the daily range", fb2.rows == {})
+fb3 = FakeStore()
+fb3.dlows = {"PBK": 160.0}                                                              # yesterday's low far above: every LTP is under it
+run_poll(rp, fb3, quotes(PBK=150.0), at("09:30"))
+o = run_poll(rp, fb3, quotes(PBK=150.4), at("09:45"))
+check("fallback: under yesterday's low but more than 1% above the 20EMA (150.4 vs 148) -> not a touch", fb3.rows == {})
+fb4 = FakeStore()
+fb4.dlows = {"PBK": 149.0}
+fb4.ltps = {"day": "2026-12-06", "ltps": {"PBK": [140.0]}}                              # yesterday's history must not leak into today
+o = run_poll(rp, fb4, quotes(PBK=149.9), at("09:30"))
+check("the LTP history is today's only (a stale day is ignored)", o["touch_detection_method"] == "ltp_only" and fb4.rows == {} and fb4.ltps["day"] == "2026-12-07")
+o = run_poll(rp, fb4, quotes(PBK=148.5), at("09:45"))
+fb4.ltps["ltps"]["PBK"] = [150.0, 150.1, 150.2, 150.3, 150.4, 150.5, 150.6]
+o2 = run_poll(rp, fb4, quotes(PBK=150.7), at("10:00"))
+check("only the last 5 polls are kept", len(fb4.ltps["ltps"]["PBK"]) == 5, str(fb4.ltps))
+mixed = quotes(PBK=(150.0, 1e6, 149.5))
+o = run_poll(rp, FakeStore(), mixed, at("11:00"))
+check("the report's merge carries the method: heartbeat method on the report and on each pullback row", (lambda m: m["intraday"]["touch_detection_method"] == "ohlc_low" and all(r.get("touch_detection_method") == "ohlc_low" for r in m["horizons"]["near"]["watchlist"] if r["symbol"] == "PBK"))(
+    ST.merge(rp, {}, [], at("11:05"), {"touch_detection_method": "ohlc_low"})))
+check("the DDL adds touch_method in place", "add column if not exists touch_method" in ST.DDL and "touch_method" in ST.COLS)
 
 print("storage: the DDL adds the new columns safely and the upsert keeps a fired row")
 check("the DDL adds pullback_touched_at and trigger_leg with 'if not exists' (an existing table is upgraded in place)", "add column if not exists pullback_touched_at" in ST.DDL and "add column if not exists trigger_leg" in ST.DDL and "pullback_touched_at" in ST.COLS and "trigger_leg" in ST.COLS)
