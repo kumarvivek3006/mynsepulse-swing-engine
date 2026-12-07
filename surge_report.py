@@ -395,9 +395,9 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             exh = EX.assess(b, j, hn) if EXH_MODE != "off" else {}
             rng_f = RG.assess(b, j)
             tt, tt_on, exh_fail = None, False, EXH_MODE == "on" and exh.get("exhaustion_pass") is False
-            if TT_MODE != "off" and trig["status"] == "watchlist":
+            if TT_MODE != "off" and trig["status"] == "watchlist" and not armed:                # ARMED is exempt from the range bands: it keeps its own buy-stop
                 tt = TT.select_trigger_type(b, j, rng_f["range_position_52w"], READY_VOL)
-                tt_on = TT_MODE == "on" and not tt["blocked"] and not exh_fail and tt["trigger_price"] is not None
+                tt_on = TT_MODE == "on" and not exh_fail and tt["trigger_price"] is not None
                 if tt_on:
                     entry = tt["trigger_price"]                                              # the entry is the trigger of the fitted type; levels below are computed from it
             lv, lvi = levels_for(b, j, entry, hn, trig)
@@ -418,14 +418,15 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             tc = trigger_text(trig, lv, as_of, fill)
             tt_f = {}
             if tt is not None:
-                tt_f = {"trigger_type": tt["trigger_type"] if tt_on else "no_trigger" if tt["blocked"] else "legacy_52w_breakout", "trigger_group": tt["trigger_group"] if tt_on else "no_trigger" if tt["blocked"] else "legacy_52w_breakout",
-                        "range_band": tt["range_band"], "range_position_pct": rng_f["range_position_52w"], "range_blocked": bool(tt["blocked"]), "trigger_monitor": tt["trigger_monitor"] if tt_on else True,
-                        "alt_trigger_price": tt["alt_trigger_price"] if tt_on else None, "pullback_zone": tt["pullback_zone"] if tt_on else None, "trigger_basis": tt["trigger_basis"] if tt_on else None,
-                        "trigger_cautious": bool(tt["cautious"]) if tt_on else False}
+                tt_f = {"trigger_type": tt["trigger_type"] if tt_on else "legacy_52w_breakout", "trigger_group": tt["trigger_group"] if tt_on else "legacy_52w_breakout",
+                        "range_band": tt["range_band"], "range_position_pct": rng_f["range_position_52w"], "range_size_multiplier": tt["range_size_multiplier"], "size_note": tt["size_note"], "range_exempt": False,
+                        "trigger_monitor": tt["trigger_monitor"] if tt_on else True, "alt_trigger_price": tt["alt_trigger_price"] if tt_on else None, "pullback_zone": tt["pullback_zone"] if tt_on else None,
+                        "trigger_basis": tt["trigger_basis"] if tt_on else None}
                 if TT_MODE == "shadow":
-                    tt_f = {"tt_shadow": {"trigger_type": tt["trigger_type"], "trigger_price": tt["trigger_price"], "range_band": tt["range_band"], "blocked": bool(tt["blocked"]), "would_exclude_exhausted": bool(exh_fail)}}
+                    tt_f = {"tt_shadow": {"trigger_type": tt["trigger_type"], "trigger_price": tt["trigger_price"], "range_band": tt["range_band"], "range_size_multiplier": tt["range_size_multiplier"],
+                                          "would_exclude_exhausted": bool(exh_fail)}}
             elif TT_MODE == "on":
-                tt_f = {"trigger_type": "breakout_confirmed", "trigger_group": "ready", "range_band": TT.range_band(rng_f["range_position_52w"]), "range_position_pct": rng_f["range_position_52w"], "range_blocked": False, "trigger_monitor": False}
+                tt_f = TT.armed_fields(rng_f["range_position_52w"]) if armed else TT.ready_fields(rng_f["range_position_52w"])
             if tt_on:
                 tf.update(trigger_price=lv["entry_price"], trigger_label=tt["trigger_label"], fill_label="Fill: on trigger (not yet triggered)")
                 tc = tt["trigger_condition"]
@@ -433,9 +434,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 pv = float(b.high52[j])
                 tf.update(trigger_label=f"Buy-stop: ₹{_px(lv['entry_price'])} (pivot ₹{_px(pv)} + {AR.ARM_BUFFER * 100:.2f}%), valid {AR.ARM_EXPIRY_SESSIONS} sessions", fill_label="Fill: on trigger, at the stop price or the open if it gaps above (not yet triggered)")
                 tc = f"ARMED: coiling under {_px(pv)}, {arm['arming_criteria_met']}/{arm['arming_criteria_total']} criteria. Place a buy-stop at {_px(lv['entry_price'])} before the open; do not enter at market"
+            if TT_MODE == "on" and tt is None and not armed and tt_f.get("size_note"):                  # a READY / LATE row: stays as it is, with the range's size note
+                tc = f"{tc} | {tt_f['size_note']}"
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}), **exh, **rng_f, **tt_f,
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
                          "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
@@ -444,14 +447,15 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
         band_counts = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows if r["status"] == "watchlist")      # every un-broken row that survived the risk cap, before any exclusion
+        band_counts_all = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows)                                 # READY / LATE / ARMED / WATCHING together, before any exclusion
         excluded = []
-        if TT_MODE == "on":                                                              # the hard block: any state, exhaustion first, then the 95-100 range block on un-broken rows
+        if TT_MODE == "on":                                                              # the hard block: any state; EXHAUSTION is the only reason (the range never excludes)
             kept = []
             for r in rows:
                 ex = TT.exclusion(r, EXH_MODE == "on")
                 (excluded.append(TT.apply_exclusion(r, ex)) if ex else kept.append(r))
             rows = kept
-            skipped = [r for r in excluded if "exhausted" in r["exclusion_kinds"]]
+            skipped = list(excluded)
         else:                                                                            # as before: only a fresh or armed row that fails the gate leaves
             skipped = [r for r in rows if EXH_MODE == "on" and not r.get("exhaustion_pass", True) and (r.get("setup_state") in ("fresh", "armed") or (r.get("setup_state") is None and r["status"] == "ready"))]
             if skipped:
@@ -466,8 +470,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                   "ready": sum(r["status"] == "ready" for r in rows), "watchlist": sum(r["status"] == "watchlist" for r in rows),
                   **{f"setup_{st}": sum(r.get("setup_state") == st for r in rows) for st in AR.STATES},
                   "skipped_exhausted": len(skipped), **exhaustion_counts(rows, excluded if TT_MODE == "on" else skipped), **l9,
-                  "excluded": len(excluded), "excluded_exhausted": len(skipped) if TT_MODE == "on" else 0, "excluded_range_only": sum(1 for r in excluded if r["exclusion_kind"] == "range_blocked"),
-                  "range_band_counts": {k: band_counts.get(k, 0) for k in (*TT.BANDS, "unknown")},
+                  "excluded": len(excluded), "excluded_exhausted": len(skipped) if TT_MODE == "on" else 0,
+                  "range_band_counts": {k: band_counts.get(k, 0) for k in (*TT.BANDS, "unknown")}, "range_band_counts_all": {k: band_counts_all.get(k, 0) for k in (*TT.BANDS, "unknown")},
+                  "range_size_multipliers": dict(TT.SIZE),
+                  "size_reduced": sum(1 for r in rows if (r.get("range_size_multiplier") or 1.0) < 1.0), "armed_exempt": sum(1 for r in rows if r.get("range_exempt")),
                   "trigger_type_counts": dict(Counter(r.get("trigger_group") for r in rows if r["status"] == "watchlist" and r.get("trigger_group")))}
         ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
         watch_all = [r for r in rows if r["status"] == "watchlist"]
@@ -537,14 +543,16 @@ def render(out: dict) -> str:
                      f"{c.get('skipped_exhausted', 0)} fresh/armed removed from READY/ARMED | layer 9 zeroed on {c.get('l9_exhaustion_zeroed', 0)} candidate(s): {c.get('l9_tier_changed', 0)} changed tier, {c.get('l9_fell_below_cut', 0)} fell below the tier cut")
         if c.get("range_band_counts") is not None and out.get("tt_mode") != "off":
             bc = c["range_band_counts"]
-            L.append(f"  trigger types ({out.get('tt_mode')}): un-broken rows by 52w range band " + ", ".join(f"{k} {bc.get(k, 0)}" for k in (*TT.BANDS, "unknown")) +
-                     f" | watchlist by trigger group {c.get('trigger_type_counts')} | excluded {c.get('excluded', 0)} ({c.get('excluded_exhausted', 0)} exhausted, {c.get('excluded_range_only', 0)} range-blocked only)")
+            ba = c.get("range_band_counts_all") or {}
+            L.append(f"  trigger types ({out.get('tt_mode')}): un-broken rows by 52w range band (size) " + ", ".join(f"{k} {bc.get(k, 0)} ({TT.SIZE.get(k, '-')}R)" for k in TT.BANDS) + f", unknown {bc.get('unknown', 0)}" +
+                     f" | all surfaced rows by band " + ", ".join(f"{k} {ba.get(k, 0)}" for k in (*TT.BANDS, 'unknown')) +
+                     f" | watchlist by trigger group {c.get('trigger_type_counts')} | size reduced on {c.get('size_reduced', 0)}, ARMED exempt {c.get('armed_exempt', 0)} | excluded {c.get('excluded', 0)} (all exhaustion: range never excludes)")
         for r in (h.get("excluded") or [])[:40]:
-            L.append(f"  EXCLUDED {r['symbol']:12} was {r['status']}/{r.get('setup_state')} tier {r['tier']} score {r['score']} range {r.get('range_position_52w')}% [{'+'.join(r.get('exclusion_kinds') or [])}] | {r['exclusion_reason']}")
+            L.append(f"  EXCLUDED {r['symbol']:12} was {r['status']}/{r.get('setup_state')} tier {r['tier']} score {r['score']} range {r.get('range_position_52w')}% | exhausted: {r['exhaustion_excluded_reason']}")
         for g, syms in (h.get("watch_groups") or {}).items():
             L.append(f"  WATCH GROUP {TT.GROUP_LABEL.get(g, g)}: {', '.join(syms[:30])}")
         for r in [r for r in h["watchlist"] if r.get("trigger_type") not in (None, "legacy_52w_breakout")][:60]:
-            L.append(f"  WATCH TRIGGER {r['symbol']:12} range {r.get('range_position_52w')}% ({r.get('range_band')}) {r['trigger_type']}{' CAUTIOUS' if r.get('trigger_cautious') else ''} price {r.get('trigger_price')} | {r['trigger_condition']}")
+            L.append(f"  WATCH TRIGGER {r['symbol']:12} range {r.get('range_position_52w')}% ({r.get('range_band')}) {r['trigger_type']} {r.get('range_size_multiplier')}R price {r.get('trigger_price')} | {r['trigger_condition']}")
         for r in (h.get("skipped_exhausted") or [])[:10]:
             L.append(f"  SKIPPED: EXHAUSTED {r['symbol']:12} {r.get('setup_state')} tier {r['tier']} score {r['score']} | {'; '.join(r.get('exhaustion_reasons') or [])}")
         for r in [r for r in h["ready"] if r.get("setup_state") == "late"][:15]:

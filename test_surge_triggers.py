@@ -74,10 +74,20 @@ class FakeStore:
 
     def insert_fire(self, rec):
         k = (rec["symbol"], rec["horizon"], rec["report_date"])
-        if k in self.rows:
+        old = self.rows.get(k)
+        if old is not None and old.get("trigger_fired_at") is not None:                 # a fired row is never overwritten; a touch-only row is upgraded
             return False
-        self.rows[k] = dict(rec)
+        self.rows[k] = {**rec, "pullback_touched_at": (old or {}).get("pullback_touched_at") or rec.get("pullback_touched_at")}
         return True
+
+    def touch(self, symbol, report_date, horizon, eod_state, ltp, now):
+        k = (symbol, horizon, report_date)
+        if k not in self.rows:
+            self.rows[k] = {"symbol": symbol, "report_date": report_date, "horizon": horizon, "state": "WATCHING", "eod_state": eod_state, "trigger_fired_at": None, "pullback_touched_at": now,
+                            "trigger_price": None, "levels": None, "reverted": False}
+        elif self.rows[k].get("pullback_touched_at") is None:
+            self.rows[k]["pullback_touched_at"] = now
+        self.touched = getattr(self, "touched", 0) + 1
 
     def track(self, symbol, report_date, horizon, ltp, reverted, now):
         r = self.rows[(symbol, horizon, report_date)]
@@ -88,7 +98,13 @@ class FakeStore:
 
 
 def quotes(**px):
-    return {f"NSE_EQ:{s}": {"instrument_token": f"K{s}", "last_price": (v[0] if isinstance(v, tuple) else v), "volume": (v[1] if isinstance(v, tuple) else None)} for s, v in px.items()}
+    """value: ltp | (ltp, volume) | (ltp, volume, day_low)"""
+    def one(s, v):
+        q = {"instrument_token": f"K{s}", "last_price": (v[0] if isinstance(v, tuple) else v), "volume": (v[1] if isinstance(v, tuple) else None)}
+        if isinstance(v, tuple) and len(v) > 2 and v[2] is not None:
+            q["ohlc"] = {"open": 150.0, "high": 155.0, "low": v[2], "close": 149.0}
+        return q
+    return {f"NSE_EQ:{s}": one(s, v) for s, v in px.items()}
 
 
 def keys(*syms):
@@ -279,6 +295,139 @@ ST.MODE = "off"
 check("SURGE_TRIGGER_MODE=off: the report is served untouched and the check refuses", ST.merged_report(Boom(), rep, at("10:00")) is rep and ST.run(None, lambda k: {}, at("10:00"))["reason"] == "mode_off")
 ST.MODE = "on"
 check("outside the session the check refuses without touching anything", ST.run(None, lambda k: {}, at("08:00"))["reason"] == "outside_market_hours" and ST.run(None, lambda k: {}, at("16:00"))["reason"] == "outside_market_hours")
+
+
+print("TWO LEGS: a pullback-type row is watched for the pivot break AND the 20EMA touch + reclaim")
+
+
+def prow(sym, hz="near", pivot=152.0, ema=148.0, reclaim=149.0, last_close=151.0, ss="watching", mult=0.25):
+    return {**row(sym, hz=hz, trig=pivot, ss=ss), "trigger_type": "pullback_20ema", "trigger_group": "pullback_20ema", "alt_trigger_price": reclaim, "pullback_zone": {"ema20": ema, "reclaim": reclaim},
+            "last_close": last_close, "range_position_52w": 99.0, "range_band": "98-100", "range_size_multiplier": mult, "size_note": f"{mult:g}R size: 99% of the 52-week range (98-100 band)" if mult < 1 else None, "trigger_monitor": True}
+
+
+rp = report([prow("PBK"), row("PLAIN"), row("ARM", ss="armed", trig=153.5)])
+its = {i["symbol"]: i for i in ST.monitored(rp)}
+check("a pullback-type row has two legs (pivot + pullback); a plain row and an ARMED row have one", its["PBK"]["pullback"] == {"ema20": 148.0, "reclaim": 149.0, "touched_at_report": False} and its["PLAIN"]["pullback"] is None and its["ARM"]["pullback"] is None)
+check("an ARMED row stays a buy-stop even if it carried pullback fields", ST.monitored(report([{**prow("A2", ss="armed"), "trigger_type": "pullback_20ema"}]))[0]["pullback"] is None)
+check("a row that already closed at or under the 20EMA has the touch from the start", ST.monitored(report([prow("LOW", last_close=147.5)]))[0]["pullback"]["touched_at_report"] is True)
+check("a row with trigger_monitor false is still not watched (explicit opt-out)", ST.monitored(report([{**prow("OFF"), "trigger_monitor": False}])) == [])
+
+# --- leg 2: touch, persisted, then reclaim
+st = FakeStore()
+o = run_poll(rp, st, quotes(PBK=150.0, PLAIN=150.0, ARM=150.0), at("09:30"))
+check("above the EMA, below the pivot, never touched: nothing happens", o["fired"] == [] and st.rows == {} and o["legs"] == {"pivot": 3, "pullback": 1, "triggers_watched": 4}, str(o.get("legs")))
+o = run_poll(rp, st, quotes(PBK=(148.4, 1e6, 147.6), PLAIN=150.0, ARM=150.0), at("09:45"))
+k = ("PBK", "near", AS_OF)
+check("the day low under the 20EMA (a dip between polls) records the touch although LTP is back above the EMA", k in st.rows and st.rows[k]["pullback_touched_at"] == at("09:45") and st.rows[k]["trigger_fired_at"] is None and o["fired"] == [] and o["new_touches"] == ["PBK/near"] and o["low_quotes"] == 1)
+check("the touch row is WATCHING and carries no entry", st.rows[k]["state"] == "WATCHING" and st.rows[k].get("entry_price") is None)
+o = run_poll(rp, st, quotes(PBK=148.9), at("10:00"))
+check("touched, LTP below the reclaim: still waiting; the touch is not re-recorded", o["fired"] == [] and st.rows[k]["pullback_touched_at"] == at("09:45") and o["new_touches"] == [] and st.touched == 1)
+# a 'restart' = the same store, a new run
+o = run_poll(rp, st, quotes(PBK=149.65), at("10:15"))
+s = st.rows[k]
+check("after the touch, LTP above the reclaim fires the PULLBACK leg: entry = LTP, trigger price = the reclaim", len(o["fired"]) == 1 and o["fired"][0]["leg"] == "pullback_reclaim" and s["trigger_leg"] == "pullback_reclaim" and s["trigger_kind"] == "pullback_reclaim" and
+      s["trigger_price"] == 149.0 and s["entry_price"] == 149.65 and s["state"] == "READY" and s["trigger_fired_at"] == at("10:15") and s["pullback_touched_at"] == at("09:45"), str(s))
+check("its levels are recomputed from the new entry (stop below, T1 / T2 above, 2R / 3R)", s["stop_price"] < s["entry_price"] < s["t1_price"] < s["t2_price"] and s["levels"]["lv"]["rr_to_t1"] == 2.0)
+o = run_poll(rp, st, quotes(PBK=148.5), at("10:30"))
+check("a fired pullback row is tracked against ITS OWN price (the reclaim): back under 149 -> reverted; never re-fired", o["fired"] == [] and st.rows[k]["reverted"] is True and st.rows[k]["entry_price"] == 149.65)
+o = run_poll(rp, st, quotes(PBK=150.5), at("10:45"))
+check("above the reclaim again (but under the pivot): the revert flag follows the reclaim, not the pivot (150.5 > 149 -> not reverted)", st.rows[k]["reverted"] is False)
+check("a fired pullback row stays fired at the entry whatever the pivot does", st.rows[k]["entry_price"] == 149.65)
+
+# --- no touch -> no pullback fire even above the reclaim
+st2 = FakeStore()
+o = run_poll(rp, st2, quotes(PBK=(150.2, 1e6, 149.4)), at("11:00"))
+check("above the reclaim with NO touch of the 20EMA (low 149.4 > 148): the pullback leg does not fire", o["fired"] == [] and ("PBK", "near", AS_OF) not in st2.rows)
+# --- the touch already true at the report close
+rl = report([prow("LOW", last_close=147.5)])
+st3 = FakeStore()
+o = run_poll(rl, st3, quotes(LOW=149.4), at("09:20"))
+check("a stock that closed at / under the 20EMA fires the pullback leg on its first reclaim, without a recorded touch; opening poll flagged", len(o["fired"]) == 1 and o["fired"][0]["leg"] == "pullback_reclaim" and o["fired"][0]["at_open"] and st3.rows[("LOW", "near", AS_OF)]["pullback_touched_at"] is None)
+# --- LTP at or under the EMA is a touch even without a day low
+st4 = FakeStore()
+o = run_poll(rp, st4, quotes(PBK=147.9), at("11:15"))
+check("LTP at or under the 20EMA records the touch without any ohlc in the quote", ("PBK", "near", AS_OF) in st4.rows and st4.rows[("PBK", "near", AS_OF)]["pullback_touched_at"] == at("11:15") and o["low_quotes"] == 0)
+# --- a bogus low (above the LTP) is ignored
+st5 = FakeStore()
+o = run_poll(rp, st5, quotes(PBK=(150.0, 1e6, 151.0)), at("11:30"))
+check("a day low above the LTP is not trusted (no touch recorded)", st5.rows == {})
+
+o = run_poll(rp, FakeStore(), quotes(PBK=(150.0, 1e6, 147.6)), at("13:00"))
+check("a dip to the 20EMA and a reclaim inside ONE 15-minute interval fires on the next poll (day low under the EMA, LTP over the reclaim)", len(o["fired"]) == 1 and o["fired"][0]["leg"] == "pullback_reclaim" and o["fired"][0]["entry"] == 150.0)
+# --- leg 1 unchanged, and it wins when both are met
+st6 = FakeStore()
+o = run_poll(rp, st6, quotes(PBK=(153.1, 1e6, 147.0)), at("12:00"))
+check("pivot break: fires the PIVOT leg at the pivot even if the 20EMA was touched earlier in the day", len(o["fired"]) == 1 and o["fired"][0]["leg"] == "pivot_break" and st6.rows[("PBK", "near", AS_OF)]["trigger_price"] == 152.0 and st6.rows[("PBK", "near", AS_OF)]["trigger_leg"] == "pivot_break")
+o = run_poll(rp, FakeStore(), quotes(PLAIN=153.2, ARM=154.0), at("12:15"))
+check("a plain watchlist row and an ARMED buy-stop still fire on the pivot leg only", {f["symbol"]: f["leg"] for f in o["fired"]} == {"PLAIN": "pivot_break", "ARM": "pivot_break"})
+o = run_poll(rp, FakeStore(), quotes(PLAIN=(149.9, 1e6, 140.0), ARM=(150.0, 1e6, 140.0)), at("12:30"))
+check("a plain row or an ARMED row has no pullback leg: a dip under any EMA changes nothing", o["fired"] == [] and o["new_touches"] == [])
+
+# --- coverage in the heartbeat
+o = run_poll(rp, FakeStore(), quotes(PBK=150.0, PLAIN=150.0, ARM=150.0), at("12:45"))
+check("coverage: symbols polled, pivot legs, pullback legs and the triggers watched are reported", o["symbols"] == 3 and o["monitored"] == 3 and o["legs"] == {"pivot": 3, "pullback": 1, "triggers_watched": 4})
+dup = report([prow("PBK")], long_watch=[prow("PBK", hz="long")])
+o = run_poll(dup, FakeStore(), quotes(PBK=150.0), at("12:50"))
+check("a symbol on two horizons is quoted once and watched twice", o["symbols"] == 1 and o["monitored"] == 2 and o["legs"]["triggers_watched"] == 4)
+
+# --- the merge: a touch shows on the card, a fired pullback row becomes READY keeping its size note
+mg = ST.merge(rp, st.rows and {kk[:2]: v for kk, v in {(a, b): v for (a, b, c), v in st.rows.items()}.items()} or {}, [], at("10:20"))
+rr = {r["symbol"]: r for r in mg["horizons"]["near"]["ready"]}
+check("the fired pullback row is READY with its trigger leg, its size multiplier and its size note", "PBK" in rr and rr["PBK"]["trigger_leg"] == "pullback_reclaim" and rr["PBK"]["trigger_type"] == "pullback_reclaim_confirmed" and rr["PBK"]["range_size_multiplier"] == 0.25 and
+      "0.25R size" in rr["PBK"]["trigger_condition"] and "reclaimed above" in rr["PBK"]["trigger_condition"] and "touched 09:45" in rr["PBK"]["trigger_condition"] and rr["PBK"]["entry_price"] == 149.65, str(rr.get("PBK", {}).get("trigger_condition")))
+stt = FakeStore()
+run_poll(rp, stt, quotes(PBK=147.9), at("09:30"))
+mg2 = ST.merge(rp, {kk[:2]: v for kk, v in {(a, b): v for (a, b, c), v in stt.rows.items()}.items()}, [], at("09:40"))
+wl = {r["symbol"]: r for r in mg2["horizons"]["near"]["watchlist"]}
+check("a touched-but-not-reclaimed row stays on the watchlist, pending, with the touch time and what it waits for", wl["PBK"]["intraday_trigger_status"] == "pending" and wl["PBK"]["pullback_touched_at"] == at("09:30").isoformat() and "reclaim above ₹149.00" in wl["PBK"]["intraday_note"])
+exh_row = {**prow("EXH"), "exhaustion_pass": False, "exhaustion_reasons": ["rsi 82 (limit 75)"], "range_size_multiplier": 0.25}
+rx = report([exh_row])
+rx["horizons"]["near"]["excluded"] = []
+stx = FakeStore()
+run_poll(rx, stx, quotes(EXH=153.4), at("10:00"))
+mx = ST.merge(rx, {kk[:2]: v for kk, v in {(a, b): v for (a, b, c), v in stx.rows.items()}.items()}, [], at("10:05"))
+hx = mx["horizons"]["near"]
+check("a trigger on an exhausted row is EXCLUDED with its reason (not READY), in both lists, size 0", hx["ready"] == [] and [r["symbol"] for r in hx["excluded"]] == ["EXH"] and [r["symbol"] for r in hx["skipped_exhausted"]] == ["EXH"] and
+      hx["excluded"][0]["exhaustion_excluded_reason"] == "rsi 82 (limit 75)" and hx["excluded"][0]["range_size_multiplier"] == 0.0 and hx["counts"]["excluded"] == 1, str(hx["counts"]))
+
+print("storage: the DDL adds the new columns safely and the upsert keeps a fired row")
+check("the DDL adds pullback_touched_at and trigger_leg with 'if not exists' (an existing table is upgraded in place)", "add column if not exists pullback_touched_at" in ST.DDL and "add column if not exists trigger_leg" in ST.DDL and "pullback_touched_at" in ST.COLS and "trigger_leg" in ST.COLS)
+
+
+class Cur:
+    def __init__(self, log):
+        self.log, self.rowcount = log, 1
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def execute(self, sql, params=None):
+        self.log.append(sql)
+
+
+class Conn:
+    def __init__(self):
+        self.log = []
+
+    def cursor(self):
+        return Cur(self.log)
+
+    def commit(self):
+        pass
+
+
+cn = Conn()
+ps = ST.PgStore(cn)
+rec = {c: None for c in ST.COLS}
+rec.update(symbol="X", report_date=AS_OF, horizon="near", state="READY", reverted=False, late_trigger=False, fired_at_open=False, risk_cap_violated=False)
+ps.insert_fire(rec)
+ps.touch("X", AS_OF, "near", "WATCHING", 148.0, at("10:00"))
+sql_fire, sql_touch = cn.log
+check("insert_fire is an upsert that only replaces a row that has not fired; a touch never overwrites a fired row", "on conflict (symbol, report_date, horizon) do update" in sql_fire and "where surge_state.trigger_fired_at is null" in sql_fire and
+      "coalesce(surge_state.pullback_touched_at" in sql_fire and "where surge_state.trigger_fired_at is null" in sql_touch and "coalesce(surge_state.pullback_touched_at" in sql_touch)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

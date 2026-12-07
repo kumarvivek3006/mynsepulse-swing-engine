@@ -15,6 +15,12 @@ Every 15 minutes between 09:15 and 15:30 IST (Mon-Fri, holidays skipped) it:
 /jobs/surge-report then MERGES the surge_state rows over the stored end-of-day report (merge below): a triggered row moves from the watchlist to READY with its new levels. The
 EOD funnel is not touched, and the 19:30 run still decides the next day's report from the completed bar.
 
+TWO LEGS (owner's order of 7 Dec 2026 20:35 IST). Every watchlist row is polled (watchlist / watching / armed, all horizons). A row whose trigger type is the pullback (70-100% of the range) has two legs and
+fires on EITHER: (1) PIVOT BREAK, LTP above the recent pivot (the row's trigger_price); (2) PULLBACK-RECLAIM, the stock has touched the 20EMA and LTP is above the reclaim level (20EMA + 0.25 ATR). The touch is
+stateful: it is detected from the quote's day low (ohlc.low <= 20EMA) or LTP <= 20EMA, or it was already true at the report (last close <= 20EMA), and it is PERSISTED in surge_state (state WATCHING,
+pullback_touched_at) so a dip between two 15-minute polls, or a restart, is not forgotten. Every other row has the single pivot leg (an ARMED row's is its buy-stop). The volume dry-up in the pullback
+wording is NOT checked intraday (a partial-day volume against a full-day average would be meaningless); the leg is price-only. The quote's ohlc.low is used best-effort and its availability is reported in the heartbeat.
+
 Not changed anywhere: funnel classification, ARMED detection, Layer 13, the exhaustion gate's rules. Writes only `surge_state` and the heartbeat key engine_settings.surge_trigger_check.
 Switch: SURGE_TRIGGER_MODE=on|off (default on). off = no cron, the check endpoint refuses, the report merge is skipped.
 
@@ -76,10 +82,12 @@ create table if not exists surge_state (
     primary key (symbol, report_date, horizon)
 );
 create index if not exists surge_state_fired_idx on surge_state (trigger_fired_at);
+alter table surge_state add column if not exists pullback_touched_at timestamptz;
+alter table surge_state add column if not exists trigger_leg text;
 """
 NUMERIC = ("trigger_price", "entry_price", "stop_price", "t1_price", "t2_price", "trigger_volume_ratio", "last_ltp")
 COLS = ("symbol", "report_date", "horizon", "state", "state_changed_at", "eod_state", "trigger_kind", "trigger_price", "entry_price", "stop_price", "t1_price", "t2_price",
-        "trigger_fired_at", "trigger_volume_ratio", "reverted", "late_trigger", "fired_at_open", "risk_cap_violated", "levels", "note", "last_ltp", "last_checked_at")
+        "trigger_fired_at", "trigger_volume_ratio", "reverted", "late_trigger", "fired_at_open", "risk_cap_violated", "levels", "note", "last_ltp", "last_checked_at", "pullback_touched_at", "trigger_leg")
 
 
 def _tick(x: float) -> float:
@@ -137,8 +145,8 @@ def usable_report(report: dict | None, now: datetime) -> tuple[date | None, str 
 
 
 def monitored(report: dict) -> list[dict]:
-    """One item per WATCHLIST row of the report, any horizon: {symbol, horizon, kind, trigger_price, eod_state, row}. kind 'armed_buystop' for an ARMED row (its trigger is the buy-stop), else
-    'breakout' (the pivot). Rows without a usable trigger price are left out, and reported by the caller as unmonitorable."""
+    """One item per WATCHLIST row of the report, any horizon: {symbol, horizon, kind, trigger_price, eod_state, row, pullback}. kind 'armed_buystop' for an ARMED row (its trigger is the buy-stop), else
+    'breakout' (the pivot). `pullback` is {ema20, reclaim, touched_at_report} for a pullback-type row (the second leg) and None otherwise. Rows without a usable trigger price are left out."""
     out = []
     for hn, h in (report.get("horizons") or {}).items():
         for r in h.get("watchlist") or []:
@@ -146,29 +154,45 @@ def monitored(report: dict) -> list[dict]:
             tp = _f(r.get("trigger_price")) or _f(r.get("entry_price"))
             if not sym or tp is None or tp <= 0:
                 continue
-            if r.get("trigger_monitor") is False:                                       # a pullback-only trigger is not a cross-above: a 15-minute LTP poll cannot watch it
+            if r.get("trigger_monitor") is False:                                       # an explicit opt-out of the monitor
                 continue
             ss = r.get("setup_state")
+            pb = None
+            z = r.get("pullback_zone") or {}
+            if ss != "armed" and r.get("trigger_type") == "pullback_20ema" and _f(z.get("ema20")) and _f(z.get("reclaim")):
+                lc = _f(r.get("last_close"))
+                pb = {"ema20": _f(z["ema20"]), "reclaim": _f(z["reclaim"]), "touched_at_report": bool(lc is not None and lc <= _f(z["ema20"]))}
             out.append({"symbol": str(sym), "horizon": str(r.get("horizon") or hn), "kind": "armed_buystop" if ss == "armed" else "breakout", "trigger_price": tp,
-                        "eod_state": {"armed": "ARMED", "watching": "WATCHING"}.get(ss, "WATCHLIST"), "row": r})
+                        "eod_state": {"armed": "ARMED", "watching": "WATCHING"}.get(ss, "WATCHLIST"), "row": r, "pullback": pb})
     return out
 
 
-def evaluate(item: dict, ltp: float | None, prior: dict | None, now: datetime) -> dict:
-    """Decide what this poll does for one item. prior = its surge_state row if it has already triggered.
+def evaluate(item: dict, ltp: float | None, prior: dict | None, now: datetime, low: float | None = None) -> dict:
+    """Decide what this poll does for one item. prior = its surge_state row if it has one (a fired row, or a row that only records the pullback touch). low = the day's low so far, if the quote has it.
       no_quote  nothing known, nothing changed
-      wait      LTP at or below the trigger
-      fire      LTP above the trigger and not yet fired: entry = the tick-rounded LTP
+      wait      neither leg is met
+      touch     the 20EMA was touched for the first time (persist it); the reclaim is not there yet
+      fire      a leg is met and the row has not fired: leg 'pivot_break' (LTP above the pivot) or 'pullback_reclaim' (touched, and LTP above the reclaim); entry = the tick-rounded LTP
       track     already fired: only the live reverted flag moves (the entry never does)"""
     tp = item["trigger_price"]
     if prior is not None and prior.get("trigger_fired_at") is not None:
+        ref = prior.get("trigger_price") or tp                                          # the fired leg's own price
         if ltp is None:
             return {"action": "track", "reverted": None}
-        return {"action": "track", "reverted": bool(ltp < tp)}
+        return {"action": "track", "reverted": bool(ltp < ref)}
     if ltp is None:
         return {"action": "no_quote"}
-    if ltp > tp:
-        return {"action": "fire", "entry": _tick(ltp), "late": is_late(now), "at_open": is_open_poll(now)}
+    if ltp > tp:                                                                         # the pivot leg wins when both are met
+        return {"action": "fire", "leg": "pivot_break", "price": tp, "entry": _tick(ltp), "late": is_late(now), "at_open": is_open_poll(now)}
+    pb = item.get("pullback")
+    if pb:
+        recorded = prior is not None and prior.get("pullback_touched_at") is not None
+        seen_now = ltp <= pb["ema20"] or (low is not None and 0 < low <= pb["ema20"] and low <= ltp)
+        touched = pb["touched_at_report"] or recorded or seen_now
+        if touched and ltp > pb["reclaim"]:
+            return {"action": "fire", "leg": "pullback_reclaim", "price": pb["reclaim"], "entry": _tick(ltp), "late": is_late(now), "at_open": is_open_poll(now)}
+        if seen_now and not recorded and not pb["touched_at_report"]:
+            return {"action": "touch"}
     return {"action": "wait"}
 
 
@@ -238,10 +262,20 @@ class PgStore:
         vals = [json.dumps(rec[c], default=str) if c == "levels" and rec[c] is not None else rec[c] for c in COLS]
         ph = ", ".join("%s::jsonb" if c == "levels" else "%s" for c in COLS)
         with self.conn.cursor() as cur:
-            cur.execute(f"insert into surge_state ({', '.join(COLS)}) values ({ph}) on conflict (symbol, report_date, horizon) do nothing", vals)
+            sets = ", ".join(f"{c} = excluded.{c}" for c in COLS if c not in ("symbol", "report_date", "horizon", "pullback_touched_at"))
+            cur.execute(f"insert into surge_state ({', '.join(COLS)}) values ({ph}) on conflict (symbol, report_date, horizon) do update set {sets}, "          # a touch-only row is upgraded to the fired row; a fired row never is
+                        f"pullback_touched_at = coalesce(surge_state.pullback_touched_at, excluded.pullback_touched_at) where surge_state.trigger_fired_at is null", vals)
             n = cur.rowcount
         self.conn.commit()
         return n == 1
+
+    def touch(self, symbol: str, report_date: date, horizon: str, eod_state: str, ltp: float, now: datetime) -> None:
+        """Record the first touch of the 20EMA (state WATCHING, nothing fired). Idempotent: the first touch time is kept."""
+        with self.conn.cursor() as cur:
+            cur.execute("insert into surge_state (symbol, report_date, horizon, state, eod_state, pullback_touched_at, last_ltp, last_checked_at) values (%s, %s, %s, 'WATCHING', %s, %s, %s, %s) "
+                        "on conflict (symbol, report_date, horizon) do update set pullback_touched_at = coalesce(surge_state.pullback_touched_at, excluded.pullback_touched_at) "
+                        "where surge_state.trigger_fired_at is null", (symbol, report_date, horizon, eod_state, now, ltp, now))
+        self.conn.commit()
 
     def track(self, symbol: str, report_date: date, horizon: str, ltp: float, reverted: bool | None, now: datetime) -> None:
         with self.conn.cursor() as cur:
@@ -289,8 +323,8 @@ class PgStore:
         return b, j
 
 
-def _volumes(key_rows: list[tuple[str, str]], quotes: dict) -> dict:
-    """symbol -> day volume so far, matched the way surge_live.parse_quotes matches prices."""
+def _quote_map(key_rows: list[tuple[str, str]], quotes: dict) -> dict:
+    """symbol -> its raw quote dict, matched the way surge_live.parse_quotes matches prices."""
     by_token, by_symbol = {}, {}
     for response_key, v in (quotes or {}).items():
         if not isinstance(v, dict):
@@ -299,12 +333,27 @@ def _volumes(key_rows: list[tuple[str, str]], quotes: dict) -> dict:
         if tok:
             by_token[tok] = v
         by_symbol[str(v.get("symbol") or str(response_key).split(":")[-1]).upper()] = v
+    return {sym: (by_token.get(key) or by_symbol.get(sym.upper()) or {}) for sym, key in key_rows}
+
+
+def _volumes(key_rows: list[tuple[str, str]], quotes: dict) -> dict:
+    """symbol -> day volume so far."""
     out = {}
-    for sym, key in key_rows:
-        q = by_token.get(key) or by_symbol.get(sym.upper()) or {}
+    for sym, q in _quote_map(key_rows, quotes).items():
         vol = q.get("volume")
         if vol is not None:
             out[sym] = _f(vol)
+    return out
+
+
+def _lows(key_rows: list[tuple[str, str]], quotes: dict) -> dict:
+    """symbol -> the day's low so far (quote ohlc.low), where the quote carries a positive one. Used only to catch a touch of the 20EMA between two polls."""
+    out = {}
+    for sym, q in _quote_map(key_rows, quotes).items():
+        o = q.get("ohlc")
+        v = _f(o.get("low")) if isinstance(o, dict) else None
+        if v is not None and v > 0:
+            out[sym] = v
     return out
 
 
@@ -325,18 +374,23 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
     parsed, unmatched = SL.parse_quotes(rows, quotes)
     ltp = {q["symbol"]: q["ltp"] for q in parsed}
     vols = _volumes(rows, quotes)
+    lows = _lows(rows, quotes)
     no_key = sorted(wanted - {s for s, _ in rows})
     if not ltp:
         raise RuntimeError(f"surge_trigger_no_quotes: 0 of {len(wanted)} symbols quoted ({len(no_key)} without an instrument key)")
     prior = store.states(as_of)
     bars_for = bars_for or (lambda sym: store.bars_for(sym, as_of))
     cache: dict = {}
-    fired, tracked, reverted, problems = [], 0, 0, []
+    fired, tracked, reverted, problems, touches = [], 0, 0, [], []
     for it in items:
         sym, hn = it["symbol"], it["horizon"]
         px = ltp.get(sym)
         p = prior.get((sym, hn))
-        d = evaluate(it, px, p, now)
+        d = evaluate(it, px, p, now, lows.get(sym))
+        if d["action"] == "touch":
+            store.touch(sym, as_of, hn, it["eod_state"], px, now)
+            touches.append(f"{sym}/{hn}")
+            continue
         if d["action"] == "track":
             tracked += 1
             reverted += 1 if (d["reverted"] if d["reverted"] is not None else p.get("reverted")) else 0
@@ -364,17 +418,19 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
                 pack, note = None, f"levels_failed: {type(exc).__name__}"
         ok = pack is not None and note is None
         lv = (pack or {}).get("lv") or {}
-        rec = {"symbol": sym, "report_date": as_of, "horizon": hn, "state": "READY", "state_changed_at": now, "eod_state": it["eod_state"], "trigger_kind": it["kind"],
-               "trigger_price": it["trigger_price"], "entry_price": d["entry"], "stop_price": lv.get("stop_price") if pack else None, "t1_price": lv.get("t1_price") if pack else None,
+        rec = {"symbol": sym, "report_date": as_of, "horizon": hn, "state": "READY", "state_changed_at": now, "eod_state": it["eod_state"], "trigger_kind": it["kind"] if d["leg"] == "pivot_break" else "pullback_reclaim",
+               "trigger_price": d["price"], "entry_price": d["entry"], "stop_price": lv.get("stop_price") if pack else None, "t1_price": lv.get("t1_price") if pack else None,
                "t2_price": lv.get("t2_price") if pack else None, "trigger_fired_at": now, "trigger_volume_ratio": vr, "reverted": False, "late_trigger": d["late"], "fired_at_open": d["at_open"],
-               "risk_cap_violated": bool(pack is not None and note is not None), "levels": pack, "note": note, "last_ltp": px, "last_checked_at": now}
+               "risk_cap_violated": bool(pack is not None and note is not None), "levels": pack, "note": note, "last_ltp": px, "last_checked_at": now,
+               "pullback_touched_at": (p or {}).get("pullback_touched_at"), "trigger_leg": d["leg"]}
         if store.insert_fire(rec):
-            fired.append({"symbol": sym, "horizon": hn, "kind": it["kind"], "trigger_price": it["trigger_price"], "ltp": px, "entry": d["entry"], "late": d["late"], "at_open": d["at_open"],
+            fired.append({"symbol": sym, "horizon": hn, "kind": rec["trigger_kind"], "leg": d["leg"], "trigger_price": d["price"], "ltp": px, "entry": d["entry"], "late": d["late"], "at_open": d["at_open"],
                           "promoted": ok, "note": note, "volume_ratio": vr})
         if note:
             problems.append(f"{sym}/{hn}: {note}")
     return {"status": "ok", "at": now.isoformat(), "report_as_of": str(as_of), "monitored": len(items), "symbols": len(wanted), "quotes": len(ltp), "missing": (unmatched + no_key)[:20],
-            "fired": fired, "tracked": tracked, "reverted": reverted, "problems": problems[:20]}
+            "legs": {"pivot": len(items), "pullback": sum(1 for i in items if i.get("pullback")), "triggers_watched": len(items) + sum(1 for i in items if i.get("pullback"))},
+            "low_quotes": len(lows), "new_touches": touches[:20], "fired": fired, "tracked": tracked, "reverted": reverted, "problems": problems[:20]}
 
 
 def run(conn, fetch_quotes, now: datetime | None = None, report: dict | None = None) -> dict:
@@ -401,7 +457,7 @@ def run(conn, fetch_quotes, now: datetime | None = None, report: dict | None = N
         conn.rollback()
         log.exception("could not store the trigger-check heartbeat")
     for f in out.get("fired") or []:
-        log.warning("SURGE|TRIGGER|FIRED %s/%s ltp %s entry %s (trigger %s %s)%s%s%s", f["symbol"], f["horizon"], f["ltp"], f["entry"], f["kind"], f["trigger_price"],
+        log.warning("SURGE|TRIGGER|FIRED %s/%s ltp %s entry %s (%s %s %s)%s%s%s", f["symbol"], f["horizon"], f["ltp"], f["entry"], f.get("leg"), f["kind"], f["trigger_price"],
                     " LATE" if f["late"] else "", " AT-OPEN" if f["at_open"] else "", f" NOT-PROMOTED: {f['note']}" if f["note"] else "")
     log.info("SURGE|TRIGGER|CHECK %s", json.dumps({k: v for k, v in out.items() if k not in ("fired",)}, default=str))
     return out
@@ -454,10 +510,17 @@ def promote(row: dict, st: dict, now: datetime) -> dict:
                trigger_price=trig_px, estimated_fill=entry, fill_price_estimate=entry, breakout_pivot=trig_px, sessions_since_breakout=0,
                extension_pct=round(100.0 * (entry / trig_px - 1.0), 2) if trig_px else None, risk_pct_cap_violated=False,
                trigger_label=f"Trigger: ₹{_px(trig_px)} crossed {fired:%H:%M} IST (intraday)", fill_label=f"Fill: ₹{_px(entry)} (LTP at trigger, intraday)",
-               trigger_volume_ratio=st.get("trigger_volume_ratio"))
+               trigger_volume_ratio=st.get("trigger_volume_ratio"), trigger_leg=st.get("trigger_leg") or "pivot_break", trigger_type="breakout_confirmed", trigger_group="ready", trigger_monitor=False)
     flags = _flags("fired_intraday", st, now)
-    base = f"Triggered intraday {fired:%H:%M} IST above ₹{_px(trig_px)}; entry ₹{_px(entry)} (LTP at trigger), stop and targets recomputed from it."
-    new["trigger_condition"] = base + (f" {flags['intraday_note']}." if flags["intraday_note"] else "")
+    pull = new["trigger_leg"] == "pullback_reclaim"
+    if pull:
+        tt = _ist(st["pullback_touched_at"]) if st.get("pullback_touched_at") else None
+        new.update(trigger_type="pullback_reclaim_confirmed", trigger_label=f"Trigger: 20EMA reclaimed above ₹{_px(trig_px)} at {fired:%H:%M} IST (intraday)")
+        base = (f"Pullback to the 20EMA{f' (touched {tt:%H:%M} IST)' if tt else ' (already at the report close)'} and reclaimed above ₹{_px(trig_px)} at {fired:%H:%M} IST; "
+                f"entry ₹{_px(entry)} (LTP at trigger), stop and targets recomputed from it.")
+    else:
+        base = f"Triggered intraday {fired:%H:%M} IST above ₹{_px(trig_px)}; entry ₹{_px(entry)} (LTP at trigger), stop and targets recomputed from it."
+    new["trigger_condition"] = base + (f" {flags['intraday_note']}." if flags["intraday_note"] else "") + (f" {row['size_note']}" if row.get("size_note") else "")
     new.update(flags)
     return new
 
@@ -479,11 +542,17 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
     promoted = held = exhausted = 0
     for hn, h in (out.get("horizons") or {}).items():
         ready, watch, skipped = list(h.get("ready") or []), [], list(h.get("skipped_exhausted") or [])
+        excl = list(h.get("excluded") or []) if "excluded" in h else None                 # present when the trigger-type layer is on: skipped_exhausted and excluded are the same list
         c = h.setdefault("counts", {})
         for r in h.get("watchlist") or []:
             st = states.get((r.get("symbol"), str(r.get("horizon") or hn)))
             if st is None or st.get("trigger_fired_at") is None:
                 r.update(_flags("pending", None, now))
+                if st is not None and st.get("pullback_touched_at") is not None:       # touched the 20EMA today, the reclaim has not come yet
+                    tt = _ist(st["pullback_touched_at"])
+                    r["pullback_touched_at"] = tt.isoformat()
+                    rc = (r.get("pullback_zone") or {}).get("reclaim")
+                    r["intraday_note"] = f"Pulled back to the 20EMA by {tt:%H:%M} IST" + (f" — waiting for a reclaim above ₹{_px(rc)}" if rc else "")
                 watch.append(r)
                 continue
             old = r.get("setup_state")
@@ -495,6 +564,12 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
                 continue
             new = promote(r, st, now)
             if R.EXH_MODE == "on" and new.get("exhaustion_pass") is False:
+                if excl is not None:
+                    import surge_trigger_types as TT
+                    new = TT.apply_exclusion(new, TT.exclusion(new, True))
+                    excl.append(new)
+                    c["excluded"] = c.get("excluded", 0) + 1
+                    c["excluded_exhausted"] = c.get("excluded_exhausted", 0) + 1
                 skipped.append(new)
                 exhausted += 1
                 c["skipped_exhausted"] = c.get("skipped_exhausted", 0) + 1
@@ -514,6 +589,9 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
         ready.sort(key=lambda r: -(r.get("score") or 0))
         skipped.sort(key=lambda r: -(r.get("score") or 0))
         h["ready"], h["watchlist"], h["skipped_exhausted"] = ready, watch, skipped
+        if excl is not None:
+            excl.sort(key=lambda r: -(r.get("score") or 0))
+            h["excluded"] = excl
     out["summary"] = R.summary(out)
     out["intraday"] = {"merged": True, "fired_states": len(states), "promoted": promoted, "held_on_watchlist": held, "routed_to_skipped_exhausted": exhausted, "last_check": heartbeat}
     return out
