@@ -146,6 +146,8 @@ def monitored(report: dict) -> list[dict]:
             tp = _f(r.get("trigger_price")) or _f(r.get("entry_price"))
             if not sym or tp is None or tp <= 0:
                 continue
+            if r.get("trigger_monitor") is False:                                       # a pullback-only trigger is not a cross-above: a 15-minute LTP poll cannot watch it
+                continue
             ss = r.get("setup_state")
             out.append({"symbol": str(sym), "horizon": str(r.get("horizon") or hn), "kind": "armed_buystop" if ss == "armed" else "breakout", "trigger_price": tp,
                         "eod_state": {"armed": "ARMED", "watching": "WATCHING"}.get(ss, "WATCHLIST"), "row": r})

@@ -24,6 +24,7 @@ import surge_report as R
 
 PASS = FAIL = 0
 R.L13_MODE = "off"
+R.TT_MODE = "off"                                     # these tests pin the funnel before range-aware triggers (test_surge_trigger_types.py covers those)
 
 
 def check(name, cond, detail=""):

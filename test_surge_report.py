@@ -20,6 +20,7 @@ import surge_report as R
 
 PASS = FAIL = 0
 R.L13_MODE = "off"                                   # the Phase 1 tests below; layer 13 has its own block at the end and its own file
+R.TT_MODE = "off"                                     # range-aware triggers have their own file (test_surge_trigger_types.py); these tests pin the funnel as it was
 
 
 def check(name, cond, detail=""):
@@ -170,6 +171,7 @@ R.L13_MODE = "shadow"
 lv_sh, info_sh = R.levels_for(bars(c1, v1), 299, 162.0, "near", tl)
 check("mode shadow: the row keeps the Phase 1 levels and the structural ones are recorded", "levels_method" not in lv_sh and info_sh["method"] == "phase1_mechanical" and info_sh["l13"] is not None and lv_sh["t1_price"] == info_sh["phase1"]["t1_price"])
 R.L13_MODE = "off"
+R.TT_MODE = "off"                                     # range-aware triggers have their own file (test_surge_trigger_types.py); these tests pin the funnel as it was
 lv_off, info_off = R.levels_for(bars(c1, v1), 299, 162.0, "near", tl)
 check("mode off: Phase 1 only, layer 13 not run", info_off["l13"] is None and info_off["method"] == "phase1_mechanical")
 le = R.late_entry_fields(tl, {"entry_price": 162.0})
@@ -191,6 +193,7 @@ check("mode on: the counts carry l13_fallback and the buckets still add up", all
       h["counts"]["ready"] + h["counts"]["watchlist"] for h in out13["horizons"].values()))
 check("mode on: JSON serialisable and render prints the level bases", json.dumps(out13, default=str) and ("structural:" in R.render({**out13, "state": "done", "runtime_sec": 1}) or not rows13))
 R.L13_MODE = "off"
+R.TT_MODE = "off"                                     # range-aware triggers have their own file (test_surge_trigger_types.py); these tests pin the funnel as it was
 
 print("arming sub-layer wired into the report (additive; status stays ready / watchlist)")
 R.ARM_MODE = "on"

@@ -33,6 +33,7 @@ import surge_core as S
 import surge_arming as AR
 import surge_exhaustion as EX
 import surge_range as RG
+import surge_trigger_types as TT
 import surge_layer13 as L13
 import surge_layers_a as LA
 
@@ -88,6 +89,13 @@ EXH_MODE = os.environ.get("SURGE_EXH_MODE", "on").strip().lower()
 if EXH_MODE not in ("on", "shadow", "off"):
     log.error("SURGE_EXH_MODE=%r is not on|shadow|off; using off", EXH_MODE)
     EXH_MODE = "off"
+# Range-aware triggers and the hard exhaustion block (owner's order of 7 Dec 2026, evening; surge_trigger_types.py): on = an un-broken candidate gets the trigger that fits its 52-week range position
+# (reclaim 200MA / break of base high / pullback to 20EMA; 95-100 has none) with entry, stop and targets recomputed from it, and any READY / LATE / ARMED / WATCHING / WATCHLIST row that fails the exhaustion
+# gate (while SURGE_EXH_MODE=on) moves to EXCLUDED with its reasons; shadow = the fields only, nothing moved; off = the funnel as before.
+TT_MODE = TT.MODE
+if TT_MODE not in ("on", "shadow", "off"):
+    log.error("SURGE_TRIGTYPE_MODE=%r is not on|shadow|off; using off", TT_MODE)
+    TT_MODE = "off"
 STAGE_OK = {"near": (2,), "medium": (2,), "long": (1, 2)}
 TRAIL_PLAN = "At +2R move to breakeven+0.5R; at +3R trail 20EMA; at +5R trail 10EMA"
 MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "60"))             # per horizon and status; the counts are always complete
@@ -327,7 +335,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     syms = list(P.close.columns)
     l13_on = L13_MODE == "on"
     out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1 + (1 if l13_on else 0), "layers_total": len(S.LAYERS), "layers_built": BUILT + (["risk_trail"] if l13_on else []) + ["conviction"],
-           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE, "arm_mode": ARM_MODE, "exh_mode": EXH_MODE,
+           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE, "arm_mode": ARM_MODE, "exh_mode": EXH_MODE, "tt_mode": TT_MODE,
            "coverage_banner": ("Initial scan: 11 of 14 layers active. Stop, targets and trail come from layer 13 (structural, not yet backtested); entry uses simplified Phase 1 logic. Refines as layers 10-12 ship." if l13_on
                                else "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship."),
            "phase1_rules": {"ready": f"close above prior 52w high on volume > {READY_VOL}x the 50d average within the last {READY_LOOK} sessions, still above that level",
@@ -384,6 +392,14 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             arm = AR.assess(b, j, trig, rs_hist, res["sector"].detail.get("rank"), (res["regime"].detail or {}).get("state")) if ARM_MODE == "on" else None
             armed = arm is not None and arm["setup_state"] == "armed"
             entry = float(b.c[j]) if trig["status"] == "ready" else arm["arm_order_price"] if armed else float(b.high52[j])
+            exh = EX.assess(b, j, hn) if EXH_MODE != "off" else {}
+            rng_f = RG.assess(b, j)
+            tt, tt_on, exh_fail = None, False, EXH_MODE == "on" and exh.get("exhaustion_pass") is False
+            if TT_MODE != "off" and trig["status"] == "watchlist":
+                tt = TT.select_trigger_type(b, j, rng_f["range_position_52w"], READY_VOL)
+                tt_on = TT_MODE == "on" and not tt["blocked"] and not exh_fail and tt["trigger_price"] is not None
+                if tt_on:
+                    entry = tt["trigger_price"]                                              # the entry is the trigger of the fitted type; levels below are computed from it
             lv, lvi = levels_for(b, j, entry, hn, trig)
             if lv is None:
                 no_lv += 1
@@ -397,18 +413,29 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                                                   st in STAGE_OK[h2]]})
                 continue
             dis, capped = days_in_stage(b, j, st)
-            exh = EX.assess(b, j, hn) if EXH_MODE != "off" else {}
-            rng_f = RG.assess(b, j)
             sec = res["sector"].detail
             tf = trigger_fields(trig, lv, b, j, as_of, fill)
             tc = trigger_text(trig, lv, as_of, fill)
-            if armed:
+            tt_f = {}
+            if tt is not None:
+                tt_f = {"trigger_type": tt["trigger_type"] if tt_on else "no_trigger" if tt["blocked"] else "legacy_52w_breakout", "trigger_group": tt["trigger_group"] if tt_on else "no_trigger" if tt["blocked"] else "legacy_52w_breakout",
+                        "range_band": tt["range_band"], "range_position_pct": rng_f["range_position_52w"], "range_blocked": bool(tt["blocked"]), "trigger_monitor": tt["trigger_monitor"] if tt_on else True,
+                        "alt_trigger_price": tt["alt_trigger_price"] if tt_on else None, "pullback_zone": tt["pullback_zone"] if tt_on else None, "trigger_basis": tt["trigger_basis"] if tt_on else None,
+                        "trigger_cautious": bool(tt["cautious"]) if tt_on else False}
+                if TT_MODE == "shadow":
+                    tt_f = {"tt_shadow": {"trigger_type": tt["trigger_type"], "trigger_price": tt["trigger_price"], "range_band": tt["range_band"], "blocked": bool(tt["blocked"]), "would_exclude_exhausted": bool(exh_fail)}}
+            elif TT_MODE == "on":
+                tt_f = {"trigger_type": "breakout_confirmed", "trigger_group": "ready", "range_band": TT.range_band(rng_f["range_position_52w"]), "range_position_pct": rng_f["range_position_52w"], "range_blocked": False, "trigger_monitor": False}
+            if tt_on:
+                tf.update(trigger_price=lv["entry_price"], trigger_label=tt["trigger_label"], fill_label="Fill: on trigger (not yet triggered)")
+                tc = tt["trigger_condition"]
+            elif armed:
                 pv = float(b.high52[j])
                 tf.update(trigger_label=f"Buy-stop: ₹{_px(lv['entry_price'])} (pivot ₹{_px(pv)} + {AR.ARM_BUFFER * 100:.2f}%), valid {AR.ARM_EXPIRY_SESSIONS} sessions", fill_label="Fill: on trigger, at the stop price or the open if it gaps above (not yet triggered)")
                 tc = f"ARMED: coiling under {_px(pv)}, {arm['arming_criteria_met']}/{arm['arming_criteria_total']} criteria. Place a buy-stop at {_px(lv['entry_price'])} before the open; do not enter at market"
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}), **exh, **rng_f,
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}), **exh, **rng_f, **tt_f,
                          "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
@@ -416,22 +443,41 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
-        skipped = [r for r in rows if EXH_MODE == "on" and not r.get("exhaustion_pass", True) and (r.get("setup_state") in ("fresh", "armed") or (r.get("setup_state") is None and r["status"] == "ready"))]
-        if skipped:
-            sk = {id(r) for r in skipped}
-            rows = [r for r in rows if id(r) not in sk]
+        band_counts = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows if r["status"] == "watchlist")      # every un-broken row that survived the risk cap, before any exclusion
+        excluded = []
+        if TT_MODE == "on":                                                              # the hard block: any state, exhaustion first, then the 95-100 range block on un-broken rows
+            kept = []
+            for r in rows:
+                ex = TT.exclusion(r, EXH_MODE == "on")
+                (excluded.append(TT.apply_exclusion(r, ex)) if ex else kept.append(r))
+            rows = kept
+            skipped = [r for r in excluded if "exhausted" in r["exclusion_kinds"]]
+        else:                                                                            # as before: only a fresh or armed row that fails the gate leaves
+            skipped = [r for r in rows if EXH_MODE == "on" and not r.get("exhaustion_pass", True) and (r.get("setup_state") in ("fresh", "armed") or (r.get("setup_state") is None and r["status"] == "ready"))]
+            if skipped:
+                sk = {id(r) for r in skipped}
+                rows = [r for r in rows if id(r) not in sk]
         rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
         skipped.sort(key=lambda r: -r["score"])
+        excluded.sort(key=lambda r: -r["score"])
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
                   "quality_reasons": dict(gate_reasons.most_common(6)), "thin_coverage": c["thin_coverage"], "stage_unknown": c["stage_unknown"], "failed_stage": c["failed_stage"],
                   "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_pct_exceeds_cap": len(rejects), "risk_too_wide": len(rejects), "levels_unavailable": no_lv, "l13_fallback": c["l13_fallback"],
                   "ready": sum(r["status"] == "ready" for r in rows), "watchlist": sum(r["status"] == "watchlist" for r in rows),
                   **{f"setup_{st}": sum(r.get("setup_state") == st for r in rows) for st in AR.STATES},
-                  "skipped_exhausted": len(skipped), **exhaustion_counts(rows, skipped), **l9}
+                  "skipped_exhausted": len(skipped), **exhaustion_counts(rows, excluded if TT_MODE == "on" else skipped), **l9,
+                  "excluded": len(excluded), "excluded_exhausted": len(skipped) if TT_MODE == "on" else 0, "excluded_range_only": sum(1 for r in excluded if r["exclusion_kind"] == "range_blocked"),
+                  "range_band_counts": {k: band_counts.get(k, 0) for k in (*TT.BANDS, "unknown")},
+                  "trigger_type_counts": dict(Counter(r.get("trigger_group") for r in rows if r["status"] == "watchlist" and r.get("trigger_group")))}
         ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
-        watch = [r for r in rows if r["status"] == "watchlist"][:MAX_ROWS]
+        watch_all = [r for r in rows if r["status"] == "watchlist"]
+        watch_groups = None
+        if TT_MODE == "on":
+            watch_all, watch_groups = TT.group_watchlist(watch_all)
+        watch = watch_all[:MAX_ROWS]
         covs = [r["coverage_pct"] for r in rows]
         out["horizons"][hn] = {"span": S.HORIZON_SPAN[hn], "counts": counts, "ready": ready, "watchlist": watch, "skipped_exhausted": skipped[:MAX_ROWS],
+                               **({"excluded": excluded[:MAX_ROWS], "watch_groups": watch_groups} if TT_MODE == "on" else {}),
                                "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejected_by_risk_cap": rejects[:CAP_REJECTS_MAX],
                                "rejection_line": rejection_line(counts)}
     out["summary"] = summary(out)
@@ -489,6 +535,16 @@ def render(out: dict) -> str:
             st_txt = ", ".join(f"{st} {c.get(f'exh_pass_{st}', 0)} pass / {c.get(f'exh_fail_{st}', 0)} fail" for st in AR.STATES)
             L.append(f"  exhaustion gate ({out.get('exh_mode')}): {c['exh_pass']} pass, {c['exh_fail']} fail over {c['exh_pass'] + c['exh_fail']} surfaced rows | by state: {st_txt} | triggers fired: {c.get('exh_triggers')} | "
                      f"{c.get('skipped_exhausted', 0)} fresh/armed removed from READY/ARMED | layer 9 zeroed on {c.get('l9_exhaustion_zeroed', 0)} candidate(s): {c.get('l9_tier_changed', 0)} changed tier, {c.get('l9_fell_below_cut', 0)} fell below the tier cut")
+        if c.get("range_band_counts") is not None and out.get("tt_mode") != "off":
+            bc = c["range_band_counts"]
+            L.append(f"  trigger types ({out.get('tt_mode')}): un-broken rows by 52w range band " + ", ".join(f"{k} {bc.get(k, 0)}" for k in (*TT.BANDS, "unknown")) +
+                     f" | watchlist by trigger group {c.get('trigger_type_counts')} | excluded {c.get('excluded', 0)} ({c.get('excluded_exhausted', 0)} exhausted, {c.get('excluded_range_only', 0)} range-blocked only)")
+        for r in (h.get("excluded") or [])[:40]:
+            L.append(f"  EXCLUDED {r['symbol']:12} was {r['status']}/{r.get('setup_state')} tier {r['tier']} score {r['score']} range {r.get('range_position_52w')}% [{'+'.join(r.get('exclusion_kinds') or [])}] | {r['exclusion_reason']}")
+        for g, syms in (h.get("watch_groups") or {}).items():
+            L.append(f"  WATCH GROUP {TT.GROUP_LABEL.get(g, g)}: {', '.join(syms[:30])}")
+        for r in [r for r in h["watchlist"] if r.get("trigger_type") not in (None, "legacy_52w_breakout")][:60]:
+            L.append(f"  WATCH TRIGGER {r['symbol']:12} range {r.get('range_position_52w')}% ({r.get('range_band')}) {r['trigger_type']}{' CAUTIOUS' if r.get('trigger_cautious') else ''} price {r.get('trigger_price')} | {r['trigger_condition']}")
         for r in (h.get("skipped_exhausted") or [])[:10]:
             L.append(f"  SKIPPED: EXHAUSTED {r['symbol']:12} {r.get('setup_state')} tier {r['tier']} score {r['score']} | {'; '.join(r.get('exhaustion_reasons') or [])}")
         for r in [r for r in h["ready"] if r.get("setup_state") == "late"][:15]:
