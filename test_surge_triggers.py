@@ -1,0 +1,284 @@
+"""
+Tests for the Surge intraday trigger monitor (surge_triggers.py), 7 Dec. Synthetic only (no database, no broker).   python test_surge_triggers.py
+"""
+from __future__ import annotations
+
+import copy
+import os
+import sys
+from datetime import date, datetime, timedelta, timezone
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2_features as F
+import surge_report as R
+import surge_triggers as ST
+
+PASS = FAIL = 0
+R.L13_MODE = "off"                    # Phase 1 levels: 2R / 3R by construction, so the arithmetic below is exact
+R.EXH_MODE = "on"
+ST.MODE = "on"
+IST = timezone(timedelta(hours=5, minutes=30))
+AS_OF = date(2026, 12, 4)
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ok    {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+def at(hhmm: str, day="2026-12-07") -> datetime:
+    return datetime.fromisoformat(f"{day}T{hhmm}:00+05:30")
+
+
+def bars(close, spread=0.01, vol=1e6):
+    n = len(close)
+    c = np.asarray(close, float)
+    df = pd.DataFrame({"trade_date": pd.bdate_range("2024-01-01", periods=n), "open": c * 0.998, "high": c * (1 + spread), "low": c * (1 - spread), "close": c, "volume": np.full(n, vol)})
+    return F.Bars("TEST", df)
+
+
+base = np.concatenate([np.linspace(100, 150, 280), 150 + np.sin(np.arange(20)) * 2])
+B_OK = (bars(base), 299)
+B_WIDE = (bars(np.concatenate([np.linspace(100, 150, 295), [150, 120, 100, 160, 150]]), spread=0.06), 299)
+
+
+def row(sym, hz="near", trig=152.0, ss="watchlist", score=80.0, exh=True):
+    return {"symbol": sym, "horizon": hz, "status": "watchlist", "setup_state": ss, "trigger_price": trig, "entry_price": trig, "score": score, "tier": "A", "exhaustion_pass": exh,
+            "trigger": {"status": "watchlist", "near_high": True, "rs_6m_high": False, "pct_below_52w_high": 1.0, "failed_breakout": False}, "trigger_status": "pending"}
+
+
+def report(near_watch, near_ready=(), long_watch=()):
+    def hz(watch, ready=()):
+        c = {"ready": len(ready), "watchlist": len(watch), "not_actionable": 5, "skipped_exhausted": 0, **{f"setup_{s}": sum(1 for r in watch if r.get("setup_state") == s) for s in ("armed", "watching", "watchlist")},
+             "setup_fresh": 0, "setup_late": 0}
+        return {"span": "x", "counts": c, "ready": list(ready), "watchlist": list(watch), "skipped_exhausted": [], "coverage_pct_range": None}
+    return {"as_of": str(AS_OF), "state": "done", "horizons": {"near": hz(near_watch, near_ready), "medium": hz([]), "long": hz(long_watch)}}
+
+
+class FakeStore:
+    """The surge_state / heartbeat surface of PgStore, in memory. Survives a 'restart' because the test keeps the object."""
+
+    def __init__(self):
+        self.rows, self.tracked = {}, []
+
+    def states(self, report_date):
+        return {(s, h): r for (s, h, d), r in self.rows.items() if d == report_date}
+
+    def insert_fire(self, rec):
+        k = (rec["symbol"], rec["horizon"], rec["report_date"])
+        if k in self.rows:
+            return False
+        self.rows[k] = dict(rec)
+        return True
+
+    def track(self, symbol, report_date, horizon, ltp, reverted, now):
+        r = self.rows[(symbol, horizon, report_date)]
+        r["last_ltp"] = ltp
+        if reverted is not None:
+            r["reverted"] = reverted
+        self.tracked.append((symbol, ltp))
+
+
+def quotes(**px):
+    return {f"NSE_EQ:{s}": {"instrument_token": f"K{s}", "last_price": (v[0] if isinstance(v, tuple) else v), "volume": (v[1] if isinstance(v, tuple) else None)} for s, v in px.items()}
+
+
+def keys(*syms):
+    return [(s, f"K{s}") for s in syms]
+
+
+def run_poll(rep, store, q, now, bars_for=lambda s: B_OK):
+    calls = []
+
+    def fetch(ks):
+        calls.append(list(ks))
+        return q
+    out = ST.poll(rep, store, keys(*{i["symbol"] for i in ST.monitored(rep)}), fetch, now, bars_for)
+    out["_calls"] = calls
+    return out
+
+
+print("the session window and the late / open flags")
+check("09:15 and 15:30 are inside, 09:14 and 15:31 are not", ST.in_window(at("09:15")) and ST.in_window(at("15:30")) and not ST.in_window(at("09:14")) and not ST.in_window(at("15:31")))
+check("a Saturday is outside", not ST.in_window(at("10:00", "2026-12-05")))
+check("a poll at 15:15 or 15:30 is late; 15:00 and 14:45 are not", ST.is_late(at("15:15")) and ST.is_late(at("15:30")) and not ST.is_late(at("15:00")) and not ST.is_late(at("14:45")))
+check("the 09:15 and 09:20 polls are the open; 09:30 is not", ST.is_open_poll(at("09:15")) and ST.is_open_poll(at("09:20")) and not ST.is_open_poll(at("09:30")))
+
+print("which report can be monitored")
+check("Friday's report is usable on Monday", ST.usable_report(report([row("A")]), at("10:00"))[0] == AS_OF)
+check("a report whose as_of is today already holds today's close: nothing to monitor", ST.usable_report(report([row("A")]), at("10:00", "2026-12-04"))[1] == "report_is_current_day")
+check("a report more than 7 days old is stale", ST.usable_report(report([row("A")]), at("10:00", "2026-12-14"))[1] == "report_stale")
+check("a report that is not done, or missing, is refused", ST.usable_report({**report([]), "state": "failed"}, at("10:00"))[1] == "report_state_failed" and ST.usable_report(None, at("10:00"))[1] == "no_report")
+items = ST.monitored(report([row("AAA"), row("BBB", ss="armed", trig=153.5), row("CCC", ss="watching")], long_watch=[row("AAA", hz="long")]))
+check("every watchlist row is monitored, per horizon; an ARMED row as a buy-stop", len(items) == 4 and {i["kind"] for i in items if i["symbol"] == "BBB"} == {"armed_buystop"} and
+      {i["eod_state"] for i in items} == {"WATCHLIST", "ARMED", "WATCHING"})
+check("a row with no trigger price is left out, not guessed", ST.monitored(report([{**row("X"), "trigger_price": None, "entry_price": None}])) == [])
+
+print("poll: below the trigger nothing changes")
+rep = report([row("AAA")])
+st = FakeStore()
+o = run_poll(rep, st, quotes(AAA=151.0), at("10:00"))
+check("LTP below the trigger: stays on the watchlist, nothing stored", o["fired"] == [] and st.rows == {} and o["monitored"] == 1 and o["quotes"] == 1)
+o = run_poll(rep, st, quotes(AAA=152.0), at("10:15"))
+check("LTP exactly at the trigger is not above it", o["fired"] == [] and st.rows == {})
+check("one batched quote call per poll", len(o["_calls"]) == 1 and o["_calls"][0] == ["KAAA"])
+
+print("poll: above the trigger fires, locks the entry, recomputes the levels")
+o = run_poll(rep, st, quotes(AAA=(153.07, 2.5e6)), at("10:30"))
+s = st.rows[("AAA", "near", AS_OF)]
+check("a trigger is stored: READY, entry = the tick-rounded LTP", len(o["fired"]) == 1 and s["state"] == "READY" and s["entry_price"] == 153.05, str(s))
+check("stop below the entry, T1 and T2 above it, R:R 2 and 3 (Phase 1 multiples)", s["stop_price"] < s["entry_price"] < s["t1_price"] < s["t2_price"] and s["levels"]["lv"]["rr_to_t1"] == 2.0 and s["levels"]["lv"]["rr_to_t2"] == 3.0, str(s["levels"]))
+check("recorded when it fired, from which state, the original trigger and a not-late, not-at-open flag", s["trigger_fired_at"] == at("10:30") and s["eod_state"] == "WATCHLIST" and s["trigger_price"] == 152.0 and
+      not s["late_trigger"] and not s["fired_at_open"] and s["reverted"] is False)
+check("volume so far over the 50-session average: 2.5e6 / 1e6 = 2.5 (partial day)", s["trigger_volume_ratio"] == 2.5, str(s["trigger_volume_ratio"]))
+check("the risk cap holds at the new entry, so it is promotable", s["risk_cap_violated"] is False and s["levels"] is not None and s["note"] is None)
+
+print("poll: a fired row is tracked, never re-fired; the entry stays locked")
+entry0 = s["entry_price"]
+o = run_poll(rep, st, quotes(AAA=160.0), at("10:45"))
+check("a higher quote later: no second trigger, same entry and levels", o["fired"] == [] and st.rows[("AAA", "near", AS_OF)]["entry_price"] == entry0 and o["tracked"] == 1 and st.rows[("AAA", "near", AS_OF)]["last_ltp"] == 160.0)
+o = run_poll(rep, st, quotes(AAA=151.5), at("11:00"))
+check("LTP back below the trigger: reverted = true, entry untouched, still READY", st.rows[("AAA", "near", AS_OF)]["reverted"] is True and o["reverted"] == 1 and st.rows[("AAA", "near", AS_OF)]["entry_price"] == entry0 and st.rows[("AAA", "near", AS_OF)]["state"] == "READY")
+o = run_poll(rep, st, quotes(AAA=156.0), at("11:15"))
+check("and back above again: reverted clears (it follows the live price)", st.rows[("AAA", "near", AS_OF)]["reverted"] is False and o["fired"] == [])
+st2 = FakeStore()
+st2.rows = copy.deepcopy(st.rows)
+o = run_poll(rep, st2, quotes(AAA=170.0), at("11:30"))
+check("a restart (state reloaded from the table) resumes: it does not fire again", o["fired"] == [] and st2.rows[("AAA", "near", AS_OF)]["entry_price"] == entry0)
+
+print("poll: gap-up at the open, late trigger, several at once")
+st = FakeStore()
+rep3 = report([row("AAA"), row("BBB", trig=100.0), row("CCC", trig=500.0)])
+o = run_poll(rep3, st, quotes(AAA=154.0, BBB=100.4, CCC=499.0), at("09:15"))
+check("a gap-up is READY on the first quote, entry = that quote, flagged as an open trigger", {f["symbol"] for f in o["fired"]} == {"AAA", "BBB"} and st.rows[("AAA", "near", AS_OF)]["entry_price"] == 154.0 and st.rows[("AAA", "near", AS_OF)]["fired_at_open"])
+check("two stocks crossing in the same poll both fire; the one below does not", ("CCC", "near", AS_OF) not in st.rows and len(o["_calls"]) == 1)
+st = FakeStore()
+o = run_poll(rep, st, quotes(AAA=153.0), at("15:15"))
+check("first seen at the 15:15 poll: late_trigger", st.rows[("AAA", "near", AS_OF)]["late_trigger"] is True)
+st = FakeStore()
+run_poll(rep, st, quotes(AAA=153.0), at("15:30"))
+check("first seen at the 15:30 poll: late_trigger", st.rows[("AAA", "near", AS_OF)]["late_trigger"] is True)
+st = FakeStore()
+run_poll(rep, st, quotes(AAA=153.0), at("14:45"))
+check("first seen at 14:45: not late", st.rows[("AAA", "near", AS_OF)]["late_trigger"] is False)
+
+print("poll: ARMED rows trigger at the buy-stop, not the pivot")
+repa = report([row("BBB", ss="armed", trig=153.5)])
+st = FakeStore()
+run_poll(repa, st, quotes(BBB=153.0), at("10:00"))
+check("above the pivot but under the buy-stop: an ARMED row has not triggered", st.rows == {})
+run_poll(repa, st, quotes(BBB=153.6), at("10:15"))
+check("above the buy-stop: it triggers, recorded as an armed trigger", st.rows[("BBB", "near", AS_OF)]["trigger_kind"] == "armed_buystop" and st.rows[("BBB", "near", AS_OF)]["eod_state"] == "ARMED")
+
+print("poll: levels that cannot be used do not promote")
+repw = report([], long_watch=[row("WWW", hz="long", trig=149.0)])
+st = FakeStore()
+o = run_poll(repw, st, quotes(WWW=150.0), at("10:00"), bars_for=lambda s: B_WIDE)
+w = st.rows[("WWW", "long", AS_OF)]
+check("risk over the horizon cap at the new entry: recorded, flagged, not promotable", o["fired"][0]["promoted"] is False and w["risk_cap_violated"] is True and "exceeds" in w["note"], str(w["note"]))
+st = FakeStore()
+run_poll(rep, st, quotes(AAA=153.0), at("10:00"), bars_for=lambda s: (None, "only_3_bars"))
+check("no bars to level from: recorded with the reason, no levels", st.rows[("AAA", "near", AS_OF)]["levels"] is None and "only_3_bars" in st.rows[("AAA", "near", AS_OF)]["note"])
+st = FakeStore()
+run_poll(rep, st, quotes(AAA=153.0), at("10:00"), bars_for=lambda s: (_ for _ in ()).throw(RuntimeError("db down")))
+check("a failure while levelling one stock is contained and recorded", st.rows[("AAA", "near", AS_OF)]["levels"] is None and "db down" in st.rows[("AAA", "near", AS_OF)]["note"])
+
+print("poll: missing data is loud, not quiet")
+try:
+    run_poll(rep, FakeStore(), {}, at("10:00"))
+    check("no quote for any watched symbol raises", False)
+except RuntimeError as e:
+    check("no quote for any watched symbol raises", "surge_trigger_no_quotes" in str(e))
+o = run_poll(rep3, FakeStore(), quotes(AAA=151.0), at("10:00"))
+check("a symbol with no quote is listed as missing, the others still evaluated", set(o["missing"]) == {"BBB", "CCC"} and o["quotes"] == 1)
+o = ST.poll(report([]), FakeStore(), [], lambda k: {}, at("10:00"))
+check("an empty watchlist is fine and makes no broker call", o["status"] == "ok" and o["monitored"] == 0)
+o = ST.poll(report([row("AAA")]), FakeStore(), [], lambda k: {}, at("10:00", "2026-12-04"))
+check("a report from the current day is skipped with the reason", o["status"] == "skipped" and o["reason"] == "report_is_current_day")
+
+print("merge: the report with the triggers laid over it")
+st = FakeStore()
+repm = report([row("AAA", score=80), row("BBB", ss="armed", trig=153.5, score=70), row("CCC", ss="watching", trig=200.0), row("EXH", trig=152.0, exh=False, score=90)], near_ready=[{**row("RDY"), "status": "ready", "setup_state": "fresh", "score": 60.0}])
+orig = copy.deepcopy(repm)
+run_poll(repm, st, quotes(AAA=(153.0, 3e6), BBB=153.6, CCC=190.0, EXH=153.0), at("10:30"))
+now = at("10:50")
+m = ST.merge(repm, st.states(AS_OF), [], now)
+mn = m["horizons"]["near"]
+check("the input report is not modified", repm == orig)
+check("a triggered watchlist row moves to READY; an untriggered one stays", {r["symbol"] for r in mn["ready"]} == {"AAA", "BBB", "RDY"} and [r["symbol"] for r in mn["watchlist"]] == ["CCC"], str([r["symbol"] for r in mn["ready"]]))
+a = next(r for r in mn["ready"] if r["symbol"] == "AAA")
+check("the promoted row carries the recomputed levels, status ready and the intraday fields", a["status"] == "ready" and a["setup_state"] == "fresh" and a["entry_price"] == 153.0 and a["stop_price"] < 153.0 < a["t1_price"] and
+      a["intraday_trigger_status"] == "fired_intraday" and a["trigger_fired_at"] == at("10:30").isoformat() and a["minutes_since_trigger"] == 20 and a["reverted"] is False and a["late_trigger"] is False)
+check("its labels say when and at what price it triggered", "10:30 IST" in a["trigger_label"] and "153.00" in a["fill_label"] and a["trigger_status"] == "confirmed" and a["fill_estimate"] == "on_trigger", f"{a['trigger_label']} | {a['fill_label']}")
+check("its score, tier, thesis fields are the end-of-day row's", a["score"] == 80 and a["tier"] == "A")
+b_ = next(r for r in mn["ready"] if r["symbol"] == "BBB")
+check("an ARMED row promotes at the actual LTP (153.60), above the buy-stop", b_["entry_price"] == 153.6 and b_["intraday_trigger_status"] == "fired_intraday")
+check("a row that was already READY at the end of day reads fired_eod; an unfired watchlist row reads pending", next(r for r in mn["ready"] if r["symbol"] == "RDY")["intraday_trigger_status"] == "fired_eod" and mn["watchlist"][0]["intraday_trigger_status"] == "pending")
+check("a triggered row the exhaustion gate fails goes to skipped_exhausted, not READY", [r["symbol"] for r in mn["skipped_exhausted"]] == ["EXH"] and mn["counts"]["skipped_exhausted"] == 1)
+c = mn["counts"]
+check("counts follow the moved rows: ready 1+2, watchlist 4-3, fresh +2, armed and watching reduced", c["ready"] == 3 and c["watchlist"] == 1 and c["setup_fresh"] == 2 and c["setup_armed"] == 0 and c["setup_watching"] == 1 and c["setup_watchlist"] == 0, str(c))
+check("accounting: rows listed equal the counts", len(mn["ready"]) == c["ready"] and len(mn["watchlist"]) == c["watchlist"] and len(mn["skipped_exhausted"]) == c["skipped_exhausted"])
+check("the summary is recomputed from the merged rows", m["summary"]["ready_rows"] == 3 and m["summary"]["watchlist_rows"] == 1)
+check("the merge records what it did", m["intraday"]["merged"] is True and m["intraday"]["promoted"] == 2 and m["intraday"]["routed_to_skipped_exhausted"] == 1 and m["intraday"]["fired_states"] == 3)
+check("ready rows stay ordered by score", [r["score"] for r in mn["ready"]] == sorted((r["score"] for r in mn["ready"]), reverse=True))
+
+print("merge: reverted, late, not promotable")
+run_poll(repm, st, quotes(AAA=150.0), at("11:00"))
+m = ST.merge(repm, st.states(AS_OF), [], at("11:05"))
+a = next(r for r in m["horizons"]["near"]["ready"] if r["symbol"] == "AAA")
+check("reverted: still READY, flagged, with the order's wording", a["reverted"] is True and "Triggered but reverted — entry valid only if close above ₹152.00" in a["intraday_note"] and a["trigger_condition"].count("reverted") == 1, str(a["intraday_note"]))
+check("a reverted row keeps its locked entry", a["entry_price"] == 153.0)
+st = FakeStore()
+run_poll(rep, st, quotes(AAA=153.0), at("15:30"))
+a = ST.merge(rep, st.states(AS_OF), [], at("15:40"))["horizons"]["near"]["ready"][0]
+check("late: the order's wording, and minutes since trigger stop counting at the close", a["late_trigger"] is True and "Fired in last 15 min — verify close behavior" in a["intraday_note"] and a["minutes_since_trigger"] == 0)
+a = ST.merge(rep, st.states(AS_OF), [], at("20:00"))["horizons"]["near"]["ready"][0]
+check("minutes since trigger are capped at the 15:30 close after hours", a["minutes_since_trigger"] == 0)
+st = FakeStore()
+run_poll(repw, st, quotes(WWW=150.0), at("10:00"), bars_for=lambda s: B_WIDE)
+m = ST.merge(repw, st.states(AS_OF), [], at("10:10"))
+ml = m["horizons"]["long"]
+check("a trigger whose new risk breaks the cap stays on the watchlist, flagged, and is not READY", ml["ready"] == [] and [r["symbol"] for r in ml["watchlist"]] == ["WWW"] and ml["watchlist"][0]["intraday_trigger_status"] == "fired_intraday" and
+      "exceeds" in ml["watchlist"][0]["intraday_note"] and m["intraday"]["held_on_watchlist"] == 1)
+check("and the counts are untouched for it", ml["counts"]["ready"] == 0 and ml["counts"]["watchlist"] == 1)
+
+print("merge: the evening report and edge cases")
+st = FakeStore()
+run_poll(rep, st, quotes(AAA=153.0), at("10:30"))
+fired = list(st.rows.values())
+eve = {"as_of": "2026-12-07", "state": "done", "horizons": {"near": {"counts": {"ready": 2, "watchlist": 0, "not_actionable": 0}, "ready": [{"symbol": "AAA", "horizon": "near", "score": 80}, {"symbol": "ZZZ", "horizon": "near", "score": 70}],
+                                                                       "watchlist": [], "skipped_exhausted": [], "coverage_pct_range": None}}}
+me = ST.merge(eve, {}, fired, at("19:40"))
+r_ = {r["symbol"]: r for r in me["horizons"]["near"]["ready"]}
+check("the evening report: a READY row that crossed intraday that day reads fired_intraday, the others fired_eod", r_["AAA"]["intraday_trigger_status"] == "fired_intraday" and r_["AAA"]["trigger_fired_at"] == at("10:30").isoformat() and r_["ZZZ"]["intraday_trigger_status"] == "fired_eod")
+check("the evening merge does not move or recompute any row", [r["symbol"] for r in me["horizons"]["near"]["ready"]] == ["AAA", "ZZZ"] and "entry_price" not in r_["AAA"])
+check("no report in, no report out", ST.merge(None, {}) is None and ST.merged_report(None, None) is None)
+nostate = ST.merge(rep, {}, [], at("10:00"))
+check("no triggers: every row pending, nothing moved", [r["symbol"] for r in nostate["horizons"]["near"]["watchlist"]] == ["AAA"] and nostate["horizons"]["near"]["watchlist"][0]["intraday_trigger_status"] == "pending" and nostate["horizons"]["near"]["ready"] == [])
+
+
+class Boom:
+    def cursor(self):
+        raise RuntimeError("db down")
+
+    def rollback(self):
+        pass
+
+
+mr = ST.merged_report(Boom(), rep, at("10:00"))
+check("a storage failure never fails the report: the end-of-day report comes back with the reason", mr["horizons"] == rep["horizons"] and mr["intraday"]["merged"] is False and "db down" in mr["intraday"]["error"])
+ST.MODE = "off"
+check("SURGE_TRIGGER_MODE=off: the report is served untouched and the check refuses", ST.merged_report(Boom(), rep, at("10:00")) is rep and ST.run(None, lambda k: {}, at("10:00"))["reason"] == "mode_off")
+ST.MODE = "on"
+check("outside the session the check refuses without touching anything", ST.run(None, lambda k: {}, at("08:00"))["reason"] == "outside_market_hours" and ST.run(None, lambda k: {}, at("16:00"))["reason"] == "outside_market_hours")
+
+print(f"\n{PASS} passed, {FAIL} failed")
+sys.exit(1 if FAIL else 0)

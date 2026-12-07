@@ -1,0 +1,542 @@
+"""
+surge_triggers.py — INTRADAY TRIGGER MONITOR for the Surge report (owner's order of 7 Dec 2026, 12:51 IST).
+
+The Surge funnel classifies once, at the 19:30 postclose run, so a WATCHLIST or ARMED stock that breaks out during the session stays on the Trade Desk's watchlist until
+the evening: a nine-hour gap in which the breakout is invisible. This module closes it from the engine side, with no front-end change.
+
+Every 15 minutes between 09:15 and 15:30 IST (Mon-Fri, holidays skipped) it:
+  1. reads the stored report (the last completed session's), takes its WATCHLIST rows (un-broken: watchlist / watching / armed) and quotes them in one batched Upstox call;
+  2. a row TRIGGERS when LTP > its trigger price: the report row's trigger_price, which for a watchlist row is the 52-week-high pivot and for an ARMED row is the buy-stop
+     (pivot + 0.25%) — the same level the card already shows;
+  3. on a trigger it locks entry = the actual LTP (tick-rounded), recomputes stop / T1 / T2 / R:R from that entry with the SAME level code the funnel uses (surge_report.levels_for,
+     so Layer 13's structural stops are reused, not changed), records the day's volume so far against the 50-day average, and persists one row in `surge_state`;
+  4. a row that already triggered is tracked, not re-triggered: its entry stays locked; `reverted` follows the live price (LTP back below the trigger) and `late_trigger`
+     marks a trigger first seen at the 15:15 or 15:30 poll (the crossing happened after 15:00).
+/jobs/surge-report then MERGES the surge_state rows over the stored end-of-day report (merge below): a triggered row moves from the watchlist to READY with its new levels. The
+EOD funnel is not touched, and the 19:30 run still decides the next day's report from the completed bar.
+
+Not changed anywhere: funnel classification, ARMED detection, Layer 13, the exhaustion gate's rules. Writes only `surge_state` and the heartbeat key engine_settings.surge_trigger_check.
+Switch: SURGE_TRIGGER_MODE=on|off (default on). off = no cron, the check endpoint refuses, the report merge is skipped.
+
+Edge cases (tested): gap-up at the open -> triggers on the first poll, entry = that first quote; trigger then back below by 15:30 -> stays READY, reverted=true, card text "Triggered but
+reverted — entry valid only if close above ₹X"; trigger at the 15:15 / 15:30 poll -> late_trigger=true, "Fired in last 15 min — verify close behavior"; restart -> state is in the table
+and a fired row is never re-fired; several stocks crossing in one poll all move together. A trigger whose recomputed risk exceeds the horizon cap (or has no usable levels) is recorded but NOT
+promoted to READY — the funnel's own risk-cap rule applies to the new entry. A stock the exhaustion gate fails is routed to skipped_exhausted instead of READY, exactly as the funnel
+would route a fresh breakout, using its end-of-day exhaustion values.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import logging
+import os
+from datetime import date, datetime, time as dtime, timedelta, timezone
+
+import numpy as np
+
+log = logging.getLogger("surge.triggers")
+IST = timezone(timedelta(hours=5, minutes=30))
+MODE = os.environ.get("SURGE_TRIGGER_MODE", "on").strip().lower()
+if MODE not in ("on", "off"):
+    log.error("SURGE_TRIGGER_MODE=%r is not on|off; using off", MODE)
+    MODE = "off"
+OPEN = dtime(9, 15)
+CLOSE = dtime(15, 30)
+LATE_FROM = dtime(*(int(x) for x in os.environ.get("SURGE_TRIGGER_LATE_FROM", "15:15").split(":")))
+GAP_UNTIL = dtime(9, 20)                    # a trigger seen on a poll up to here crossed at the open
+MAX_REPORT_AGE_DAYS = 7
+HEARTBEAT_KEY = "surge_trigger_check"
+STATES = ("WATCHLIST", "ARMED", "READY", "LATE", "WATCHING")
+BARS_LOOKBACK = 700
+
+DDL = """
+create table if not exists surge_state (
+    symbol                text        not null,
+    report_date           date        not null,
+    horizon               text        not null,
+    state                 text        not null,
+    state_changed_at      timestamptz not null default now(),
+    eod_state             text,
+    trigger_kind          text,
+    trigger_price         numeric,
+    entry_price           numeric,
+    stop_price            numeric,
+    t1_price              numeric,
+    t2_price              numeric,
+    trigger_fired_at      timestamptz,
+    trigger_volume_ratio  numeric,
+    reverted              boolean     not null default false,
+    late_trigger          boolean     not null default false,
+    fired_at_open         boolean     not null default false,
+    risk_cap_violated     boolean     not null default false,
+    levels                jsonb,
+    note                  text,
+    last_ltp              numeric,
+    last_checked_at       timestamptz,
+    primary key (symbol, report_date, horizon)
+);
+create index if not exists surge_state_fired_idx on surge_state (trigger_fired_at);
+"""
+NUMERIC = ("trigger_price", "entry_price", "stop_price", "t1_price", "t2_price", "trigger_volume_ratio", "last_ltp")
+COLS = ("symbol", "report_date", "horizon", "state", "state_changed_at", "eod_state", "trigger_kind", "trigger_price", "entry_price", "stop_price", "t1_price", "t2_price",
+        "trigger_fired_at", "trigger_volume_ratio", "reverted", "late_trigger", "fired_at_open", "risk_cap_violated", "levels", "note", "last_ltp", "last_checked_at")
+
+
+def _tick(x: float) -> float:
+    return round(round(x / 0.05) * 0.05, 2)
+
+
+def _px(x) -> str:
+    return f"{x:,.2f}"
+
+
+def _jsonable(x):
+    return json.loads(json.dumps(x, default=str))
+
+
+def _f(x):
+    try:
+        return None if x is None else float(x)
+    except (TypeError, ValueError):
+        return None
+
+
+def in_window(now: datetime) -> bool:
+    """09:15 - 15:30 IST, Mon-Fri, to the minute. (Holidays are the caller's check: the calendar needs the database.)"""
+    now = now.astimezone(IST)
+    return now.weekday() < 5 and OPEN <= now.time().replace(second=0, microsecond=0) <= CLOSE
+
+
+def is_late(now: datetime) -> bool:
+    """A trigger first seen at the 15:15 or 15:30 poll crossed after 15:00 (the polls are 15 minutes apart)."""
+    return now.astimezone(IST).time().replace(second=0, microsecond=0) >= LATE_FROM
+
+
+def is_open_poll(now: datetime) -> bool:
+    return now.astimezone(IST).time().replace(second=0, microsecond=0) <= GAP_UNTIL
+
+
+# ---------------------------------------------------------------------------------------------- what to watch, and when it fires (pure)
+def usable_report(report: dict | None, now: datetime) -> tuple[date | None, str | None]:
+    """(as_of, None) when the stored report can be monitored today, else (None, reason). The report must be a finished one from BEFORE today: a report whose as_of is today already
+    contains today's close, so there is nothing left to watch intraday."""
+    if not report:
+        return None, "no_report"
+    if report.get("state") != "done":
+        return None, f"report_state_{report.get('state')}"
+    try:
+        as_of = date.fromisoformat(str(report.get("as_of"))[:10])
+    except ValueError:
+        return None, "report_as_of_unreadable"
+    today = now.astimezone(IST).date()
+    if as_of >= today:
+        return None, "report_is_current_day"
+    if (today - as_of).days > MAX_REPORT_AGE_DAYS:
+        return None, "report_stale"
+    return as_of, None
+
+
+def monitored(report: dict) -> list[dict]:
+    """One item per WATCHLIST row of the report, any horizon: {symbol, horizon, kind, trigger_price, eod_state, row}. kind 'armed_buystop' for an ARMED row (its trigger is the buy-stop), else
+    'breakout' (the pivot). Rows without a usable trigger price are left out, and reported by the caller as unmonitorable."""
+    out = []
+    for hn, h in (report.get("horizons") or {}).items():
+        for r in h.get("watchlist") or []:
+            sym = r.get("symbol")
+            tp = _f(r.get("trigger_price")) or _f(r.get("entry_price"))
+            if not sym or tp is None or tp <= 0:
+                continue
+            ss = r.get("setup_state")
+            out.append({"symbol": str(sym), "horizon": str(r.get("horizon") or hn), "kind": "armed_buystop" if ss == "armed" else "breakout", "trigger_price": tp,
+                        "eod_state": {"armed": "ARMED", "watching": "WATCHING"}.get(ss, "WATCHLIST"), "row": r})
+    return out
+
+
+def evaluate(item: dict, ltp: float | None, prior: dict | None, now: datetime) -> dict:
+    """Decide what this poll does for one item. prior = its surge_state row if it has already triggered.
+      no_quote  nothing known, nothing changed
+      wait      LTP at or below the trigger
+      fire      LTP above the trigger and not yet fired: entry = the tick-rounded LTP
+      track     already fired: only the live reverted flag moves (the entry never does)"""
+    tp = item["trigger_price"]
+    if prior is not None and prior.get("trigger_fired_at") is not None:
+        if ltp is None:
+            return {"action": "track", "reverted": None}
+        return {"action": "track", "reverted": bool(ltp < tp)}
+    if ltp is None:
+        return {"action": "no_quote"}
+    if ltp > tp:
+        return {"action": "fire", "entry": _tick(ltp), "late": is_late(now), "at_open": is_open_poll(now)}
+    return {"action": "wait"}
+
+
+def volume_ratio(day_volume, b, j) -> float | None:
+    """Volume traded so far today over the 50-session average of completed days ending at bar j. PARTIAL-DAY: a 10:00 trigger is measured against a whole day's average, so it reads low by
+    construction; compare it with the poll time, not with the funnel's full-day relvol."""
+    if day_volume is None or b is None or j is None or j < 49:
+        return None
+    avg = float(np.mean(b.v[j - 49:j + 1]))
+    return round(float(day_volume) / avg, 2) if avg > 0 else None
+
+
+def fire_levels(item: dict, entry: float, b, j) -> tuple[dict | None, str | None]:
+    """Levels for the new entry through the funnel's own function. (pack, None) or (None, reason). pack = {lv, method, phase1, fallback}. Returns None with a reason when the risk
+    would exceed the horizon cap (the funnel rejects such rows) or no levels exist."""
+    import surge_report as R
+    hn = item["horizon"]
+    if hn not in R.STOP_ATR:
+        return None, f"unknown_horizon_{hn}"
+    trig = dict(item["row"].get("trigger") or {"status": "watchlist"})
+    lv, lvi = R.levels_for(b, j, entry, hn, trig)
+    if lv is None:
+        return None, "no_levels_at_new_entry"
+    pack = _jsonable({"lv": lv, "method": lvi["method"], "fallback": lvi["fallback"],
+                      "phase1": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")} if lvi["method"] == "structural" and lvi["phase1"] else None})
+    if lv["risk_pct"] > R.RISK_CAP[hn]:
+        return pack, f"risk {lv['risk_pct']}% exceeds the {hn} cap of {R.RISK_CAP[hn]}% at the new entry"
+    return pack, None
+
+
+# ---------------------------------------------------------------------------------------------- storage
+class PgStore:
+    """surge_state and the heartbeat, over a psycopg connection. The table creates itself (the owner runs no SQL)."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def ensure(self) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute(DDL)
+        self.conn.commit()
+
+    def _rows(self, cur) -> list[dict]:
+        names = [d[0] for d in cur.description]
+        out = []
+        for r in cur.fetchall():
+            d = dict(zip(names, r))
+            for k in NUMERIC:
+                d[k] = _f(d.get(k))
+            if isinstance(d.get("levels"), str):
+                d["levels"] = json.loads(d["levels"])
+            out.append(d)
+        return out
+
+    def states(self, report_date: date) -> dict:
+        with self.conn.cursor() as cur:
+            cur.execute(f"select {', '.join(COLS)} from surge_state where report_date = %s", (report_date,))
+            return {(d["symbol"], d["horizon"]): d for d in self._rows(cur)}
+
+    def fired_on(self, day: date) -> list[dict]:
+        """Triggers whose crossing was seen on this IST calendar day (any report_date): lets the evening report say which of its READY rows had fired intraday."""
+        with self.conn.cursor() as cur:
+            cur.execute(f"select {', '.join(COLS)} from surge_state where trigger_fired_at is not null and (trigger_fired_at at time zone 'Asia/Kolkata')::date = %s", (day,))
+            return self._rows(cur)
+
+    def insert_fire(self, rec: dict) -> bool:
+        vals = [json.dumps(rec[c], default=str) if c == "levels" and rec[c] is not None else rec[c] for c in COLS]
+        ph = ", ".join("%s::jsonb" if c == "levels" else "%s" for c in COLS)
+        with self.conn.cursor() as cur:
+            cur.execute(f"insert into surge_state ({', '.join(COLS)}) values ({ph}) on conflict (symbol, report_date, horizon) do nothing", vals)
+            n = cur.rowcount
+        self.conn.commit()
+        return n == 1
+
+    def track(self, symbol: str, report_date: date, horizon: str, ltp: float, reverted: bool | None, now: datetime) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("update surge_state set last_ltp = %s, last_checked_at = %s, reverted = coalesce(%s, reverted) where symbol = %s and report_date = %s and horizon = %s",
+                        (ltp, now, reverted, symbol, report_date, horizon))
+        self.conn.commit()
+
+    def heartbeat(self, summary: dict) -> None:
+        with self.conn.cursor() as cur:
+            cur.execute("insert into engine_settings (key, value, updated_at) values (%s, %s::jsonb, now()) on conflict (key) do update set value = excluded.value, updated_at = now()",
+                        (HEARTBEAT_KEY, json.dumps(summary, default=str)))
+        self.conn.commit()
+
+    def read_heartbeat(self) -> dict | None:
+        with self.conn.cursor() as cur:
+            cur.execute("select value from engine_settings where key = %s", (HEARTBEAT_KEY,))
+            r = cur.fetchone()
+        return None if not r else (r[0] if isinstance(r[0], dict) else json.loads(r[0]))
+
+    def instrument_keys(self, symbols: list[str]) -> list[tuple[str, str]]:
+        with self.conn.cursor() as cur:
+            cur.execute("select symbol, upstox_instrument_key from symbols where symbol = any(%s) and upstox_instrument_key is not null", (symbols,))
+            return [(r[0], r[1]) for r in cur.fetchall()]
+
+    def bars_for(self, symbol: str, as_of: date):
+        """(Bars, index of the as_of bar) from the stored adjusted daily history up to the report's day. (None, reason) when it cannot be built."""
+        import pandas as pd
+        import e2_features as F
+        with self.conn.cursor() as cur:
+            cur.execute("select trade_date, adj_open, adj_high, adj_low, adj_close, volume from ohlcv_daily where symbol = %s and trade_date <= %s order by trade_date desc limit %s",
+                        (symbol, as_of, BARS_LOOKBACK))
+            rows = cur.fetchall()[::-1]
+        if len(rows) < F.MIN_BARS:
+            return None, f"only_{len(rows)}_bars"
+        df = pd.DataFrame(rows, columns=["trade_date", "open", "high", "low", "close", "volume"])
+        df["trade_date"] = pd.to_datetime(df["trade_date"])
+        for c in ("open", "high", "low", "close", "volume"):
+            df[c] = df[c].astype(float)
+        b = F.compute_features(symbol, df)
+        if b is None:
+            return None, "features_unavailable"
+        j = len(df) - 1
+        if b.date[j] != np.datetime64(as_of, "D"):
+            return None, f"no_bar_on_{as_of}"
+        return b, j
+
+
+def _volumes(key_rows: list[tuple[str, str]], quotes: dict) -> dict:
+    """symbol -> day volume so far, matched the way surge_live.parse_quotes matches prices."""
+    by_token, by_symbol = {}, {}
+    for response_key, v in (quotes or {}).items():
+        if not isinstance(v, dict):
+            continue
+        tok = v.get("instrument_token") or v.get("instrument_key")
+        if tok:
+            by_token[tok] = v
+        by_symbol[str(v.get("symbol") or str(response_key).split(":")[-1]).upper()] = v
+    out = {}
+    for sym, key in key_rows:
+        q = by_token.get(key) or by_symbol.get(sym.upper()) or {}
+        vol = q.get("volume")
+        if vol is not None:
+            out[sym] = _f(vol)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- one poll
+def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now: datetime, bars_for=None) -> dict:
+    """One monitoring poll against the stored report. Returns the summary that is also written to the heartbeat. RAISES when there was something to watch and no quote came back, or the
+    quote call itself failed (a dead token must show as a failed slot, not as a quiet market)."""
+    import surge_live as SL
+    as_of, why = usable_report(report, now)
+    if as_of is None:
+        return {"status": "skipped", "reason": why, "at": now.isoformat()}
+    items = monitored(report)
+    if not items:
+        return {"status": "ok", "at": now.isoformat(), "report_as_of": str(as_of), "monitored": 0, "quotes": 0, "fired": [], "tracked": 0, "reverted": 0, "missing": []}
+    wanted = {i["symbol"] for i in items}
+    rows = [(s, k) for s, k in key_rows if s in wanted]
+    quotes = fetch_quotes([k for _, k in rows]) if rows else {}
+    parsed, unmatched = SL.parse_quotes(rows, quotes)
+    ltp = {q["symbol"]: q["ltp"] for q in parsed}
+    vols = _volumes(rows, quotes)
+    no_key = sorted(wanted - {s for s, _ in rows})
+    if not ltp:
+        raise RuntimeError(f"surge_trigger_no_quotes: 0 of {len(wanted)} symbols quoted ({len(no_key)} without an instrument key)")
+    prior = store.states(as_of)
+    bars_for = bars_for or (lambda sym: store.bars_for(sym, as_of))
+    cache: dict = {}
+    fired, tracked, reverted, problems = [], 0, 0, []
+    for it in items:
+        sym, hn = it["symbol"], it["horizon"]
+        px = ltp.get(sym)
+        p = prior.get((sym, hn))
+        d = evaluate(it, px, p, now)
+        if d["action"] == "track":
+            tracked += 1
+            reverted += 1 if (d["reverted"] if d["reverted"] is not None else p.get("reverted")) else 0
+            if px is not None:
+                store.track(sym, as_of, hn, px, d["reverted"], now)
+            continue
+        if d["action"] != "fire":
+            continue
+        if sym not in cache:
+            try:
+                cache[sym] = bars_for(sym)
+            except Exception as exc:                                                    # noqa: BLE001
+                log.exception("bars for %s failed", sym)
+                cache[sym] = (None, f"{type(exc).__name__}: {exc}"[:120])
+        b, j = cache[sym]
+        pack, note, vr = None, None, None
+        if b is None:
+            note = f"levels_unavailable: {j}"
+        else:
+            try:
+                pack, note = fire_levels(it, d["entry"], b, j)
+                vr = volume_ratio(vols.get(sym), b, j)
+            except Exception as exc:                                                    # noqa: BLE001
+                log.exception("levels for %s/%s failed", sym, hn)
+                pack, note = None, f"levels_failed: {type(exc).__name__}"
+        ok = pack is not None and note is None
+        lv = (pack or {}).get("lv") or {}
+        rec = {"symbol": sym, "report_date": as_of, "horizon": hn, "state": "READY", "state_changed_at": now, "eod_state": it["eod_state"], "trigger_kind": it["kind"],
+               "trigger_price": it["trigger_price"], "entry_price": d["entry"], "stop_price": lv.get("stop_price") if pack else None, "t1_price": lv.get("t1_price") if pack else None,
+               "t2_price": lv.get("t2_price") if pack else None, "trigger_fired_at": now, "trigger_volume_ratio": vr, "reverted": False, "late_trigger": d["late"], "fired_at_open": d["at_open"],
+               "risk_cap_violated": bool(pack is not None and note is not None), "levels": pack, "note": note, "last_ltp": px, "last_checked_at": now}
+        if store.insert_fire(rec):
+            fired.append({"symbol": sym, "horizon": hn, "kind": it["kind"], "trigger_price": it["trigger_price"], "ltp": px, "entry": d["entry"], "late": d["late"], "at_open": d["at_open"],
+                          "promoted": ok, "note": note, "volume_ratio": vr})
+        if note:
+            problems.append(f"{sym}/{hn}: {note}")
+    return {"status": "ok", "at": now.isoformat(), "report_as_of": str(as_of), "monitored": len(items), "symbols": len(wanted), "quotes": len(ltp), "missing": (unmatched + no_key)[:20],
+            "fired": fired, "tracked": tracked, "reverted": reverted, "problems": problems[:20]}
+
+
+def run(conn, fetch_quotes, now: datetime | None = None, report: dict | None = None) -> dict:
+    """The scheduled / manual entry point. Outside the session it refuses (a quote before 09:15 or after 15:30 is the previous close, and must never fire a trigger)."""
+    now = (now or datetime.now(IST)).astimezone(IST)
+    if MODE != "on":
+        return {"status": "skipped", "reason": "mode_off", "at": now.isoformat()}
+    if not in_window(now):
+        return {"status": "skipped", "reason": "outside_market_hours", "at": now.isoformat()}
+    import surge_report as R
+    store = PgStore(conn)
+    store.ensure()
+    if report is None:
+        report = R.read_latest(conn)
+    key_rows = []
+    as_of, why = usable_report(report, now)
+    if as_of is not None:
+        syms = sorted({i["symbol"] for i in monitored(report)})
+        key_rows = store.instrument_keys(syms) if syms else []
+    out = poll(report, store, key_rows, fetch_quotes, now)
+    try:
+        store.heartbeat(out)
+    except Exception:                                                                   # noqa: BLE001
+        conn.rollback()
+        log.exception("could not store the trigger-check heartbeat")
+    for f in out.get("fired") or []:
+        log.warning("SURGE|TRIGGER|FIRED %s/%s ltp %s entry %s (trigger %s %s)%s%s%s", f["symbol"], f["horizon"], f["ltp"], f["entry"], f["kind"], f["trigger_price"],
+                    " LATE" if f["late"] else "", " AT-OPEN" if f["at_open"] else "", f" NOT-PROMOTED: {f['note']}" if f["note"] else "")
+    log.info("SURGE|TRIGGER|CHECK %s", json.dumps({k: v for k, v in out.items() if k not in ("fired",)}, default=str))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------- merge into the report (pure)
+def _ist(dt):
+    return dt.astimezone(IST) if isinstance(dt, datetime) else dt
+
+
+def _flags(status: str, st: dict | None, now: datetime) -> dict:
+    """The intraday fields every row carries. status: pending | fired_intraday | fired_eod."""
+    f = {"intraday_trigger_status": status, "trigger_fired_at": None, "reverted": False, "late_trigger": False, "minutes_since_trigger": None, "intraday_note": None}
+    if st is None or st.get("trigger_fired_at") is None:
+        return f
+    at = _ist(st["trigger_fired_at"])
+    f.update(trigger_fired_at=at.isoformat(), reverted=bool(st.get("reverted")), late_trigger=bool(st.get("late_trigger")))
+    n = now.astimezone(IST)
+    if at.date() == n.date():
+        end = min(n, datetime.combine(n.date(), CLOSE, tzinfo=IST))
+        f["minutes_since_trigger"] = max(0, int((end - at).total_seconds() // 60))
+    notes = []
+    if st.get("reverted"):
+        notes.append(f"Triggered but reverted — entry valid only if close above ₹{_px(st['trigger_price'])}")
+    if st.get("late_trigger"):
+        notes.append("Fired in last 15 min — verify close behavior")
+    if st.get("fired_at_open"):
+        notes.append("Opened above the trigger (gap-up): entry is the first quote")
+    if st.get("note"):
+        notes.append(st["note"])
+    f["intraday_note"] = "; ".join(notes) or None
+    return f
+
+
+def promote(row: dict, st: dict, now: datetime) -> dict:
+    """The READY row a triggered watchlist row becomes: the original's identity and scores, the recomputed entry / stop / targets, labels that say when and at what price it triggered."""
+    import surge_report as R
+    pack = st["levels"]
+    lv = pack["lv"]
+    new = {**row, **lv}
+    fired = _ist(st["trigger_fired_at"])
+    entry, trig_px = st["entry_price"], st["trigger_price"]
+    new["levels_method"] = pack["method"]
+    new["l13_fallback"] = pack.get("fallback")
+    new["trail_plan"] = lv.get("trail_plan_text") if pack["method"] == "structural" else R.TRAIL_PLAN
+    if pack["method"] == "structural" and pack.get("phase1"):
+        new["phase1_levels"] = pack["phase1"]
+    new.pop("l13", None)
+    new.update(status="ready", setup_state="fresh", trigger_status="confirmed", fill_status="on_trigger", fill_estimate="on_trigger", trigger_date=str(fired.date()), fill_date=str(fired.date()),
+               trigger_price=trig_px, estimated_fill=entry, fill_price_estimate=entry, breakout_pivot=trig_px, sessions_since_breakout=0,
+               extension_pct=round(100.0 * (entry / trig_px - 1.0), 2) if trig_px else None, risk_pct_cap_violated=False,
+               trigger_label=f"Trigger: ₹{_px(trig_px)} crossed {fired:%H:%M} IST (intraday)", fill_label=f"Fill: ₹{_px(entry)} (LTP at trigger, intraday)",
+               trigger_volume_ratio=st.get("trigger_volume_ratio"))
+    flags = _flags("fired_intraday", st, now)
+    base = f"Triggered intraday {fired:%H:%M} IST above ₹{_px(trig_px)}; entry ₹{_px(entry)} (LTP at trigger), stop and targets recomputed from it."
+    new["trigger_condition"] = base + (f" {flags['intraday_note']}." if flags["intraday_note"] else "")
+    new.update(flags)
+    return new
+
+
+def merge(report: dict | None, states: dict, carry: list | None = None, now: datetime | None = None, heartbeat: dict | None = None) -> dict | None:
+    """The stored end-of-day report with the intraday triggers laid over it. Returns a new dict; the input is not modified.
+    states: (symbol, horizon) -> surge_state row for THIS report's date. carry: surge_state rows whose crossing happened on this report's own session day (the evening report, whose READY rows
+    include the stocks that triggered intraday).
+      - a watchlist row with a fired state moves to READY with the recomputed levels, unless its new risk exceeds the cap or it has no levels (stays on the watchlist, flagged),
+        or the exhaustion gate fails it (moves to skipped_exhausted instead, as the funnel would route a fresh breakout);
+      - every other row gets intraday_trigger_status: ready rows 'fired_eod' (or 'fired_intraday' when the crossing was seen intraday that day), watchlist rows 'pending'.
+    Counts and the summary are kept consistent with the moved rows."""
+    if not report:
+        return report
+    import surge_report as R
+    now = (now or datetime.now(IST)).astimezone(IST)
+    out = copy.deepcopy(report)
+    carried = {(c["symbol"], c["horizon"]): c for c in (carry or [])}
+    promoted = held = exhausted = 0
+    for hn, h in (out.get("horizons") or {}).items():
+        ready, watch, skipped = list(h.get("ready") or []), [], list(h.get("skipped_exhausted") or [])
+        c = h.setdefault("counts", {})
+        for r in h.get("watchlist") or []:
+            st = states.get((r.get("symbol"), str(r.get("horizon") or hn)))
+            if st is None or st.get("trigger_fired_at") is None:
+                r.update(_flags("pending", None, now))
+                watch.append(r)
+                continue
+            old = r.get("setup_state")
+            usable = st.get("levels") is not None and not st.get("risk_cap_violated")
+            if not usable:
+                r.update(_flags("fired_intraday", st, now))
+                watch.append(r)
+                held += 1
+                continue
+            new = promote(r, st, now)
+            if R.EXH_MODE == "on" and new.get("exhaustion_pass") is False:
+                skipped.append(new)
+                exhausted += 1
+                c["skipped_exhausted"] = c.get("skipped_exhausted", 0) + 1
+            else:
+                ready.append(new)
+                promoted += 1
+                c["ready"] = c.get("ready", 0) + 1
+                c["setup_fresh"] = c.get("setup_fresh", 0) + 1
+            c["watchlist"] = max(0, c.get("watchlist", 0) - 1)
+            if old and f"setup_{old}" in c:
+                c[f"setup_{old}"] = max(0, c[f"setup_{old}"] - 1)
+        for r in ready:
+            if r.get("intraday_trigger_status") == "fired_intraday":
+                continue
+            cs = carried.get((r.get("symbol"), str(r.get("horizon") or hn)))
+            r.update(_flags("fired_intraday", cs, now) if cs is not None else _flags("fired_eod", None, now))
+        ready.sort(key=lambda r: -(r.get("score") or 0))
+        skipped.sort(key=lambda r: -(r.get("score") or 0))
+        h["ready"], h["watchlist"], h["skipped_exhausted"] = ready, watch, skipped
+    out["summary"] = R.summary(out)
+    out["intraday"] = {"merged": True, "fired_states": len(states), "promoted": promoted, "held_on_watchlist": held, "routed_to_skipped_exhausted": exhausted, "last_check": heartbeat}
+    return out
+
+
+def merged_report(conn, report: dict | None, now: datetime | None = None) -> dict | None:
+    """The report as /jobs/surge-report serves it. NEVER raises: any failure returns the untouched end-of-day report with the reason under `intraday`, so the endpoint's existing
+    behaviour is the floor."""
+    if not report or MODE != "on":
+        return report
+    now = (now or datetime.now(IST)).astimezone(IST)
+    try:
+        store = PgStore(conn)
+        store.ensure()
+        try:
+            ref = date.fromisoformat(str(report.get("as_of"))[:10])
+        except ValueError:
+            return {**report, "intraday": {"merged": False, "error": "report_as_of_unreadable"}}
+        states = store.states(ref)
+        carry = [c for c in store.fired_on(ref) if c["report_date"] != ref]
+        return merge(report, states, carry, now, store.read_heartbeat())
+    except Exception as exc:                                                            # noqa: BLE001
+        log.exception("surge report merge failed; the end-of-day report is served unchanged")
+        try:
+            conn.rollback()
+        except Exception:                                                               # noqa: BLE001
+            pass
+        return {**report, "intraday": {"merged": False, "error": f"{type(exc).__name__}: {exc}"[:200]}}

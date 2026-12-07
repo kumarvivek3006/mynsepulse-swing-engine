@@ -285,6 +285,37 @@ def _postclose() -> dict:
     return _scan_or_shadow("postclose")
 
 
+def _surge_trigger_job() -> dict:
+    """
+    Every 15 minutes, 09:15-15:30 IST, Mon-Fri: the Surge intraday trigger monitor (surge_triggers.py,
+    owner's order of 7 Dec 2026). The cron fires on the quarter hours of 09:00-15:45; the module itself
+    refuses anything outside 09:15-15:30, so 26 polls a day do real work.
+
+    Holiday guard first (a closed market has no login and no live quote), then the token check, which RAISES
+    like the scans do: a dead token must show as a failed slot, not as a quiet market with no triggers.
+    Writes only surge_state and the heartbeat key; never touches the scans or the published signals.
+    """
+    from ingest import connect
+    from upstox_client import TokenStore, UpstoxClient
+    import surge_triggers as ST
+
+    now = datetime.now(IST)
+    if not ST.in_window(now):
+        return {"status": "skipped", "reason": "outside_market_hours"}
+    skipped = _skip_today("surge_trigger")
+    if skipped is not None:
+        return skipped
+    store = TokenStore()
+    if store.valid_token() is None:
+        raise RuntimeError("token_invalid")
+    client = UpstoxClient(store=store)
+    conn = connect()
+    try:
+        return ST.run(conn, client.quotes, now)
+    finally:
+        conn.close()
+
+
 def _sync_universe_job() -> dict:
     """
     Monthly refresh of the Nifty 500 universe, first Saturday 06:00 IST.
@@ -670,6 +701,20 @@ def start() -> BackgroundScheduler | None:
         verification.schedule(_scheduler, _guarded, IST)
     except Exception:                                 # noqa: BLE001
         log.exception("Verification reconciliation not scheduled (live scheduler unaffected)")
+
+    try:                                              # Surge intraday trigger monitor; isolated: a failure here must never stop the live scheduler
+        import surge_triggers
+        if surge_triggers.MODE == "on":
+            _scheduler.add_job(
+                _guarded, CronTrigger(day_of_week="mon-fri", hour="9-15", minute="0,15,30,45", timezone=IST),
+                args=["surge_trigger", _surge_trigger_job], id="surge_trigger", replace_existing=True,
+                misfire_grace_time=300, coalesce=True, max_instances=1,
+            )
+            log.info("Scheduled surge_trigger every 15 min 09:15-15:30 IST (Mon-Fri)")
+        else:
+            log.info("surge_trigger not scheduled (SURGE_TRIGGER_MODE=off)")
+    except Exception:                                 # noqa: BLE001
+        log.exception("Surge trigger monitor not scheduled (live scheduler unaffected)")
 
     _scheduler.start()
     return _scheduler
