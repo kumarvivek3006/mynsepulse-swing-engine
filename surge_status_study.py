@@ -81,6 +81,7 @@ TRAIL_MAX_HOLD = int(os.environ.get("SURGE_STSTUDY_TRAIL_HOLD", "40"))
 # (name, column suffix, stop width in ATR, trailing 20EMA exit)
 VARIANTS = (("A", "", 1.5, False), ("B", "B", 2.5, False), ("C", "C", 2.5, True))
 POPULATIONS = ("ALL", "TOP50", "TIER_A")
+RS_MIN = float(os.environ.get("SURGE_STSTUDY_RS_MIN", "80"))      # owner, 11 Dec 03:46 IST, test 2: the simple filter is Stage 2 + RS above 80 (the engine's own universe RS percentile, P.rs_pct)
 _f = AS._f
 nan = float("nan")
 
@@ -170,7 +171,7 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbol
     n_sec = np.isfinite(rk_arr).sum(1)
     reg = {i: (RG.label(float(P.regime.iloc[i]["score"]))[0] if i < len(P.regime) and np.isfinite(float(P.regime.iloc[i]["score"])) else None) for i in days}
     syms = [s for s in (symbols or P.close.columns) if ctx.bars(s) is not None]
-    base = ["sym", "date", "month", "atr", "stage", "surf", "state", "bucket", "ttype", "fwd", "mae", "ordered", "filled", "l_status", "l_structural", "pool", "conv"]
+    base = ["sym", "date", "month", "atr", "stage", "surf", "state", "bucket", "ttype", "fwd", "mae", "ordered", "filled", "l_status", "l_structural", "pool", "conv", "rs", "fprem", "fday"]
     cols = base + [f"{p}{v[1]}_{k}" for v in VARIANTS for p in ("c", "m") for k in RES_KEYS] + [f"l_{k}" for k in RES_KEYS]
     obj = {"sym", "state", "bucket", "ttype", "l_status"}
     acc = {c: [] for c in cols}
@@ -192,7 +193,8 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbol
             o1, atr14 = float(b.o[j + 1]), (float(b.atr14[j]) if np.isfinite(b.atr14[j]) and b.atr14[j] > 0 else nan)
             row = {"sym": s, "date": cal[i], "month": int(str(cal[i])[:4]) * 12 + int(str(cal[i])[5:7]), "atr": float(b.atr_pct[j]), "stage": nan if stage is None else float(stage),
                    "surf": 1.0 if trig["status"] in ("ready", "watchlist") else 0.0, "state": "", "bucket": "", "ttype": "", "fwd": fwd, "mae": mae, "ordered": nan, "filled": nan, "l_status": "", "l_structural": nan,
-                   "pool": 0.0, "conv": nan}
+                   "pool": 0.0, "conv": nan,
+                   "rs": float(rs[i]) if rs is not None and np.isfinite(rs[i]) else nan, "fprem": nan, "fday": nan}
             c_res = {}
             for name, suf, mult, trail in VARIANTS:
                 c_res[name] = simulate(b, j + 1, o1, o1 - mult * atr14, TRAIL_MAX_HOLD if trail else H, b.ema20 if trail else None) if atr14 == atr14 else None
@@ -242,6 +244,8 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbol
                     row["filled"] = (1.0 if k_fill is not None else 0.0) if j + EXPIRY < b.n else nan
                 if trig["status"] == "ready":
                     row["filled"] = 1.0
+                if k_fill is not None:
+                    row["fprem"], row["fday"] = 100.0 * (fill / o1 - 1.0), float(k_fill - j)         # what the buy-stop paid over the next open, and how many sessions after the signal it filled
                 if k_fill is not None and atr14 == atr14:
                     for name, suf, mult, trail in VARIANTS:
                         _put(row, f"m{suf}", c_res[name] if trig["status"] == "ready" else simulate(b, k_fill, fill, fill - mult * atr14, TRAIL_MAX_HOLD if trail else H, b.ema20 if trail else None))
@@ -423,6 +427,82 @@ def study_variants(A: dict, M: dict, mid, extra_controls: dict | None = None) ->
     return out
 
 
+def rule_reading(dr) -> dict:
+    """The owner's rule on one comparison (E[R] minus control, same entry): above +0.20R with both halves positive = edge. Stated, never a recommendation."""
+    al, tr, te = (dr or {}).get("all") or {}, (dr or {}).get("train") or {}, (dr or {}).get("test") or {}
+    d, ci, t1, t2 = al.get("delta"), al.get("ci95"), tr.get("delta"), te.get("delta")
+    both = bool(t1 is not None and t2 is not None and t1 > 0 and t2 > 0)
+    rule = bool(d is not None and d > EDGE_R and both)
+    if d is None:
+        txt = "no estimate"
+    elif rule:
+        txt = "meets the +0.20R rule with both halves positive" + (" (interval excludes zero)" if ci and ci[0] > 0 else " (interval includes zero)")
+    elif d > EDGE_R:
+        txt = "above +0.20R but not in both halves"
+    elif ci and ci[0] <= 0 <= ci[1]:
+        txt = "indistinguishable from the control in R (the interval includes zero)" + (" - positive but under +0.20R" if d > 0 else "")
+    elif d > 0:
+        txt = "above the control in R but under +0.20R"
+    else:
+        txt = "below the control in R"
+    return {"delta": d, "ci95": ci, "train": t1, "test": t2, "meets_rule": rule, "reading": txt}
+
+
+def _paired(A: dict, m, mid) -> dict:
+    """On the rows of `m` that have both trades: as traded (buy-stop) minus next open, same row, same stop distance in ATR, same exit. R and % return, month-block interval, halves, and what the order paid."""
+    m = np.asarray(m, bool)
+    both = m & np.isfinite(A["m_R"]) & np.isfinite(A["c_R"])
+    dR, dP = np.asarray(A["m_R"], float) - np.asarray(A["c_R"], float), np.asarray(A["m_ret_pct"], float) - np.asarray(A["c_ret_pct"], float)
+    fp, fd = np.asarray(A["fprem"], float)[both], np.asarray(A["fday"], float)[both]
+    return {"n": int(both.sum()), "R": mean_ci(dR[both], A["month"][both]), "R_halves": half_means(dR, both, A["month"], A["date"], mid), "ret_pct": mean_ci(dP[both], A["month"][both]),
+            "entry_premium_pct": _f(float(np.nanmean(fp)), 3) if np.isfinite(fp).any() else None, "filled_session_1": _f(float(np.nanmean(fd == 1.0)), 3) if len(fd) else None}
+
+
+def study_entry(A: dict, M: dict, mid) -> dict:
+    """TEST 1 (owner, 11 Dec 03:46 IST): the same rows entered at the next open (exactly like the control) instead of the buy-stop at the pivot, 1.5 ATR stop, 20-session exit. Four views per state:
+    next_open_all (every row at the next open: the owner's test), as_traded (the buy-stop, rows that filled), filled (the SAME rows that filled, next open vs buy-stop, paired per row: the entry mechanic with the
+    selection held fixed) and unfilled (rows the order never filled, at the next open: the selection effect)."""
+    universe = np.isfinite(A["atr"])
+    out = {}
+    for k, m in M.items():
+        ctrl = universe & ~m
+        ft = m & (np.asarray(A["ordered"], float) == 1.0) & np.isfinite(A["m_R"])
+        uf = m & (np.asarray(A["ordered"], float) == 1.0) & (np.asarray(A["filled"], float) == 0.0)
+        out[k] = {"rows": int(m.sum()),
+                  "next_open_all": r_block(A, "c", m, mid), "next_open_all_vs_control": delta_R(A, "c", m, "c", ctrl),
+                  "as_traded": r_block(A, "m", m, mid), "as_traded_vs_control": delta_R(A, "m", m, "c", ctrl),
+                  "filled": {"rows": int(ft.sum()), "next_open": r_block(A, "c", ft, mid), "as_traded": r_block(A, "m", ft, mid), "next_open_vs_control": delta_R(A, "c", ft, "c", ctrl), "paired": _paired(A, ft, mid)},
+                  "unfilled": {"rows": int(uf.sum()), "next_open": r_block(A, "c", uf, mid), "next_open_vs_control": delta_R(A, "c", uf, "c", ctrl)}}
+        out[k]["next_open_reading"] = rule_reading(out[k]["next_open_all_vs_control"])
+    return out
+
+
+def study_simple(A: dict, mid) -> dict:
+    """TEST 2 (owner, 11 Dec 03:46 IST): a two-criterion filter, Stage 2 + universe RS percentile above RS_MIN (the engine's own P.rs_pct: 3 / 6 / 12-month return rank), entered at the next open with the same stop and
+    exit, against the control and against the 14-layer funnel on the same entry. The funnel references: POOL (passed the gate, coverage, Stage 2: any status), POOL_TOP50 (tiers A+B+C), FUNNEL (the
+    live READY / LATE / ARMED / WATCHING / WATCHLIST states) and FUNNEL_TOP50; plus Stage 2 with RS at or below the cut (does the RS criterion add anything to Stage 2)."""
+    universe, st2, rs = np.isfinite(A["atr"]), A["stage"] == 2, np.asarray(A["rs"], float)
+    simple = st2 & np.isfinite(rs) & (rs > RS_MIN)
+    top50 = np.isin(A["tier"], ["A", "B", "C"])
+    funnel = np.isin(A["bucket"], ["READY", "LATE", "ARMED", "WATCHING", "WATCHLIST"])
+    refs = {"STAGE2": st2, "STAGE2_RS_AT_OR_BELOW": st2 & ~simple, "POOL": A["pool"] == 1.0, "POOL_TOP50": top50, "FUNNEL": funnel, "FUNNEL_TOP50": funnel & top50}
+    out = {"rs_min": RS_MIN, "rows": int(simple.sum()), "symbols": int(len(set(A["sym"][simple].tolist()))), "days": int(len(set(A["date"][simple].tolist()))),
+           "refs_rows": {n: int(m.sum()) for n, m in refs.items()}, "overlap_with_simple": {n: int((simple & m).sum()) for n, m in refs.items()},
+           "forward": {"simple": _fwd_block(A, simple, mid), "vs_universe": AS.halves(A["fwd"], simple, universe & ~simple, A["atr"], A["month"], A["date"]),
+                       "vs_stage2_at_or_below": AS.halves(A["fwd"], simple, refs["STAGE2_RS_AT_OR_BELOW"], A["atr"], A["month"], A["date"])},
+           "variants": {}, "funnel_as_traded": {"FUNNEL": r_block(A, "m", funnel, mid), "FUNNEL_TOP50": r_block(A, "m", funnel & top50, mid)}}
+    for name, suf, _mult, _tr in VARIANTS:
+        p = f"c{suf}"
+        blk = {"simple": r_block(A, p, simple, mid), "control": r_block(A, p, universe, mid), "vs_control_R": delta_key(A, p, simple, p, universe & ~simple, "R"),
+               "vs_control_ret_pct": delta_key(A, p, simple, p, universe & ~simple, "ret_pct"), "refs": {}}
+        blk["reading_vs_control"] = rule_reading(blk["vs_control_R"])
+        for rn, rm in refs.items():
+            blk["refs"][rn] = {"block": r_block(A, p, rm, mid), "vs_control_R": delta_key(A, p, rm, p, universe & ~rm, "R"), "simple_minus_ref_R": delta_key(A, p, simple, p, rm, "R"),
+                               "simple_minus_ref_ret_pct": delta_key(A, p, simple, p, rm, "ret_pct")}
+        out["variants"][name] = blk
+    return out
+
+
 def study_gate(A: dict, pop=None) -> dict:
     """The exhaustion gate's own value: for each live state, rows that PASSED the gate (the bucket) against rows that FAILED it (they sit in EXCLUDED), 20-session market-adjusted return, ATR-matched.
     Reported, never a recommendation: the owner's constraint is that the thresholds do not change."""
@@ -506,6 +586,8 @@ def compute(ctx, out: dict, prog=None, step: int = STEP, funnel: bool = True) ->
         if pname in ("ALL", "TOP50"):
             blk["variants"] = study_variants(A, Mp, mid, extra if pname == "ALL" else None)
         out["populations"][pname] = blk
+    out["test1_entry"] = {pname: study_entry(A, {k: (m & pm) for k, m in M.items()}, mid) for pname, pm in pops.items() if pname in ("ALL", "TOP50")}
+    out["test2_simple"] = study_simple(A, mid)
     out["compute_sec"] = round(time.time() - t0)
     return out
 
@@ -605,16 +687,74 @@ def _variant_lines(d: dict, pname: str) -> list:
     return L
 
 
+def _t1_lines(d: dict, pname: str) -> list:
+    T = d["test1_entry"][pname]
+    L = []
+    for k in BUCKETS + COMBOS:
+        b = T[k]
+        no, at, fi, uf = b["next_open_all"], b["as_traded"], b["filled"], b["unfilled"]
+        if no["n_trades"] < 5:
+            L.append(f"{k:10}| rows {b['rows']} | next open n {no['n_trades']} (too few)")
+            continue
+        rd = b["next_open_reading"]
+        L.append(f"{k:10}| NEXT OPEN, every row: E[R] {_ci(no['expectancy_R'], '{:+.3f}')} | minus control {_dr(b['next_open_all_vs_control'])} | stopped {_p(no['stopped'])} | mean ret {_h({'mean': no.get('ret_pct_mean')})}% | n {no['n_trades']} | -> {rd['reading']}")
+        if at["n_trades"] >= 5:
+            L.append(f"{'':10}| AS TRADED (buy-stop, filled rows only): E[R] {_ci(at['expectancy_R'], '{:+.3f}')} | minus control {_dr(b['as_traded_vs_control'])} | stopped {_p(at['stopped'])} | mean ret {_h({'mean': at.get('ret_pct_mean')})}% | n {at['n_trades']}")
+        if fi["rows"] >= 5 and fi["next_open"]["n_trades"] >= 5:
+            pr = fi["paired"]
+            L.append(f"{'':10}| SAME ROWS THAT FILLED (n {fi['rows']}; picked by a later rise to the trigger, so only the PAIRED figure measures the entry price, the next-open figure here is flattered by that selection): next open E[R] {_ci(fi['next_open']['expectancy_R'], '{:+.3f}')} (minus control {_dr(fi['next_open_vs_control'])}) | buy-stop E[R] {_ex(fi['as_traded'])} | "
+                     f"paired buy-stop minus next open: R {_ci(pr['R'], '{:+.3f}')} (halves {_h(pr['R_halves']['train'])} / {_h(pr['R_halves']['test'])}), ret {_ci(pr['ret_pct'], '{:+.2f}')}pp | order paid {pr['entry_premium_pct']}% over the next open on average, "
+                     f"filled on session 1 for {None if pr['filled_session_1'] is None else round(100 * pr['filled_session_1'])}% of rows")
+        if uf["rows"] >= 5 and uf["next_open"]["n_trades"] >= 5:
+            L.append(f"{'':10}| ROWS THE ORDER NEVER FILLED (n {uf['rows']}), at the next open: E[R] {_ci(uf['next_open']['expectancy_R'], '{:+.3f}')} | minus control {_dr(b['unfilled']['next_open_vs_control'])} | stopped {_p(uf['next_open']['stopped'])}")
+    return L
+
+
+def _t2_lines(d: dict) -> list:
+    T = d["test2_simple"]
+    L = [f"simple filter = Stage 2 AND universe RS percentile above {T['rs_min']:.0f} (P.rs_pct: 3 / 6 / 12-month return rank among the {d['span']['symbols']} symbols), entered at the next open | rows {T['rows']} on {T['days']} days, {T['symbols']} symbols",
+         "rows per reference: " + ", ".join(f"{n} {r} (overlap with the simple filter {T['overlap_with_simple'][n]})" for n, r in T["refs_rows"].items())]
+    fw = T["forward"]
+    L.append(f"20d fwd (mkt-adj.) of the simple filter {_ci(fw['simple']['fwd20'])} (halves {_h(fw['simple']['halves']['train'])} / {_h(fw['simple']['halves']['test'])}) | ATR-matched vs the rest of the universe {_dl(fw['vs_universe'])} | vs Stage 2 with RS at or below the cut {_dl(fw['vs_stage2_at_or_below'])}")
+    for nm in ("A", "B", "C"):
+        v = T["variants"][nm]
+        sm, ct = v["simple"], v["control"]
+        L += ["", f"-- variant {nm}: {d['populations']['ALL']['variants']['definitions'][nm]}",
+              f"{'Row':22}| {'E[R]':8}| {'minus control [95%] (train/test)':44}| stopped | mean ret% | hold | n",
+              f"{'SIMPLE (S2 + RS)':22}| {_ex(sm):8}| {_dr(v['vs_control_R']):44}| {_p(sm.get('stopped')):7} | {_h({'mean': sm.get('ret_pct_mean')}):9} | {sm.get('hold_mean')}d | {sm['n_trades']}",
+              f"{'CONTROL (any stock)':22}| {_ex(ct):8}| {'0':44}| {_p(ct.get('stopped')):7} | {_h({'mean': ct.get('ret_pct_mean')}):9} | {ct.get('hold_mean')}d | {ct['n_trades']}"]
+        for rn, r in v["refs"].items():
+            rb = r["block"]
+            L.append(f"{rn:22}| {_ex(rb):8}| {_dr(r['vs_control_R']):44}| {_p(rb.get('stopped')):7} | {_h({'mean': rb.get('ret_pct_mean')}):9} | {rb.get('hold_mean')}d | {rb['n_trades']}")
+        L.append(f"   the owner's rule on the simple filter vs control: {v['reading_vs_control']['reading']}")
+        for rn in ("POOL", "FUNNEL", "FUNNEL_TOP50", "STAGE2_RS_AT_OR_BELOW"):
+            r = v["refs"][rn]
+            L.append(f"   SIMPLE minus {rn}: R {_dr(r['simple_minus_ref_R'])} | mean ret {_dr(r['simple_minus_ref_ret_pct']).replace('R', 'pp', 1)}")
+    for nm in ("FUNNEL", "FUNNEL_TOP50"):
+        fb = T["funnel_as_traded"][nm]
+        L.append(f"{nm} AS TRADED (buy-stop, variant A) for reference: E[R] {_ci(fb.get('expectancy_R'), '{:+.3f}')} | stopped {_p(fb.get('stopped'))} | n {fb['n_trades']}")
+    return L
+
+
 def render(d: dict) -> str:
     if d.get("state") != "done":
         return f"Surge status study: {d.get('state')} {d.get('error', '')}"
     cn, dg = d["counts"], d["funnel_diag"]
-    L = ["SURGE FORWARD RETURNS BY STATUS: CONVICTION TIER (study 1) AND STOP-WIDTH SENSITIVITY (study 2), owner's orders of 11 Dec 2026",
+    L = ["SURGE FORWARD RETURNS BY STATUS: ENTRY MECHANIC (test 1), 1-LAYER vs 14-LAYER FILTER (test 2), CONVICTION TIER (study 1) AND STOP-WIDTH SENSITIVITY (study 2), owner's orders of 11 Dec 2026",
          f"generated {d['generated_at']} | {d['rows']} stock-days | {d['span']['symbols']} symbols | {d['span']['days']} signal days {d['span']['first_signal_day']} -> {d['span']['last_signal_day']} | step {d['step']} | "
          f"train/test split {d['split_date']} | {d.get('runtime_sec')} s", "Measurement only. No threshold, state, trigger or level is changed by this study.", "",
          f"counts: {', '.join(f'{k} {n}' for k, n in cn.items() if k != 'ttypes')}", f"funnel (near horizon, Stage 2 rows): {dg}",
          "Definitions: 20d Fwd = next open -> close of j+20 minus the index; E[R] = trades with the stop of variant A (1.5 ATR, 20-session exit), READY/LATE at the next open, un-broken at the report's buy-stop; Control = every stock at the next open "
          "with the same stop and exit; ATR-delta = matched against the rest of the universe; TOP50 = the rows the Trade Desk would surface (tiers A, B, C: the top half of the day's funnel pool by conviction)."]
+    if d.get("test1_entry") and d.get("test2_simple"):
+        L += ["", "== TEST 1: THE ENTRY MECHANIC (owner's order, 11 Dec 03:46 IST): the same states entered at the NEXT OPEN (exactly like the control) instead of the buy-stop at the pivot; 1.5 ATR stop, 20-session exit",
+              "   Decision wording fixed before the run: Test 1 is positive for WATCHING if its next-open E[R] minus the same-entry control is above +0.20R with both halves positive (the owner's rule); positive in sign but under the rule or with an interval "
+              "that includes zero is reported as that, not as a flip. The 'same rows that filled' line holds the selection fixed and isolates the entry price through the PAIRED difference; its own next-open E[R] is selected on a later price rise and is not a result."]
+        for pname in ("TOP50", "ALL"):
+            L += ["", f"-- population {pname}"] + _t1_lines(d, pname)
+        L += ["", f"== TEST 2: THE 1-LAYER FILTER vs THE 14-LAYER FUNNEL (owner's order, 11 Dec 03:46 IST): Stage 2 + RS above {d['test2_simple']['rs_min']:.0f}, next open, 1.5 ATR stop (variant A), 20-session exit",
+              "   Decision wording fixed before the run: 'matches or beats' the funnel means SIMPLE minus the funnel reference has an interval that includes zero or is positive; if the simple filter AND the funnel are both at the control, the reading is "
+              "'no edge in either', not 'simplify'."] + _t2_lines(d)
     for pname, title in (("TOP50", "STUDY 1: TOP 50% BY CONVICTION (tiers A, B, C: the funnel as the Trade Desk shows it)"), ("TIER_A", "TIER A ONLY (top 10%)"), ("ALL", "NO TIER (every Stage 2 row: the earlier study, same rows)")):
         pb = d["populations"][pname]
         L += ["", f"== {title}: {pb['rows']} rows in the population; counts {pb['counts']}"] + _owner_table(d, pname)

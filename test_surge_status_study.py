@@ -295,6 +295,40 @@ check("with the funnel off no row is pooled or tiered (the switch used by the fa
 txt = ST.render({**out, "state": "done", "generated_at": "x", "runtime_sec": 1})
 check("render prints the owner's table, the +0.20R rule, the tier controls, both studies, the stop variants, the gate and the caveats", all(s in txt for s in (
     "STUDY 1: TOP 50%", "TIER A ONLY", "ATR-delta", "Ctrl E[R]", "+0.20R rule", "DOES THE STATUS ADD ANYTHING", "STUDY 2: STOP-WIDTH", "STUDY 2 on the TOP 50%", "R-MULTIPLES", "LIVE CARD LEVELS", "THE EXHAUSTION GATE", "CAVEATS", "Nothing is changed")), txt[:300])
+
+print("test 1 (entry mechanic) and test 2 (simple filter)")
+check("collect stores the RS percentile, the order's premium over the next open and the fill session", all(k in A for k in ("rs", "fprem", "fday")))
+rdy = (A["bucket"] == "READY")
+check("READY rows are market entries: premium 0, filled on session 1", rdy.sum() == 0 or (np.allclose(A["fprem"][rdy], 0.0) and (A["fday"][rdy] == 1.0).all()))
+od = (np.asarray(A["ordered"], float) == 1.0) & np.isfinite(A["fday"])
+check("a filled buy-stop order fills between session 1 and the expiry, and never below the next open (fill = max(trigger, open of the fill bar) can be under the NEXT open only if the trigger is under it)", od.sum() == 0 or ((A["fday"][od] >= 1).all() and (A["fday"][od] <= ST.EXPIRY).all()))
+check("RS percentile is the panel's own rs_pct on the same symbol and day", all(abs(float(A["rs"][k]) - float(Pn.rs_pct[A["sym"][k]].iloc[list(Pn.cal.values.astype("datetime64[D]")).index(A["date"][k])])) < 1e-9 for k in np.flatnonzero(np.isfinite(A["rs"]))[:200]))
+t1, t2 = out["test1_entry"], out["test2_simple"]
+check("test 1 is computed for ALL and TOP50, for every state and combination", set(t1) == {"ALL", "TOP50"} and all(set(t1[p]) == set(ST.BUCKETS + ST.COMBOS) for p in t1))
+w = t1["ALL"]["WATCHING"]
+check("test 1 next-open rows equal the earlier study's next-open block on the same rows", w["next_open_all"]["n_trades"] == pa["trades"]["buckets"]["WATCHING"]["next_open"]["n_trades"]
+      and w["next_open_all"]["expectancy_R"]["mean"] == pa["trades"]["buckets"]["WATCHING"]["next_open"]["expectancy_R"]["mean"])
+mW = ST.bucket_masks(A)["WATCHING"]
+ftw = mW & (np.asarray(A["ordered"], float) == 1.0) & np.isfinite(A["m_R"])
+ufw = mW & (np.asarray(A["ordered"], float) == 1.0) & (np.asarray(A["filled"], float) == 0.0)
+check("filled and unfilled rows are disjoint and lie inside the state's ordered rows", not (ftw & ufw).any() and (ftw | ufw).sum() <= (mW & (np.asarray(A["ordered"], float) == 1.0)).sum())
+pr = ST._paired(A, ftw, A["date"][len(A["date"]) // 2])
+manual = float(np.mean((A["m_R"] - A["c_R"])[ftw & np.isfinite(A["m_R"]) & np.isfinite(A["c_R"])])) if ftw.any() else None
+check("paired buy-stop minus next-open R equals the mean of the per-row differences", manual is None or abs(pr["R"]["mean"] - manual) < 1e-3, f"{pr['R']['mean']} {manual}")
+check("the paired difference equals the difference of the two means on the same rows", manual is None or abs(manual - (np.nanmean(A["m_R"][ftw]) - np.nanmean(A["c_R"][ftw]))) < 1e-9)
+smp = (A["stage"] == 2) & np.isfinite(A["rs"]) & (A["rs"] > ST.RS_MIN)
+check("the simple filter is Stage 2 and RS above the cut, counted from the raw columns", t2["rows"] == int(smp.sum()) and t2["rows"] > 0, f"{t2['rows']} {int(smp.sum())}")
+check("the simple filter's next-open trades equal the control's simulation on the same rows", t2["variants"]["A"]["simple"]["n_trades"] == int((smp & np.isfinite(A["c_R"])).sum()))
+check("test 2 has variants A, B, C, each against the control and six references with the direct simple-minus-reference difference", set(t2["variants"]) == {"A", "B", "C"}
+      and all(set(t2["variants"][v]["refs"]) == {"STAGE2", "STAGE2_RS_AT_OR_BELOW", "POOL", "POOL_TOP50", "FUNNEL", "FUNNEL_TOP50"} for v in t2["variants"]))
+check("Stage 2 with RS at or below the cut and the simple filter partition Stage 2", t2["refs_rows"]["STAGE2_RS_AT_OR_BELOW"] + t2["rows"] == t2["refs_rows"]["STAGE2"])
+check("the rule reading is conservative: an interval that includes zero is never called an edge unless above +0.20R in both halves", ST.rule_reading({"all": {"delta": 0.05, "ci95": [-0.1, 0.2]}, "train": {"delta": 0.1}, "test": {"delta": -0.02}})["meets_rule"] is False
+      and ST.rule_reading({"all": {"delta": 0.30, "ci95": [0.1, 0.5]}, "train": {"delta": 0.2}, "test": {"delta": 0.4}})["meets_rule"] is True
+      and "indistinguishable" in ST.rule_reading({"all": {"delta": 0.05, "ci95": [-0.1, 0.2]}, "train": {"delta": 0.1}, "test": {"delta": -0.02}})["reading"]
+      and ST.rule_reading({})["reading"] == "no estimate")
+txt2 = ST.render({**out, "state": "done", "generated_at": "x", "runtime_sec": 1})
+check("render prints test 1 (next open, same rows that filled, paired) and test 2 (simple filter, references, the decision wording)", all(s in txt2 for s in (
+    "TEST 1: THE ENTRY MECHANIC", "NEXT OPEN, every row", "AS TRADED (buy-stop", "SAME ROWS THAT FILLED", "TEST 2: THE 1-LAYER FILTER", "SIMPLE (S2 + RS)", "SIMPLE minus FUNNEL", "Decision wording fixed before the run", "no edge in either")), txt2[:400])
 json.dumps(out, default=str)
 check("result serialises to JSON", True)
 check("study changed no arming threshold", (AR.PROX_PCT, AR.ATR_PCTL_MAX, AR.VOL_DRY) == (3.0, 30.0, 0.7) or os.environ.get("SURGE_ARM_VOL_DRY") is not None)
