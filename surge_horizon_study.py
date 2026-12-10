@@ -40,7 +40,7 @@ EDGE_R = SS.EDGE_R
 POPS = ("READY", "HIGH", "STEALTH", "NONE", "EXH")
 HORIZONS = ("near", "medium", "long")
 nan = float("nan")
-NUM = ("R1", "R2", "Rb1", "Rb2", "risk_pct", "riskb_pct", "rr_t1", "hold1", "hold2", "open1", "open2", "t1hit", "stop1", "size", "runway", "fprem", "rs", "hidden", "stealth", "mature", "first")
+NUM = ("ret1", "ret2", "t1_pct", "R1", "R2", "Rb1", "Rb2", "risk_pct", "riskb_pct", "rr_t1", "hold1", "hold2", "open1", "open2", "t1hit", "stop1", "size", "runway", "fprem", "rs", "hidden", "stealth", "mature", "first")
 
 
 def _stage_ok(arch: str, stg, early: bool) -> bool:
@@ -91,7 +91,7 @@ def _alt(b, j: int, arch: str, ref: float, info, mode: str, trigger):
 def _row(s, i, cal, arch, pl, r, alt, extra) -> dict:
     d = {"sym": s, "date": cal[i], "month": int(str(cal[i])[:4]) * 12 + int(str(cal[i])[5:7]), "arch": arch, "horizon": pl["horizon"], "R1": r["R1"], "R2": r["R2"], "kind1": r["kind1"], "kind2": r["kind2"],
          "risk_pct": r["risk_pct"], "riskb_pct": nan if alt is None else alt["risk_pct"], "rr_t1": r["rr_t1"], "hold1": r["hold1"], "hold2": r["hold2"], "open1": r["open1"], "open2": r["open2"],
-         "t1hit": r["t1hit"], "stop1": 1.0 if r["kind1"] == "stop" else 0.0, "runway": r["runway"], "fprem": r["fprem"],
+         "t1hit": r["t1hit"], "stop1": 1.0 if r["kind1"] == "stop" else 0.0, "ret1": r["R1"] * r["risk_pct"], "ret2": r["R2"] * r["risk_pct"], "t1_pct": r["rr_t1"] * r["risk_pct"], "runway": r["runway"], "fprem": r["fprem"],
          "Rb1": nan if alt is None else alt["R1"], "Rb2": nan if alt is None else alt["R2"], "t1_basis": pl["t1_basis"],
          "mature": 1.0 if r["runway"] >= HZ.RUNWAY[pl["horizon"]] else 0.0}
     d.update(extra)
@@ -111,7 +111,7 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
     syms = [s for s in (symbols or P.close.columns) if ctx.bars(s) is not None]
     sig: list[dict] = []
     con: list[dict] = []
-    diag = {"rows_seen": 0, "routed": 0, "unfilled": 0, "levels_invalid": 0, "no_plan": 0, "delivery_known_symbols": 0, "by_arch_routed": {a: 0 for a in HZ.ARCHETYPES}, "also": {}}
+    diag = {"rows_seen": 0, "routed": 0, "unfilled": 0, "levels_invalid": 0, "no_plan": 0, "delivery_known_symbols": 0, "by_arch_routed": {a: 0 for a in HZ.ARCHETYPES}, "also": {}, "none_reasons": {}}
     for si, s in enumerate(syms):
         b = ctx.bars(s)
         mk = _market(ctx.data, b)
@@ -136,6 +136,10 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
                     diag["also"][f"{rt['archetype']}+{a}"] = diag["also"].get(f"{rt['archetype']}+{a}", 0) + 1
                 cv = rt["conviction"]
                 pop = "EXH" if rt["exhaustion"]["blocked"] else (("HIGH" if cv["size_r"] >= 1.0 else "STEALTH") if cv["passed"] else "NONE")
+                if pop == "NONE":
+                    for rs_ in rt["conviction"]["blocked_because"]:
+                        kk = f"{rt['archetype']}: {rs_}"
+                        diag["none_reasons"][kk] = diag["none_reasons"].get(kk, 0) + 1
                 pl = rt["plan"]
                 key = (rt["archetype"], pop)
                 first = key not in last or i - last[key] >= COOLDOWN
@@ -227,7 +231,8 @@ def group_block(S: dict, C: dict, ms, mc, mid, models=(1, 2)) -> dict:
     cmat = np.asarray(mc, bool) & (C["mature"] == 1.0)
     blk = {"signals": int(ms.sum()), "mature": int(mat.sum()), "control_mature": int(cmat.sum()), "symbols": int(len(set(S["sym"][ms].tolist()))), "open_end_pct": _pct(S["open1"][mat]) if mat.any() else None,
            "t1_hit_pct": _pct(S["t1hit"][mat]) if mat.any() else None, "stop_out_pct": _pct(S["stop1"][mat]) if mat.any() else None, "median_stop_distance_pct": _med(S["risk_pct"][mat]),
-           "median_rr_to_t1": _med(S["rr_t1"][mat]), "median_hold_m1": _med(S["hold1"][mat]), "median_hold_m2": _med(S["hold2"][mat]), "median_fill_premium_pct": _med(S["fprem"][mat]),
+           "median_rr_to_t1": _med(S["rr_t1"][mat]), "median_t1_distance_pct": _med(S["t1_pct"][mat]),
+           "exit_kinds_m1": {k: _pct((S["kind1"][mat] == k).astype(float)) for k in sorted({str(x) for x in S["kind1"][mat].tolist()})} if mat.any() else {}, "median_hold_m1": _med(S["hold1"][mat]), "median_hold_m2": _med(S["hold2"][mat]), "median_fill_premium_pct": _med(S["fprem"][mat]),
            "t1_basis": {k: int((S["t1_basis"][mat] == k).sum()) for k in sorted({str(x) for x in S["t1_basis"][mat].tolist()})} if mat.any() else {}, "hidden_strength_pct": _pct(S["hidden"][mat]) if mat.any() else None, "stealth_accumulation_pct": _pct(S["stealth"][mat]) if mat.any() else None,
            "delivery_known_pct": _pct(S["dv_known"][mat]) if mat.any() and "dv_known" in S else None}
     for m in models:
@@ -242,7 +247,7 @@ def group_block(S: dict, C: dict, ms, mc, mid, models=(1, 2)) -> dict:
                   "sig_train": hs["train"]["mean"], "sig_test": hs["test"]["mean"], "n_train": hs["train"]["n"], "n_test": hs["test"]["n"]}
         w = S["size"][mat]
         okw = np.isfinite(y[mat]) & (w > 0)
-        blk[f"M{m}"] = {"E_R": tb["mean"], "ci95": tb["ci95"], "median": tb["median"], "win_pct": _pct((y[mat] > 0).astype(float)) if mat.any() else None, "control_E_R": tc["mean"], "minus_control": d, "halves": halves,
+        blk[f"M{m}"] = {"mean_return_pct": SS.mean_ci(S[f"ret{m}"][mat], S["month"][mat], 200)["mean"], "E_R": tb["mean"], "ci95": tb["ci95"], "median": tb["median"], "win_pct": _pct((y[mat] > 0).astype(float)) if mat.any() else None, "control_E_R": tc["mean"], "minus_control": d, "halves": halves,
                         "size_weighted_E_R": _f((w[okw] * y[mat][okw]).sum() / w[okw].sum(), 3) if okw.any() else None,
                         "rule": ("PASS" if (d["diff"] is not None and d["diff"] > EDGE_R and halves["train"] is not None and halves["test"] is not None and halves["train"] > 0 and halves["test"] > 0) else
                                  ("NO ESTIMATE" if d["diff"] is None else "NOT MET"))}
@@ -308,12 +313,12 @@ def _g(blk: dict) -> list[str]:
     if not blk or not blk.get("signals"):
         return ["    no signals"]
     L = [f"    signals {blk['signals']} ({blk['symbols']} symbols), mature {blk['mature']}, control mature {blk['control_mature']}; stopped {blk['stop_out_pct']}%, T1 reached {blk['t1_hit_pct']}%, still open at data end {blk['open_end_pct']}%; "
-         f"median stop distance {blk['median_stop_distance_pct']}%, median reward:risk to T1 {blk['median_rr_to_t1']}, median hold M1 {blk['median_hold_m1']} / M2 {blk['median_hold_m2']} sessions"]
+         f"median stop distance {blk['median_stop_distance_pct']}%, median reward:risk to T1 {blk['median_rr_to_t1']} (T1 {blk['median_t1_distance_pct']}% away), exits M1 {blk['exit_kinds_m1']}, median hold M1 {blk['median_hold_m1']} / M2 {blk['median_hold_m2']} sessions"]
     for m, nm in ((1, "Model 1 full exit at T1"), (2, "Model 2 half at T1, half trailed")):
         x = blk.get(f"M{m}")
         if not x:
             continue
-        L.append(f"    {nm}: E[R] {_e(x)}, win {x['win_pct']}%, control {x['control_E_R']}, minus control {_d(x)}; size-weighted E[R] {x['size_weighted_E_R']}")
+        L.append(f"    {nm}: E[R] {_e(x)}, mean return {x['mean_return_pct']}% per trade, win {x['win_pct']}%, control {x['control_E_R']}, minus control {_d(x)}; size-weighted E[R] {x['size_weighted_E_R']}")
     if "buffer_0p5_atr" in blk:
         b = blk["buffer_0p5_atr"]
         L.append(f"    with a 0.5 ATR buffer under the stop (anti-hunt sensitivity, stop distance {b['median_stop_distance_pct']}%): Model 1 E[R] {b['M1']}, Model 2 {b['M2']}")

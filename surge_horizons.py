@@ -591,7 +591,8 @@ def buy_stop_fill(b, j: int, trigger: float, expiry: int = EXPIRY):
 def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, unconfirmed_close: bool = False) -> dict | None:
     """Both exit models on the daily bars from the entry session k0 (fill = the entry price).
     Stop: the first session whose low touches it (exit at min(open, stop) when it gaps; the stop wins a same-session conflict with T1). T1: the first session whose high reaches it (exit at max(open, T1)).
-    Trail: the first close below the horizon's average from the session AFTER the entry on; exit at the next open (the last close when there is no next session, counted open).
+    Trail: armed by the first close above the horizon's average on or after the entry session (an entry below the average, such as a Wyckoff Spring under the 30-week average, is not exited by it before it
+    has reclaimed it); then the first close below it exits at the next open (the last close when there is no next session, counted open).
     Model 1 = the whole position at the first of stop / T1 / trail. Model 2 = as Model 1 until T1; at T1 half is sold and the other half continues with the same stop and the trail, from the T1 session on.
     A position still held at the last bar is marked at the last close (`open`). unconfirmed_close (a buy-stop breakout whose session volume was under 1.5x): out at that session's close unless the stop was hit.
     R = (exit - fill) / (fill - stop). None when the stop is not below the fill or there is no bar."""
@@ -607,8 +608,9 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, 
     sh = l <= stop
     th = (h >= t1) if t1 is not None else np.zeros(m, bool)
     s_stop, s_t1 = _first(sh), _first(th)
-    bt = below.copy()
-    bt[0] = False
+    ok_above = np.isfinite(mav) & (c > mav)
+    armed = _first(ok_above)                                                     # the trail is armed by the first close above its average on or after entry: an entry under the average (a Spring) is not exited by it
+    bt = below & (np.arange(m) > armed)
     s_tr = _first(bt)
     e_tr = s_tr + 1
     out = {"risk_pct": 100 * risk / fill, "rr_t1": (t1 - fill) / risk if t1 else np.nan, "t1hit": 0, "open1": 0, "open2": 0}
@@ -642,7 +644,7 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, 
     r1 = (max(float(o[s_t1]), t1) - fill) / risk                                  # T1 first
     out.update(R1=r1, kind1="t1", t1hit=1, hold1=s_t1 + 1)
     rs = _first(sh[s_t1 + 1:]) + s_t1 + 1
-    rt = _first(below[s_t1:]) + s_t1
+    rt = _first(bt[s_t1:]) + s_t1
     k_s = 2 * rs + 1 if rs < m else INF
     k_t = 2 * (rt + 1) if rt < m else INF
     if k_s == INF and k_t == INF:

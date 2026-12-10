@@ -102,49 +102,41 @@ b2.c[2] = 98.0
 b2.l[2] = 97.9
 r = H.simulate_trade(b2, 2, 100.0, 90.0, 130.0, "ema10", unconfirmed_close=True)
 check("a buy-stop breakout on under 1.5x volume is closed at the fill session's close: R = (98 - 100) / 10", r["kind1"] == "unconf" and abs(r["R1"] + 0.2) < 1e-9, str(r))
+c = np.concatenate([np.full(10, 100.0), np.linspace(100, 97, 10), np.full(30, 97.0)])
+b = bars_from(c, wick=0.1)
+r = H.simulate_trade(b, 1, 95.0, 85.0, 130.0, "sma150")
+check("a trail that was never armed (the close stays under the 150-session average since entry) does not exit", r["kind1"] == "open", str(r))
+c = np.concatenate([np.full(5, 90.0), np.linspace(90, 120, 20), np.linspace(120, 100, 20), np.full(20, 100.0)])
+b = bars_from(c, wick=0.1)
+r = H.simulate_trade(b, 1, 90.0, 80.0, 200.0, "ema10")
+check("a trail armed by a close above its average exits at the next open after the first close back under it", r["kind1"] == "trail" and r["R1"] > 0, str(r))
 check("stop not below the fill, or no bar left: None", H.simulate_trade(bars_from(np.full(30, 100.0)), 2, 100.0, 100.0, 110.0, "ema10") is None and H.simulate_trade(bars_from(np.full(30, 100.0)), 30, 100.0, 90.0, 110.0, "ema10") is None)
 
 
 def ref_trade(b, k0, fill, stop, t1, trail):
-    """A bar-by-bar reference for both models (no vectorisation)."""
-    n, m = b.n, H.ma(b, trail)
+    """A bar-by-bar reference for both models (no vectorisation). Returns (R1, R2, kind1)."""
+    n, mav = b.n, H.ma(b, trail)
     risk = fill - stop
-
-    def run(start, held_stop_from, trail_from):
-        # returns (R, kind) for a position opened/continued: stop sessions >= held_stop_from, trail triggers on closes at sessions >= trail_from (exit next open)
-        pend = None
-        for s in range(start, n):
-            if pend is not None:
-                return (float(b.o[s]) - fill) / risk, "trail"
-            if s >= held_stop_from and b.l[s] <= stop:
-                return ((min(float(b.o[s]), stop) if s > k0 else stop) - fill) / risk, "stop"
-            if s >= trail_from and np.isfinite(m[s]) and b.c[s] < m[s]:
-                pend = s
-        return (float(b.c[n - 1]) - fill) / risk, "open"
-
-    # Model 1
-    pend = None
+    armed, pend, t1s, r1, rest, kind = False, None, None, None, None, None
     for s in range(k0, n):
         if pend is not None:
-            return (float(b.o[s]) - fill) / risk, (float(b.o[s]) - fill) / risk, "trail", "trail"
+            rest, kind = (float(b.o[s]) - fill) / risk, "trail"
+            break
         if b.l[s] <= stop:
-            r = ((min(float(b.o[s]), stop) if s > k0 else stop) - fill) / risk
-            return r, r, "stop", "stop"
-        if b.h[s] >= t1:
-            r1 = (max(float(b.o[s]), t1) - fill) / risk
-            rr, k = run(s + 1, s + 1, s) if s + 1 < n else ((float(b.c[n - 1]) - fill) / risk, "open")
-            if s + 1 < n:
-                pass
-            # the trail may already be pending from the T1 session's own close
-            if s + 1 < n and np.isfinite(m[s]) and b.c[s] < m[s]:
-                rr, k = (float(b.o[s + 1]) - fill) / risk, "trail"
-                if b.l[s + 1] <= stop and float(b.o[s + 1]) > stop:
-                    pass
-            return r1, 0.5 * r1 + 0.5 * rr, "t1", "t1+" + k
-        if s > k0 and np.isfinite(m[s]) and b.c[s] < m[s]:
-            pend = s
-    r = (float(b.c[n - 1]) - fill) / risk
-    return r, r, "open", "open"
+            rest, kind = ((min(float(b.o[s]), stop) if s > k0 else stop) - fill) / risk, "stop"
+            break
+        if t1s is None and b.h[s] >= t1:
+            t1s, r1 = s, (max(float(b.o[s]), t1) - fill) / risk
+        if np.isfinite(mav[s]):
+            if armed and b.c[s] < mav[s]:
+                pend = s
+            if b.c[s] > mav[s]:
+                armed = True
+    if kind is None:
+        rest, kind = (float(b.c[n - 1]) - fill) / risk, "open"
+    if t1s is None:
+        return rest, rest, kind
+    return r1, 0.5 * r1 + 0.5 * rest, "t1"
 
 
 rng = np.random.default_rng(5)
@@ -161,7 +153,7 @@ for t in range(400):
     t1 = fill * (1 + rng.uniform(0.03, 0.2))
     trail = "ema10" if t % 2 else "ema50"
     r = H.simulate_trade(b, k0, fill, stop, t1, trail)
-    e1, e2, kd1, kd2 = ref_trade(b, k0, fill, stop, t1, trail)
+    e1, e2, kd1 = ref_trade(b, k0, fill, stop, t1, trail)
     if r is None or abs(r["R1"] - e1) > 1e-9 or abs(r["R2"] - e2) > 1e-9 or r["kind1"] != kd1:
         bad += 1
 check("the vectorised trade equals a bar-by-bar reference on 400 random trades (Model 1 and Model 2, exit kind)", bad == 0, f"{bad} mismatches")
