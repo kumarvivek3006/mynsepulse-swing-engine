@@ -274,7 +274,7 @@ check("TOP50 holds fewer rows than ALL, TIER_A fewer than TOP50; the ALL populat
 check("TOP50 status counts never exceed the ALL counts, bucket by bucket", all(p5["counts"][k] <= pa["counts"][k] for k in pa["counts"]))
 check("TOP50 rows = tiers A + B + C of the pool", p5["rows"] == cn["tier_A"] + cn["tier_B"] + cn["tier_C"] and pa_["rows"] == cn["tier_A"])
 check("each variant block has A, B and C for every bucket, the control on the same variant, and the two extra controls", all(set(pa["variants"]["buckets"][k]) == {"A", "B", "C"} for k in ST.BUCKETS)
-      and set(pa["variants"]["control"]) == {"A", "B", "C"} and set(pa["variants"]["extra_controls"]) == {"POOL", "POOL_TOP50"})
+      and set(pa["variants"]["control"]) == {"A", "B", "C"} and set(pa["variants"]["extra_controls"]) == {"POOL", "POOL_TOP50", "POOL_TIER_A"})
 check("a wider stop stops out less: variant B's control is stopped less often than A's", pa["variants"]["control"]["B"]["stopped"]["p"] < pa["variants"]["control"]["A"]["stopped"]["p"], str((pa["variants"]["control"]["A"]["stopped"], pa["variants"]["control"]["B"]["stopped"])))
 check("variant C's average hold exceeds A's 20 only if the trail lets trades run; it never exceeds the 40-session cap", pa["variants"]["control"]["C"]["hold_mean"] <= ST.TRAIL_MAX_HOLD)
 check("the verdict carries the +0.20R rule fields for every state", all("meets_R_rule" in v and "R_reading" in v for v in pa["verdict"].values()))

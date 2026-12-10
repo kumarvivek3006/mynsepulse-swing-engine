@@ -576,7 +576,7 @@ def compute(ctx, out: dict, prog=None, step: int = STEP, funnel: bool = True) ->
     pops = population_masks(A)
     out["populations"] = {}
     universe = np.isfinite(A["atr"])
-    extra = {"POOL": A["pool"] == 1.0, "POOL_TOP50": pops["TOP50"]}                       # the tier alone, any status: does the status add anything to the tier
+    extra = {"POOL": A["pool"] == 1.0, "POOL_TOP50": pops["TOP50"], "POOL_TIER_A": pops["TIER_A"]}                       # the tier alone, any status: does the status add anything to the tier
     out["extra_controls_forward"] = {k: _fwd_block(A, m, mid) for k, m in extra.items()}
     for pname, pm in pops.items():
         Mp = {k: (m & pm) for k, m in M.items()}
