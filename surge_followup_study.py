@@ -200,6 +200,12 @@ def fire_row(b, mk, j: int, pivot: float, hs=HOLD_H) -> dict | None:
         return float("nan")
 
     out["ret0"] = mret(0)
+    # Confirmation entry: the fire session has closed, the order is placed for the next session's open. Index leg from the fire session's close (the close before the entry session).
+    for h in hs:
+        t = k + 1 + h
+        ok = k + 1 < b.n and t < b.n and np.isfinite(mk[k]) and mk[k] > 0 and np.isfinite(mk[t]) and b.o[k + 1] > 0
+        out[f"conf_ret{h}"] = (100.0 * (float(b.c[t]) / float(b.o[k + 1]) - 1.0) - 100.0 * (float(mk[t]) / float(mk[k]) - 1.0)) if ok else float("nan")
+    out["conf_open_vs_pivot_pct"] = 100.0 * (float(b.o[k + 1]) / pivot - 1.0) if k + 1 < b.n else float("nan")
     for h in hs:
         t = k + h
         out[f"held{h}"] = float(b.c[t] > pivot) if t < b.n else float("nan")
@@ -221,7 +227,7 @@ def collect_fires(ctx, A: dict, prog=None) -> dict:
     pos = {d: i for i, d in enumerate(cal)}
     rows = np.where((A["stage"] == 2) & (A["status"] == 0) & (A["failed"] == 0))[0]
     cols = ["sym", "date", "month", "atr", "ttype", "band", "rng", "pivot_dist_pct", "pivot_dist_atr", "exh_pass", "sector", "pre_vol_ratio", "fired", "gap", "held0", "above_entry0", "failed_between",
-            "failed_below_prior", "close_pct_vs_pivot", "vol_day_ratio", "ret0", "held5", "held20", "ret5", "ret20"]
+            "failed_below_prior", "close_pct_vs_pivot", "vol_day_ratio", "ret0", "held5", "held20", "ret5", "ret20", "conf_ret5", "conf_ret20", "conf_open_vs_pivot_pct", "industry"]
     acc = {c: [] for c in cols}
     nan = float("nan")
     skipped = {"no_trigger_price": 0, "no_bar": 0}
@@ -248,18 +254,18 @@ def collect_fires(ctx, A: dict, prog=None) -> dict:
         exh = EX.assess(b, j, "near").get("exhaustion_pass")
         row = {"sym": s, "date": d, "month": A["month"][r], "atr": A["atr"][r], "ttype": tt["trigger_type"], "band": tt["range_band"] or "", "rng": nan if rng is None else float(rng),
                "pivot_dist_pct": 100.0 * (float(pv) / c - 1.0), "pivot_dist_atr": (float(pv) - c) / atr if atr == atr else nan, "exh_pass": 1.0 if exh is not False else 0.0,
-               "sector": P.sector_of.get(s) or "", "pre_vol_ratio": A["vol_ratio"][r], "fired": 1.0 if fr["fired"] else 0.0, "gap": 1.0 if fr["gap"] else 0.0}
+               "sector": P.sector_of.get(s) or "", "industry": str(ctx.data.industry.get(s) or "") if getattr(ctx, "data", None) is not None else "", "pre_vol_ratio": A["vol_ratio"][r], "fired": 1.0 if fr["fired"] else 0.0, "gap": 1.0 if fr["gap"] else 0.0}
         for k2 in ("held0", "above_entry0", "failed_between", "failed_below_prior"):
             row[k2] = float(fr[k2]) if fr["fired"] else nan
         row["close_pct_vs_pivot"] = fr.get("close_pct_vs_pivot", nan)
         row["vol_day_ratio"] = fr.get("vol_day_ratio", nan)
-        for k2 in ("ret0", "held5", "held20", "ret5", "ret20"):
+        for k2 in ("ret0", "held5", "held20", "ret5", "ret20", "conf_ret5", "conf_ret20", "conf_open_vs_pivot_pct"):
             row[k2] = fr.get(k2, nan) if fr["fired"] else nan
         for c2 in cols:
             acc[c2].append(row[c2])
         if prog and (n_done + 1) % 2000 == 0:
             prog(f"fires {n_done + 1}/{len(rows)} candidate rows")
-    F = {c: (np.array(v, dtype="datetime64[D]") if c == "date" else np.array(v, dtype=object) if c in ("sym", "ttype", "band", "sector") else np.array(v, dtype=float)) for c, v in acc.items()}
+    F = {c: (np.array(v, dtype="datetime64[D]") if c == "date" else np.array(v, dtype=object) if c in ("sym", "ttype", "band", "sector", "industry") else np.array(v, dtype=float)) for c, v in acc.items()}
     F["_skipped"] = skipped
     F["_candidate_rows"] = int(len(rows))
     return F
@@ -350,6 +356,8 @@ def study_fires(F: dict) -> dict:
     for lo, hi in edges:
         m = head & np.isfinite(F["vol_day_ratio"]) & (F["vol_day_ratio"] >= lo) & (F["vol_day_ratio"] < hi)
         out["volume"]["buckets"][f"{lo}-{hi}"] = {"held_close_day0": _rate(F, F["held0"], m), "held_plus20": _rate(F, F["held20"], m), "ret20_pp": _mean(F, "ret20", m)}
+    out["confirmation"] = study_confirmation(F, head)
+    out["three_way"] = three_way(F, head)
     # Q5 sector
     base_rate = _rate(F, F["held0"], head)
     out["sector"] = {"base_rate": base_rate, "by_sector": []}
@@ -360,8 +368,14 @@ def study_fires(F: dict) -> dict:
             others = head & (F["sector"] != s)
             out["sector"]["by_sector"].append({"sector": s, "held_close_day0": _rate(F, F["held0"], m), "held_plus20": _rate(F, F["held20"], m), "diff_vs_rest": prop_diff(F["held0"], m, others, F["month"], reps=500)})
     out["sector"]["by_sector"].sort(key=lambda r: -(r["held_close_day0"]["n"] or 0))
-    bank = np.array([("bank" in str(s).lower()) for s in F["sector"]])
-    out["sector"]["banks_vs_rest"] = {"bank_sector_labels": sorted({s for s in F["sector"][head & bank].tolist()}), "banks": block(head & bank, "banks (sector label contains 'bank')"),
+    ind = F["industry"] if "industry" in F else F["sector"]
+    bank = np.array([("bank" in str(s).lower()) for s in ind])
+    out["sector"]["by_industry_in_financials"] = []
+    for s_ in sorted({str(x) for x in ind[head & (F["sector"] == "Financials")].tolist() if x}):
+        mm = head & (ind == s_)
+        if mm.sum() >= 10:
+            out["sector"]["by_industry_in_financials"].append({"industry": s_, "n_fires": int(mm.sum()), "held_close_day0": _rate(F, F["held0"], mm), "held_plus20": _rate(F, F["held20"], mm)})
+    out["sector"]["banks_vs_rest"] = {"bank_sector_labels": sorted({str(s) for s in ind[head & bank].tolist()}), "banks": block(head & bank, "banks (sector label contains 'bank')"),
                                       "rest": block(head & ~bank, "everything else"), "diff_hold_day0": prop_diff_halves(F["held0"], head & bank, head & ~bank, F["month"], F["date"]),
                                       "diff_hold_plus20": prop_diff_halves(F["held20"], head & bank, head & ~bank, F["month"], F["date"])}
     # Q6 ATR
@@ -386,6 +400,41 @@ def study_fires(F: dict) -> dict:
         near, far = head & (pd_ <= e[0]), head & (pd_ >= e[1])
         out["pivot_distance_atr"] = {"edges": [_f(x) for x in e], "near": block(near, "pivot close to the report close"), "far": block(far, "pivot far from the report close"),
                                      "hold_day0_diff_near_minus_far": prop_diff_halves(F["held0"], near, far, F["month"], F["date"])}
+    return out
+
+
+def three_way(F, m) -> dict:
+    """The owner's 11 Dec split of fire-session closes: fully reversed (close at or below the trigger), partially reversed (above the trigger but below the +0.25% entry), held (at or above entry)."""
+    fl = np.asarray(m, bool)
+    n = int(fl.sum())
+    held = fl & (F["above_entry0"] == 1.0)
+    full = fl & (F["held0"] == 0.0)
+    part = fl & (F["held0"] == 1.0) & (F["above_entry0"] == 0.0)
+    out = {"n": n, "fully_reversed": wilson(int(full.sum()), n), "partially_reversed": wilson(int(part.sum()), n), "held": wilson(int(held.sum()), n)}
+    fr, hd = (out["fully_reversed"]["p"] or 0.0), (out["held"]["p"] or 0.0)
+    out["rule_1_confirmation_filter_needed"] = bool(fr > 0.30 and hd < 0.40)
+    out["rule_2_fifty_percent_was_misleading"] = bool(fr < 0.10 and hd > 0.60)
+    out["note"] = f"fully reversed {100 * fr:.1f}%, held {100 * hd:.1f}%: rule 1 (fully reversed > 30% AND held < 40%) " + ("MET" if out["rule_1_confirmation_filter_needed"] else "NOT met") + \
+                  "; rule 2 (fully reversed < 10% AND held > 60%) " + ("MET" if out["rule_2_fifty_percent_was_misleading"] else "NOT met")
+    return out
+
+
+def study_confirmation(F, head) -> dict:
+    """What waiting for the fire session's close would have done. Entry = the NEXT session's open (the order is placed after the close), return to the close h sessions after that, market-adjusted
+    from the fire session's close. Each confirmation rule is compared, on the same return definition, with the fires that did NOT pass it (the value of the information), and its absolute mean is
+    set beside the immediate-entry mean (fill at the trigger during the fire session). No stops, no costs; the fire session's own move is forgone by design."""
+    rules = {"close_above_trigger": head & (F["held0"] == 1.0), "close_above_entry_0.25pct": head & (F["above_entry0"] == 1.0),
+             "close_above_entry_and_day_volume_1.5x": head & (F["above_entry0"] == 1.0) & (F["vol_day_ratio"] >= 1.5)}
+    out = {"immediate_entry": {"n_fires": int(head.sum()), "ret20_pp": _mean(F, "ret20", head), "ret20_R": _r_mean(F, "ret20", head), "ret5_pp": _mean(F, "ret5", head)},
+           "all_fires_next_open_entry": {"ret20_pp": _mean(F, "conf_ret20", head), "ret20_R": _r_mean(F, "conf_ret20", head), "ret5_pp": _mean(F, "conf_ret5", head)}, "rules": {}}
+    for name, m in rules.items():
+        rest = head & ~m
+        r = {"n_pass": int(m.sum()), "share_of_fires": _f(m.sum() / max(int(head.sum()), 1), 3), "ret20_pp": _mean(F, "conf_ret20", m), "ret20_R": _r_mean(F, "conf_ret20", m), "ret5_pp": _mean(F, "conf_ret5", m),
+             "open_gap_vs_trigger_pct": _mean(F, "conf_open_vs_pivot_pct", m), "still_above_trigger_plus20": _rate(F, F["held20"], m)}
+        r["vs_not_passed_pp"] = AS.halves(F["conf_ret20"], m, rest, F["atr"], F["month"], F["date"])
+        r["vs_not_passed_R"] = AS.halves(to_r(F["conf_ret20"], F["atr"]), m, rest, F["atr"], F["month"], F["date"])
+        r["vs_immediate_entry_all_pp"] = {"immediate_mean": out["immediate_entry"]["ret20_pp"]["mean"], "confirmed_mean": r["ret20_pp"]["mean"]}
+        out["rules"][name] = r
     return out
 
 
@@ -469,6 +518,10 @@ def render(d: dict) -> str:
     L.append(f"absolute 20-session means: {(a.get('absolute') or {})}")
     f = d.get("fires") or {}
     L += ["", "=== STUDY B: PIVOT FIRES ===", f"counts: {f.get('counts')}"]
+    tw = f.get("three_way") or {}
+    if tw:
+        L += ["-- OWNER'S THREE-WAY SPLIT of the fire-session close (headline population)", f"   fully reversed (close at or below the trigger): {_p(tw['fully_reversed'])}",
+              f"   partially reversed (above the trigger, below the +0.25% entry): {_p(tw['partially_reversed'])}", f"   held (at or above the +0.25% entry): {_p(tw['held'])}", f"   {tw['note']}"]
     L += _blk(f["headline"]) if f.get("headline") else []
     L += _blk(f["all_fires"]) if f.get("all_fires") else []
     L += _blk(f["exhaustion_failed"]) if f.get("exhaustion_failed") else []
@@ -499,6 +552,16 @@ def render(d: dict) -> str:
     if br:
         L += [f"   bank labels matched: {br['bank_sector_labels']}"] + _blk(br["banks"]) + _blk(br["rest"]) + [f"   banks minus rest, hold at close: {_dph(br['diff_hold_day0'])}",
                                                                                                            f"   banks minus rest, hold at +20: {_dph(br['diff_hold_plus20'])}"]
+    for r in s.get("by_industry_in_financials", []):
+        L.append(f"   Financials / {r['industry'][:30]:30} n {r['n_fires']}: held at close {_p(r['held_close_day0'])} | +20 {_p(r['held_plus20'])}")
+    cf = f.get("confirmation") or {}
+    if cf:
+        L += ["-- CONFIRMATION (wait for the fire session's close, enter the next open; return to +20 after that, market-adjusted from the fire close)",
+              f"   immediate entry (fill at the trigger during the fire session): n {cf['immediate_entry']['n_fires']} +20 {cf['immediate_entry']['ret20_pp']} R {cf['immediate_entry']['ret20_R']}",
+              f"   every fire entered at the next open regardless: +20 {cf['all_fires_next_open_entry']['ret20_pp']} R {cf['all_fires_next_open_entry']['ret20_R']}"]
+        for name, r in cf.get("rules", {}).items():
+            L += [f"   rule {name}: passes {r['n_pass']} ({100 * (r['share_of_fires'] or 0):.0f}% of fires) | +20 {r['ret20_pp']} R {r['ret20_R']} | +5 {r['ret5_pp']} | next-open gap vs trigger {r['open_gap_vs_trigger_pct']}",
+                  f"      passed minus not-passed, +20 pp: {_cl(r['vs_not_passed_pp'])}", f"      passed minus not-passed, +20 R : {_cl(r['vs_not_passed_R'])}"]
     at = f.get("atr") or {}
     L += ["-- Q6 ATR", f"   quintile edges (ATR%): {at.get('quintile_edges_atr_pct')}"]
     for k, r in (at.get("by_quintile") or {}).items():

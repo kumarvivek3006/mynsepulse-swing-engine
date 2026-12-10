@@ -91,6 +91,10 @@ check("market-adjusted return runs from the fill to the close h sessions later; 
 mk_up = 100.0 * (1.01 ** np.arange(len(o)))
 ru = FU.fire_row(b, mk_up, 0, 101.0)
 check("index leg runs from the close before the fire session to the exit close", abs(ru["ret5"] - (100 * (cc[6] / 101.0 - 1) - 100 * (mk_up[6] / mk_up[0] - 1))) < 1e-9, str(ru))
+rc = FU.fire_row(b, mk, 0, 101.0)
+check("confirmation entry: next session's open (103) to the close 5 sessions after it (cc[7]=108), flat index", abs(rc["conf_ret5"] - 100 * (cc[7] / o[2] - 1)) < 1e-9 and abs(rc["conf_open_vs_pivot_pct"] - 100 * (o[2] / 101.0 - 1)) < 1e-9, str(rc))
+ruc = FU.fire_row(b, mk_up, 0, 101.0)
+check("confirmation entry index leg runs from the fire session's close to the exit close", abs(ruc["conf_ret5"] - (100 * (cc[7] / o[2] - 1) - 100 * (mk_up[7] / mk_up[1] - 1))) < 1e-9, str(ruc))
 check("no next session: None; non-positive trigger: None", FU.fire_row(Bars([100], [101], [100]), np.array([100.0]), 0, 101.0) is None and FU.fire_row(b, mk, 0, 0.0) is None)
 short = FU.fire_row(Bars(o[:4], hh[:4], cc[:4]), mk[:4], 0, 101.0)
 check("a horizon beyond the data has no +20 outcome (NaN), the fire itself is still counted", short["fired"] and np.isnan(short["held20"]) and np.isnan(short["ret20"]))
@@ -180,8 +184,10 @@ F = {"sym": np.array(["X"] * m, dtype=object), "date": dt2, "month": mo2.astype(
      "band": np.array(["70-90"] * m, dtype=object), "rng": rng.uniform(30, 100, m), "pivot_dist_pct": rng.uniform(0.5, 6, m), "pivot_dist_atr": rng.uniform(0.2, 3, m), "exh_pass": np.ones(m),
      "sector": sector, "pre_vol_ratio": rng.uniform(0.4, 1.3, m), "fired": fired.astype(float), "gap": np.where(fired, gap.astype(float), 0.0)}
 fl = fired
-for k in ("held0", "above_entry0", "failed_between", "failed_below_prior", "close_pct_vs_pivot", "vol_day_ratio", "ret0", "held5", "held20", "ret5", "ret20"):
+for k in ("held0", "above_entry0", "failed_between", "failed_below_prior", "close_pct_vs_pivot", "vol_day_ratio", "ret0", "held5", "held20", "ret5", "ret20", "conf_ret5", "conf_ret20", "conf_open_vs_pivot_pct"):
     F[k] = np.full(m, np.nan)
+F["industry"] = np.where(sector == "Banks", "Private Sector Bank", np.where(rng.random(m) < 0.5, "Software", "Hardware")).astype(object)
+F["sector"] = np.where(sector == "Banks", "Financials", sector).astype(object)
 F["held0"] = np.where(fl, held0, np.nan)
 F["above_entry0"] = np.where(fl, held0 * (rng.random(m) < 0.8), np.nan)
 F["failed_between"] = np.where(fl & (held0 == 0), (rng.random(m) < 0.6).astype(float), np.nan)
@@ -191,6 +197,9 @@ F["held5"] = np.where(fl, np.where(held0 == 1, (rng.random(m) < 0.8).astype(floa
 F["held20"] = np.where(fl, np.where(held0 == 1, (rng.random(m) < 0.7).astype(float), (rng.random(m) < 0.3).astype(float)), np.nan)
 F["ret20"] = np.where(fl, rng.standard_normal(m) + 1.0 * held0, np.nan)
 F["ret0"], F["ret5"] = F["ret20"] * 0.3, F["ret20"] * 0.6
+F["conf_ret20"] = np.where(fl, rng.standard_normal(m) + 1.2 * held0 + 0.5 * (volr >= 1.5), np.nan)       # planted: waiting for a held close pays; so does a volume-confirmed one
+F["conf_ret5"] = F["conf_ret20"] * 0.5
+F["conf_open_vs_pivot_pct"] = np.where(fl, rng.uniform(-0.5, 1.5, m), np.nan)
 F["_skipped"], F["_candidate_rows"] = {"no_trigger_price": 0, "no_bar": 0}, m
 sf = FU.study_fires(F)
 hb = sf["headline"]
@@ -204,8 +213,17 @@ check("volume scan picks a threshold near 1.5 on train and the test half confirm
 pre = sf["volume"]["pre_fire_dryup"]["verdict"]
 check("pre-fire dry-up has no planted effect: the test half does not confirm any threshold", not pre.get("test_confirms"), str(pre))
 bk = sf["sector"]["banks_vs_rest"]
-check("banks are found by label and their hold rate is lower than the rest by about 0.15, interval below zero", bk["bank_sector_labels"] == ["Banks"] and bk["diff_hold_day0"]["all"]["delta"] < -0.08 and bk["diff_hold_day0"]["all"]["ci95"][1] < 0, str(bk["diff_hold_day0"]["all"]))
+check("banks are found by INDUSTRY label (the sector label is 'Financials') and their hold rate is lower than the rest by about 0.15, interval below zero", bk["bank_sector_labels"] == ["Private Sector Bank"] and bk["diff_hold_day0"]["all"]["delta"] < -0.08 and bk["diff_hold_day0"]["all"]["ci95"][1] < 0, str(bk["diff_hold_day0"]["all"]))
 check("ATR has no planted effect: the low-minus-high tercile interval contains zero", sf["atr"]["low_vs_high_tercile"]["hold_day0_diff_low_minus_high"]["all"]["ci95"][0] < 0 < sf["atr"]["low_vs_high_tercile"]["hold_day0_diff_low_minus_high"]["all"]["ci95"][1])
+tw = sf["three_way"]
+check("three-way split: the three shares add to 100% and match the headline counts", abs(tw["fully_reversed"]["p"] + tw["partially_reversed"]["p"] + tw["held"]["p"] - 1.0) < 2e-3 and tw["n"] == hb["n_fires"], str(tw))
+check("owner's rules: fully reversed > 30% and held < 40% flags the confirmation filter; < 10% and > 60% flags the 50% figure as misleading", FU.three_way({**F, "held0": np.where(fl, (rng.random(m) < 0.3).astype(float), np.nan), "above_entry0": np.where(fl, 0.0, np.nan)}, fl)["rule_1_confirmation_filter_needed"] is True
+      and FU.three_way({**F, "held0": np.where(fl, 1.0, np.nan), "above_entry0": np.where(fl, 1.0, np.nan)}, fl)["rule_2_fifty_percent_was_misleading"] is True and FU.three_way({**F, "held0": np.where(fl, 1.0, np.nan), "above_entry0": np.where(fl, 1.0, np.nan)}, fl)["rule_1_confirmation_filter_needed"] is False)
+cfm = sf["confirmation"]
+check("confirmation: a held close passes about half the fires and beats the not-passed group by the planted +1.2 pp at 20 sessions, both halves positive",
+      0.3 < cfm["rules"]["close_above_trigger"]["share_of_fires"] < 0.7 and abs(cfm["rules"]["close_above_trigger"]["vs_not_passed_pp"]["all"]["matched_delta"] - 1.2) < 0.35
+      and cfm["rules"]["close_above_trigger"]["vs_not_passed_pp"]["train"]["matched_delta"] > 0.5 and cfm["rules"]["close_above_trigger"]["vs_not_passed_pp"]["test"]["matched_delta"] > 0.5, str(cfm["rules"]["close_above_trigger"]["vs_not_passed_pp"]["all"]))
+check("confirmation: all three rules present, with the immediate-entry mean beside them", set(cfm["rules"]) == {"close_above_trigger", "close_above_entry_0.25pct", "close_above_entry_and_day_volume_1.5x"} and cfm["immediate_entry"]["ret20_pp"]["n"] > 0)
 check("five ATR quintiles with counts that add up to the headline fires", sum(v["n"] for v in sf["atr"]["by_quintile"].values()) == hb["n_fires"] and len(sf["atr"]["by_quintile"]) == 5)
 check("failed fires split into between / below the report-day close and the split sums to 100%", abs(hb["failed_close_day0"]["between_prior_close_and_trigger"]["p"] + hb["failed_close_day0"]["below_prior_close"]["p"] - 1.0) < 1e-3)
 F2 = dict(F)
