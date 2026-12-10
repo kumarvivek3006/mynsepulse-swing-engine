@@ -1,0 +1,210 @@
+"""
+Tests for the status forward-returns study (surge_status_study.py). Synthetic only.   python test_surge_status_study.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import e2_backtest as BT
+import e2_synthmarket as SM
+import surge_arming as AR
+import surge_data as SD
+import surge_status_study as ST
+
+PASS = FAIL = 0
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"  ok    {name}")
+    else:
+        FAIL += 1
+        print(f"  FAIL  {name}  {detail}")
+
+
+class Bars:
+    def __init__(self, o, h, l, c):
+        self.o, self.h, self.l, self.c = (np.array(x, float) for x in (o, h, l, c))
+        self.n = len(o)
+
+
+rng = np.random.default_rng(5)
+
+
+def flat(n, px=100.0):
+    return Bars([px] * n, [px + 0.5] * n, [px - 0.5] * n, [px] * n)
+
+
+print("simulate: hand-built trades (fill 100, stop 95, so R = 5)")
+b = flat(30)
+r = ST.simulate(b, 2, 100.0, 95.0, 20)
+check("nothing happens: held to the time exit, R = (close - fill) / 5 = 0, no target touched, not stopped", r["R"] == 0.0 and r["r1"] == r["r2"] == r["r3"] == 0.0 and r["stopped"] == 0.0, str(r))
+check("MAE is the lowest low (99.5) against the fill: -0.5%, -0.1R; stop distance 5%", abs(r["mae_pct"] + 0.5) < 1e-9 and abs(r["mae_R"] + 0.1) < 1e-9 and abs(r["unit_pct"] - 5.0) < 1e-9, str(r))
+b = flat(30)
+b.h[4], b.h[6], b.h[9] = 106.0, 111.0, 116.0
+b.c[21] = 112.0                                              # last session of a trade entered in session 2 with h = 20 is 21
+r = ST.simulate(b, 2, 100.0, 95.0, 20)
+check("highs of 106 / 111 / 116 touch +1R, +2R, +3R in order; exit at the close 112 = +2.4R", r["r1"] == r["r2"] == r["r3"] == 1.0 and abs(r["R"] - 2.4) < 1e-9, str(r))
+b = flat(30)
+b.l[5] = 94.0
+r = ST.simulate(b, 2, 100.0, 95.0, 20)
+check("a low of 94 on session 5 stops the trade at the stop price: R = -1, stopped", r["stopped"] == 1.0 and abs(r["R"] + 1.0) < 1e-9, str(r))
+check("MAE of a stopped trade runs to the stop bar: -6% and -1.2R", abs(r["mae_pct"] + 6.0) < 1e-9 and abs(r["mae_R"] + 1.2) < 1e-9, str(r))
+b = flat(30)
+b.h[4], b.l[4] = 106.0, 94.0
+r = ST.simulate(b, 2, 100.0, 95.0, 20)
+check("a bar that touches both the stop and +1R: the STOP wins (r1 = 0, stopped)", r["stopped"] == 1.0 and r["r1"] == 0.0, str(r))
+b = flat(30)
+b.h[3], b.l[5] = 106.0, 94.0
+r = ST.simulate(b, 2, 100.0, 95.0, 20)
+check("+1R touched on an earlier bar than the stop: r1 = 1 and the trade still ends at the stop", r["r1"] == 1.0 and r["stopped"] == 1.0 and abs(r["R"] + 1.0) < 1e-9, str(r))
+b = flat(30)
+b.o[6], b.h[6], b.l[6], b.c[6] = 90.0, 91.0, 89.0, 90.0
+r = ST.simulate(b, 2, 100.0, 95.0, 20)
+check("a gap down through the stop exits at the open (90): R = -2", abs(r["R"] + 2.0) < 1e-9 and r["stopped"] == 1.0, str(r))
+b = flat(30)
+b.l[2] = 94.0
+r = ST.simulate(b, 2, 100.0, 95.0, 20)
+check("a stop touched on the entry session itself counts (conservative): R = -1", r["stopped"] == 1.0 and abs(r["R"] + 1.0) < 1e-9, str(r))
+check("window past the data: None; stop not below the fill: None; NaN stop: None", ST.simulate(flat(15), 2, 100.0, 95.0, 20) is None and ST.simulate(flat(30), 2, 100.0, 100.0, 20) is None
+      and ST.simulate(flat(30), 2, 100.0, float("nan"), 20) is None)
+
+print("simulate against an independent bar-by-bar reference, 400 random trades")
+def ref(b, k0, fill, stop, h):
+    unit, last = fill - stop, k0 + h - 1
+    touched = {1: None, 2: None, 3: None}
+    mae, exit_px, stopped, end = fill, None, 0.0, last
+    for k in range(k0, last + 1):
+        mae = min(mae, b.l[k])
+        hit_stop = b.l[k] <= stop
+        for n in (1, 2, 3):
+            if touched[n] is None and b.h[k] >= fill + n * unit and not hit_stop:
+                touched[n] = k
+        if hit_stop:
+            exit_px, stopped, end = (stop if k == k0 else min(b.o[k], stop)), 1.0, k
+            break
+    if exit_px is None:
+        exit_px = b.c[last]
+    return {"R": (exit_px - fill) / unit, "stopped": stopped, "r1": float(touched[1] is not None), "r2": float(touched[2] is not None), "r3": float(touched[3] is not None), "mae_R": (mae - fill) / unit}
+bad = 0
+for _ in range(400):
+    n = 60
+    c = 100 * np.exp(np.cumsum(rng.normal(0.0004, 0.02, n)))
+    o = np.concatenate([[100.0], c[:-1]]) * (1 + rng.normal(0, 0.004, n))
+    hh = np.maximum(o, c) * (1 + np.abs(rng.normal(0, 0.008, n)))
+    ll = np.minimum(o, c) * (1 - np.abs(rng.normal(0, 0.008, n)))
+    bb = Bars(o, hh, ll, c)
+    k0 = int(rng.integers(5, 30))
+    fill = float(o[k0])
+    stop = fill * (1 - rng.uniform(0.02, 0.1))
+    a, rf = ST.simulate(bb, k0, fill, stop, 20), ref(bb, k0, fill, stop, 20)
+    if a is None or any(abs(a[k] - rf[k]) > 1e-9 for k in rf):
+        bad += 1
+check("vectorised simulation equals the bar-by-bar reference on every trial (R, stopped, +1/2/3R, MAE)", bad == 0, f"{bad} mismatches")
+
+print("fill_order and forward_signal")
+b = Bars([100, 100, 100, 100, 100, 100], [101, 101, 103, 101, 101, 101], [99] * 6, [100] * 6)
+check("buy-stop 102 fills on the first session whose high reaches it, at the stop price", ST.fill_order(b, 0, 102.0, 5) == (2, 102.0))
+b2 = Bars([100, 100, 105, 100], [101, 101, 106, 101], [99, 99, 104, 99], [100, 100, 105, 100])
+check("a gap above the stop fills at the open", ST.fill_order(b2, 0, 102.0, 5) == (2, 105.0))
+check("never reached inside the expiry: (None, None); expiry limits the search; NaN or zero price: (None, None)", ST.fill_order(b, 0, 102.0, 1) == (None, None) and ST.fill_order(b, 0, 150.0, 5) == (None, None)
+      and ST.fill_order(b, 0, float("nan")) == (None, None) and ST.fill_order(b, 0, 0.0) == (None, None))
+n = 40
+c = np.linspace(100, 140, n)
+b = Bars(c - 0.2, c + 1, c - 1, c)
+mk = np.linspace(1000, 1100, n)
+fw, mae = ST.forward_signal(b, mk, 5, 20)
+exp_fw = 100 * (b.c[25] / b.o[6] - 1) - 100 * (mk[25] / mk[5] - 1)
+check("forward return = next open -> close of j+20 minus the index from the close of j to j+20", abs(fw - exp_fw) < 1e-9, f"{fw} {exp_fw}")
+check("MAE = lowest low of j+1..j+20 against the next open", abs(mae - 100 * (b.l[6:26].min() / b.o[6] - 1)) < 1e-9)
+check("incomplete window: NaN", np.isnan(ST.forward_signal(b, mk, 30, 20)[0]))
+
+print("statistics")
+N = 6000
+month = np.repeat(np.arange(60), 100)
+date = (month * 30).astype("timedelta64[D]") + np.datetime64("2023-01-01")
+y = rng.normal(0.5, 1.0, N)
+m = ST.mean_ci(y, month)
+check("mean_ci: mean near 0.5, interval brackets it and is narrow", abs(m["mean"] - 0.5) < 0.05 and m["ci95"][0] < 0.5 < m["ci95"][1] and m["ci95"][1] - m["ci95"][0] < 0.2, str(m))
+check("mean_ci: under 5 finite rows gives no estimate; NaNs are skipped", ST.mean_ci([1, 2, np.nan], [1, 1, 1])["mean"] is None and ST.mean_ci(np.where(np.arange(N) < 3000, np.nan, y), month)["n"] == 3000)
+A = {"month": month, "date": date, "atr": np.full(N, 2.0)}
+win = rng.random(N) < 0.40
+R = np.where(win, 2.5, -1.0)
+for p in ("m", "c", "l"):
+    A[f"{p}_R"] = R.copy()
+    A[f"{p}_r1"], A[f"{p}_r2"], A[f"{p}_r3"] = np.where(win, 1.0, 0.0), np.where(win, 1.0, 0.0), np.where(win & (rng.random(N) < 0.5), 1.0, 0.0)
+    A[f"{p}_stopped"] = np.where(win, 0.0, 1.0)
+    A[f"{p}_mae_R"], A[f"{p}_mae_pct"], A[f"{p}_unit_pct"] = np.where(win, -0.3, -1.0), np.where(win, -1.0, -4.0), np.full(N, 4.0)
+mid = np.sort(date)[N // 2]
+rb = ST.r_block(A, "m", np.ones(N, bool), mid)
+check("40% winners at +2.5R and 60% losers at -1R: payoff 2.5, expectancy +0.4R (the owner's point: a 40% hit rate pays when winners are 2.5R)", abs(rb["payoff"] - 2.5) < 1e-9 and abs(rb["expectancy_R"]["mean"] - 0.4) < 0.04, str(rb["payoff"]) + str(rb["expectancy_R"]))
+check("win rate about 40%; break-even win rate = 1 / (1 + payoff) = 0.286; +2R rate about the win rate; stopped about 60%", abs(rb["win_rate"]["p"] - 0.4) < 0.03 and abs(rb["breakeven_win_rate"] - 0.286) < 0.001
+      and abs(rb["reach_2R"]["p"] - rb["win_rate"]["p"]) < 1e-9 and abs(rb["stopped"]["p"] - 0.6) < 0.03, str(rb["breakeven_win_rate"]))
+check("+3R share is about half of the +2R share; MAE means as planted", 0.4 < rb["reach_3R"]["p"] / rb["reach_2R"]["p"] < 0.6 and abs(rb["mae_R"]["median"] + 1.0) < 1e-9)
+check("fewer than 5 trades: no payoff, no expectancy", ST.r_block(A, "m", np.arange(N) < 3, mid)["payoff"] is None)
+grp = rng.random(N) < 0.3
+A["m_R"] = np.where(grp, rng.normal(0.5, 1.0, N), rng.normal(0.0, 1.0, N))
+A["c_R"] = np.where(grp, rng.normal(0.0, 1.0, N), rng.normal(0.0, 1.0, N))
+d = ST.delta_R(A, "m", grp, "c", ~grp)
+check("delta_R recovers a planted +0.5R and its interval excludes zero, both halves positive", abs(d["all"]["delta"] - 0.5) < 0.1 and d["all"]["ci95"][0] > 0 and d["train"]["delta"] > 0 and d["test"]["delta"] > 0, str(d["all"]))
+hm = ST.half_means(y, np.ones(N, bool), month, date, mid)
+check("half_means: train and test means both near 0.5", abs(hm["train"]["mean"] - 0.5) < 0.1 and abs(hm["test"]["mean"] - 0.5) < 0.1)
+
+print("verdict: the owner's three cases")
+def fake(delta, ci, tr, te, payoff, exp):
+    return {"all": {"matched_delta": delta, "ci95": ci}, "train": {"matched_delta": tr}, "test": {"matched_delta": te}}, {"as_traded": {"payoff": payoff, "expectancy_R": {"mean": exp}}}
+ks = ("READY", "LATE", "WATCHING", "WATCHLIST", "FUNNEL", "BROKEN_OUT", "UNBROKEN")
+cases = {"READY": fake(1.8, [0.6, 3.0], 1.5, 2.0, 2.4, 0.3), "LATE": fake(0.1, [-0.9, 1.1], 0.3, -0.1, 1.1, 0.0), "WATCHING": fake(-1.5, [-2.5, -0.5], -1.0, -2.0, 1.0, -0.2),
+         "WATCHLIST": fake(0.8, [0.2, 1.4], 0.5, 1.1, 2.5, 0.1), "FUNNEL": fake(1.4, [-0.2, 3.0], 1.0, 1.8, 2.3, 0.2), "BROKEN_OUT": fake(None, None, None, None, None, None), "UNBROKEN": fake(0.2, [-1, 1], 0.1, 0.3, 1.0, 0.0)}
+fwd = {"buckets": {k: {"vs_universe": cases[k][0]} for k in ks}}
+trd = {"buckets": {k: cases[k][1] for k in ks}}
+v = ST.verdict(fwd, trd)
+check("delta above 1 pp and payoff above 2: meets the owner's edge rule", v["READY"]["meets_owner_rule"] is True and "meets" in v["READY"]["reading"])
+check("interval includes zero: indistinguishable from the control (the 'noise' case)", v["LATE"]["meets_owner_rule"] is False and "indistinguishable" in v["LATE"]["reading"])
+check("interval below zero: below the control", "below the control" in v["WATCHING"]["reading"])
+check("positive with the interval excluding zero but under 1 pp: above the control, below the rule", "above the control" in v["WATCHLIST"]["reading"] and v["WATCHLIST"]["meets_owner_rule"] is False and v["WATCHLIST"]["interval_excludes_zero"])
+check("delta above 1 pp with payoff 2.3 but an interval including zero is NOT labelled edge by interval, only by the literal rule", v["FUNNEL"]["meets_owner_rule"] is True and v["FUNNEL"]["interval_excludes_zero"] is False)
+check("no estimate is reported as such", v["BROKEN_OUT"]["reading"] == "no estimate")
+check("both-halves flag follows the train / test sign", v["READY"]["both_halves_positive"] is True and v["LATE"]["both_halves_positive"] is False)
+
+print("end to end on a synthetic market")
+data = SM.make_market(n_stocks=60, n_days=760, seed=33)
+Pn = BT.build_panels(data)
+ctx = SD.SurgeCtx(panels=Pn, data=data)
+out = {}
+ST.compute(ctx, out, step=3)
+check("compute returns the rows, counts, forward, trades, gate and verdict blocks", set(out) >= {"rows", "counts", "forward", "trades", "gate", "verdict", "split_date", "span"} and out["rows"] > 2000, str({k: out[k] for k in ("rows", "step")}))
+cn = out["counts"]
+check("bucket counts add up to the surfaced Stage 2 rows (every one is exactly one bucket)", sum(cn[k] for k in ST.BUCKETS) == cn["surfaced_stage2"], str(cn))
+check("FUNNEL = every bucket but EXCLUDED; BROKEN_OUT = READY + LATE; UNBROKEN = WATCHING + WATCHLIST + ARMED", cn["FUNNEL"] == cn["surfaced_stage2"] - cn["EXCLUDED"] and cn["BROKEN_OUT"] == cn["READY"] + cn["LATE"]
+      and cn["UNBROKEN"] == cn["WATCHING"] + cn["WATCHLIST"] + cn["ARMED"], str(cn))
+check("the universe control has every row; Stage 2 is a subset", out["forward"]["controls"]["UNIVERSE"]["rows"] == out["rows"] and out["forward"]["controls"]["STAGE2"]["rows"] == cn["stage2"] <= out["rows"])
+check("a bucket with rows has a forward return block, halves and a comparison with both controls", all(k in out["forward"]["buckets"]["WATCHLIST"] for k in ("fwd20", "halves", "vs_universe", "vs_stage2", "mae_pct")) or cn["WATCHLIST"] == 0)
+check("each bucket has as-traded, next-open and live-card trade blocks, a fill rate and the control comparison", all(k in out["trades"]["buckets"]["WATCHING"] for k in ("as_traded", "next_open", "live_card", "fill_rate", "live_card_rows", "vs_control_R_as_traded")))
+check("the gate block covers the five live states", set(out["gate"]) == {"READY", "LATE", "ARMED", "WATCHING", "WATCHLIST"})
+A = ST.collect(ctx, step=3)
+rd = (A["bucket"] == "READY") & np.isfinite(A["m_R"])
+check("READY trades are next-open trades: as-traded R equals next-open R on every READY row", rd.sum() == 0 or np.allclose(A["m_R"][rd], A["c_R"][rd]))
+ub = np.isin(A["bucket"], ["WATCHING", "WATCHLIST", "ARMED"])
+fl = np.asarray(A["filled"], float)
+check("an un-broken name has a trade only when its order filled", np.all(~np.isfinite(A["m_R"][ub & (fl == 0.0)])))
+check("rows outside Stage 2 or not surfaced have no bucket and no as-traded or live trade", np.all(A["bucket"][(A["stage"] != 2) | (A["surf"] == 0.0)] == "") and not np.isfinite(A["m_R"][A["bucket"] == ""]).any()
+      and not np.isfinite(A["l_R"][A["bucket"] == ""]).any())
+check("every simulated trade has R finite and a stop below the fill (stop distance above zero)", np.all(np.isfinite(A["c_unit_pct"][np.isfinite(A["c_R"])])) and np.all(A["c_unit_pct"][np.isfinite(A["c_R"])] > 0))
+check("live-card rows over the risk cap or without levels have no live trade", np.all(~np.isfinite(A["l_R"][np.isin(A["l_status"], ["risk_cap", "no_levels"])])))
+txt = ST.render({**out, "state": "done", "generated_at": "x", "runtime_sec": 1})
+check("render prints the owner's table columns, the control lines, the rule, R-multiples, the live-card panel, the gate and the caveats", all(s in txt for s in (
+    "Fwd Ret (20d)", "Both halves", "R-Mult", "+2R rate", "Max DD", "CONTROL any", "THE OWNER'S RULE", "R-MULTIPLES", "LIVE CARD LEVELS", "THE EXHAUSTION GATE", "CAVEATS", "Nothing is changed")), txt[:300])
+json.dumps(out, default=str)
+check("result serialises to JSON", True)
+check("study changed no arming threshold", (AR.PROX_PCT, AR.ATR_PCTL_MAX, AR.VOL_DRY) == (3.0, 30.0, 0.7) or os.environ.get("SURGE_ARM_VOL_DRY") is not None)
+
+print(f"\n{PASS} passed, {FAIL} failed")
+sys.exit(1 if FAIL else 0)
