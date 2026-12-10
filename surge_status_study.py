@@ -32,6 +32,14 @@ PANEL B — what a trade would have done, with a stop (R-multiples), on daily ba
   numbers   R per trade, win rate, average win / average loss in R (the owner's "R-multiple" = payoff ratio), expectancy (mean R), share that touched +1R / +2R / +3R before the stop,
             share stopped out, MAE in R and in %.
 
+STUDY 1 (owner's order of 11 Dec 03:09 IST) — THE CONVICTION TIER: every number above is also produced for the rows the Trade Desk would actually surface. The live funnel is run per day for the near horizon
+(surge_report.LAYER_FNS through surge_core.run_funnel, conviction coverage >= MIN_COVERAGE, Stage 2), tiers are assigned exactly as the report assigns them (surge_core.assign_tiers over that day's pool: top 10% A,
+next 20% B, next 20% C, the rest not surfaced), and the populations are ALL (no tier), TOP50 (tiers A, B, C = what the Trade Desk shows) and TIER_A (top 10%). Two extra controls say whether status adds anything to the
+tier: POOL (every row that passed the funnel) and POOL_TOP50 (every tiered row, any status, next-open entry). The owner's rule here: TOP50 status rows beat the control by more than +0.20R in E[R] -> the funnel works.
+STUDY 2 — STOP-WIDTH SENSITIVITY on the same rows: A = 1.5 ATR stop, 20-session exit (as above); B = 2.5 ATR stop, 20-session exit; C = 2.5 ATR stop with a trailing 20-day EMA exit: the first session AFTER the entry
+session whose close is below its 20EMA exits at the next open, the initial stop stays live (stop wins a same-bar conflict), maximum hold 40 sessions (Layer 13's near-horizon time stop). R is each variant's own
+(fill - its stop), so E[R] is not comparable across variants; the mean % return per trade is also printed, and every variant is compared with a control on the SAME variant.
+
 Caveats, printed every time: the universe is today's constituents (survivorship); consecutive days of the same stock are one trade seen many times (windows overlap: rows are NOT independent trades; the
 month-block bootstrap widens the intervals for that but the effective sample is far smaller than the row count); no costs, no slippage, no gaps beyond what the daily bar shows; about 2.3 years of signal days
 after the 260-bar warm-up and one regime period; the conviction tier is not applied; daily bars hide the intraday order of stop and target; the live-levels panel uses today's Layer 13 design values,
@@ -49,6 +57,7 @@ import numpy as np
 
 import surge_arming as AR
 import surge_arming_study as AS
+import surge_core as S
 import surge_followup_study as FU
 
 log = logging.getLogger("surge.statusstudy")
@@ -65,8 +74,13 @@ BUCKETS = ("READY", "LATE", "ARMED", "WATCHING", "WATCHLIST", "EXCLUDED")
 COMBOS = ("FUNNEL", "BROKEN_OUT", "UNBROKEN")
 STATE_TO_BUCKET = {"fresh": "READY", "late": "LATE", "armed": "ARMED", "watching": "WATCHING", "watchlist": "WATCHLIST"}
 EDGE_PP = 1.0                                       # owner: READY must beat the control by more than 1%
+EDGE_R = 0.20                                       # owner, 11 Dec 02:55 / 03:09 IST: E[R] minus the control's E[R] above +0.20R with both halves positive = edge
 EDGE_PAYOFF = 2.0                                   # ... with an R-multiple (avg win / avg loss) above 2
-RES_KEYS = ("R", "ret_pct", "stopped", "r1", "r2", "r3", "mae_R", "mae_pct", "unit_pct")
+RES_KEYS = ("R", "ret_pct", "stopped", "r1", "r2", "r3", "mae_R", "mae_pct", "unit_pct", "hold")
+TRAIL_MAX_HOLD = int(os.environ.get("SURGE_STSTUDY_TRAIL_HOLD", "40"))
+# (name, column suffix, stop width in ATR, trailing 20EMA exit)
+VARIANTS = (("A", "", 1.5, False), ("B", "B", 2.5, False), ("C", "C", 2.5, True))
+POPULATIONS = ("ALL", "TOP50", "TIER_A")
 _f = AS._f
 nan = float("nan")
 
@@ -91,27 +105,40 @@ def fill_order(b, j: int, trig_px: float, expiry: int = EXPIRY):
     return None, None
 
 
-def simulate(b, k0: int, fill: float, stop: float, h: int = H):
+def simulate(b, k0: int, fill: float, stop: float, h: int = H, ema=None):
     """One trade on daily bars. Entered at `fill` during session k0, stop at `stop`, time exit at the close of session k0 + h - 1. None when the stop is not below the fill or the window is incomplete.
-    Returns R (exit - fill over fill - stop), ret_pct, stopped, r1 / r2 / r3 (touched fill + n R before the stop; the stop wins a same-bar conflict), MAE in R and %, and the stop distance in %."""
+    With `ema` (an array aligned with the bars) the exit is trailing: the first session AFTER the entry session whose close is below its EMA exits at the NEXT open (at that close if it is the last session of
+    the window); h is then the maximum hold; the initial stop stays live and wins a same-bar conflict.
+    Returns R (exit - fill over fill - stop), ret_pct, stopped, r1 / r2 / r3 (touched fill + n R before the exit; the stop wins a same-bar conflict), MAE in R and %, the stop distance in % and the sessions held."""
     last = k0 + h - 1
     if last >= b.n or not (np.isfinite(fill) and np.isfinite(stop)) or not (fill > stop > 0):
         return None
     unit = fill - stop
-    lo, hi, op = b.l[k0:last + 1], b.h[k0:last + 1], b.o[k0:last + 1]
+    lo, hi, op, cl = b.l[k0:last + 1], b.h[k0:last + 1], b.o[k0:last + 1], b.c[k0:last + 1]
     br = np.nonzero(lo <= stop)[0]
     s = int(br[0]) if len(br) else None
-    end = s if s is not None else h - 1
+    t = None
+    if ema is not None:
+        tb = np.nonzero(cl[1:] < np.asarray(ema[k0:last + 1], float)[1:])[0]
+        t = int(tb[0]) + 1 if len(tb) else None
+    if s is not None and (t is None or s <= t):
+        end, kind = s, "stop"
+    elif t is not None:
+        end, kind = t, "trail"
+    else:
+        end, kind = h - 1, "time"
     out = {}
     for n in (1, 2, 3):
-        tb = np.nonzero(hi[:end + 1] >= fill + n * unit)[0]
-        out[f"r{n}"] = 1.0 if (len(tb) and (s is None or int(tb[0]) < s)) else 0.0
-    if s is not None:
+        tb2 = np.nonzero(hi[:end + 1] >= fill + n * unit)[0]
+        out[f"r{n}"] = 1.0 if (len(tb2) and (kind != "stop" or int(tb2[0]) < s)) else 0.0
+    if kind == "stop":
         exit_px, stopped = (stop if s == 0 else min(float(op[s]), stop)), 1.0
+    elif kind == "trail":
+        exit_px, stopped = (float(op[t + 1]) if t + 1 <= h - 1 else float(cl[t])), 0.0
     else:
-        exit_px, stopped = float(b.c[last]), 0.0
+        exit_px, stopped = float(cl[h - 1]), 0.0
     mae_px = float(np.min(lo[:end + 1]))
-    out.update(R=(exit_px - fill) / unit, ret_pct=100.0 * (exit_px / fill - 1.0), stopped=stopped, mae_R=(mae_px - fill) / unit, mae_pct=100.0 * (mae_px / fill - 1.0), unit_pct=100.0 * unit / fill)
+    out.update(R=(exit_px - fill) / unit, ret_pct=100.0 * (exit_px / fill - 1.0), stopped=stopped, mae_R=(mae_px - fill) / unit, mae_pct=100.0 * (mae_px / fill - 1.0), unit_pct=100.0 * unit / fill, hold=float(end + 1))
     return out
 
 
@@ -121,9 +148,13 @@ def _put(row: dict, p: str, res) -> None:
 
 
 # ---------------------------------------------------------------------------------------------- collection
-def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbols=None) -> dict:
-    """One row per (symbol, day) with a valid bar. Columns: the live bucket, the signal-day forward return and MAE, and three trade simulations:
-    c_* next-open entry with the mechanical stop (every row), m_* as traded with the mechanical stop (candidates), l_* as traded with the live Layer 13 card levels and risk cap (candidates)."""
+def _col(prefix: str, suffix: str = "") -> str:
+    return f"{prefix}{suffix}"
+
+
+def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbols=None, funnel: bool = True) -> dict:
+    """One row per (symbol, day) with a valid bar. Columns: the live bucket, the signal-day forward return and MAE, the funnel's conviction (pool / conv, near horizon, as the report scores it) and the trade
+    simulations for each stop variant: c* next-open entry (every row), m* as traded (candidates); l_* is variant A on the live Layer 13 card levels and risk cap (candidates)."""
     import e2_regime as RG
     import surge_exhaustion as EX
     import surge_layers_a as LA
@@ -139,10 +170,12 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbol
     n_sec = np.isfinite(rk_arr).sum(1)
     reg = {i: (RG.label(float(P.regime.iloc[i]["score"]))[0] if i < len(P.regime) and np.isfinite(float(P.regime.iloc[i]["score"])) else None) for i in days}
     syms = [s for s in (symbols or P.close.columns) if ctx.bars(s) is not None]
-    base = ["sym", "date", "month", "atr", "stage", "surf", "state", "bucket", "ttype", "fwd", "mae", "ordered", "filled", "l_status", "l_structural"]
-    cols = base + [f"{p}_{k}" for p in ("c", "m", "l") for k in RES_KEYS]
+    base = ["sym", "date", "month", "atr", "stage", "surf", "state", "bucket", "ttype", "fwd", "mae", "ordered", "filled", "l_status", "l_structural", "pool", "conv"]
+    cols = base + [f"{p}{v[1]}_{k}" for v in VARIANTS for p in ("c", "m") for k in RES_KEYS] + [f"l_{k}" for k in RES_KEYS]
     obj = {"sym", "state", "bucket", "ttype", "l_status"}
     acc = {c: [] for c in cols}
+    chunks = {c: [] for c in cols}                                                       # per-symbol numpy chunks: 87 columns of Python floats for 260k rows would cost most of a gigabyte
+    diag = {"stage_layer_disagrees": 0, "funnel_rows": 0, "funnel_gate_failed": 0, "funnel_thin_coverage": 0, "funnel_stage_not_ok": 0}
     for si, s in enumerate(syms):
         b = ctx.bars(s)
         mk = _market(ctx.data, b)
@@ -158,11 +191,30 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbol
             fwd, mae = forward_signal(b, mk, j)
             o1, atr14 = float(b.o[j + 1]), (float(b.atr14[j]) if np.isfinite(b.atr14[j]) and b.atr14[j] > 0 else nan)
             row = {"sym": s, "date": cal[i], "month": int(str(cal[i])[:4]) * 12 + int(str(cal[i])[5:7]), "atr": float(b.atr_pct[j]), "stage": nan if stage is None else float(stage),
-                   "surf": 1.0 if trig["status"] in ("ready", "watchlist") else 0.0, "state": "", "bucket": "", "ttype": "", "fwd": fwd, "mae": mae, "ordered": nan, "filled": nan, "l_status": "", "l_structural": nan}
-            c_res = simulate(b, j + 1, o1, o1 - STOP_ATR * atr14) if atr14 == atr14 else None
-            _put(row, "c", c_res)
-            _put(row, "m", None)
+                   "surf": 1.0 if trig["status"] in ("ready", "watchlist") else 0.0, "state": "", "bucket": "", "ttype": "", "fwd": fwd, "mae": mae, "ordered": nan, "filled": nan, "l_status": "", "l_structural": nan,
+                   "pool": 0.0, "conv": nan}
+            c_res = {}
+            for name, suf, mult, trail in VARIANTS:
+                c_res[name] = simulate(b, j + 1, o1, o1 - mult * atr14, TRAIL_MAX_HOLD if trail else H, b.ema20 if trail else None) if atr14 == atr14 else None
+                _put(row, f"c{suf}", c_res[name])
+                _put(row, f"m{suf}", None)
             _put(row, "l", None)
+            if stage == 2 and funnel:                                                         # the funnel's own pool: gate passed, coverage, Stage 2 (near horizon)
+                diag["funnel_rows"] += 1
+                res, gate = S.run_funnel(R.LAYER_FNS, ctx, s, i, "near")
+                if gate:
+                    diag["funnel_gate_failed"] += 1
+                else:
+                    score, cov, _m = S.conviction(res, "near", "additive")
+                    st = res["stage"].detail.get("stage")
+                    if st != 2:
+                        diag["stage_layer_disagrees"] += 1
+                    if score is None or cov < S.MIN_COVERAGE:
+                        diag["funnel_thin_coverage"] += 1
+                    elif st not in R.STAGE_OK["near"]:
+                        diag["funnel_stage_not_ok"] += 1
+                    else:
+                        row["pool"], row["conv"] = 1.0, float(score)
             if stage == 2 and trig["status"] in ("ready", "watchlist"):
                 srank = None
                 if sec in rk_col and n_sec[i] >= 3 and np.isfinite(rk_arr[i, rk_col[sec]]):
@@ -191,7 +243,8 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbol
                 if trig["status"] == "ready":
                     row["filled"] = 1.0
                 if k_fill is not None and atr14 == atr14:
-                    _put(row, "m", c_res if trig["status"] == "ready" else simulate(b, k_fill, fill, fill - STOP_ATR * atr14))
+                    for name, suf, mult, trail in VARIANTS:
+                        _put(row, f"m{suf}", c_res[name] if trig["status"] == "ready" else simulate(b, k_fill, fill, fill - mult * atr14, TRAIL_MAX_HOLD if trail else H, b.ema20 if trail else None))
                 try:
                     lv, info = R.levels_for(b, j, entry_ref, "near", trig) if entry_ref == entry_ref else (None, {})
                 except Exception:                                                     # noqa: BLE001
@@ -207,9 +260,33 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, prog=None, symbol
                         _put(row, "l", simulate(b, k_fill, fill, float(lv["stop_price"])))
             for c in cols:
                 acc[c].append(row[c])
+        for c in cols:
+            if acc[c]:
+                chunks[c].append(np.array(acc[c], dtype="datetime64[D]") if c == "date" else np.array(acc[c], dtype=object) if c in obj else np.array(acc[c], dtype=np.float64))
+                acc[c] = []
         if prog and (si + 1) % 50 == 0:
             prog(f"{si + 1}/{len(syms)} symbols")
-    return {c: (np.array(v, dtype="datetime64[D]") if c == "date" else np.array(v, dtype=object) if c in obj else np.array(v, dtype=float)) for c, v in acc.items()}
+    A = {c: (np.concatenate(v) if v else np.array([], dtype="datetime64[D]" if c == "date" else object if c in obj else float)) for c, v in chunks.items()}
+    A["tier"] = assign_row_tiers(A)
+    A["_diag"] = diag
+    return A
+
+
+def assign_row_tiers(A: dict) -> np.ndarray:
+    """The report's tiers, day by day, over the rows that passed the funnel (pool): surge_core.assign_tiers on that day's pool, top 10% A, next 20% B, next 20% C, the rest ''. Rows outside the pool are ''."""
+    tier = np.full(len(A["atr"]), "", dtype=object)
+    pool, conv, date = A["pool"] == 1.0, A["conv"], A["date"]
+    idx = np.flatnonzero(pool)
+    if not len(idx):
+        return tier
+    order = idx[np.argsort(date[idx], kind="stable")]
+    d_sorted = date[order]
+    cuts = np.flatnonzero(d_sorted[1:] != d_sorted[:-1]) + 1
+    for grp in np.split(order, cuts):
+        t = S.assign_tiers({int(k): float(conv[k]) for k in grp})
+        for k, (tr, _m) in t.items():
+            tier[k] = tr or ""
+    return tier
 
 
 # ---------------------------------------------------------------------------------------------- statistics
@@ -263,18 +340,23 @@ def r_block(A: dict, p: str, m, mid) -> dict:
     out.update(win_rate=FU.wilson(int((r > 0).sum()), n), avg_win_R=_f(aw), avg_loss_R=_f(al), payoff=_f(payoff, 3), breakeven_win_rate=(_f(1.0 / (1.0 + payoff), 3) if payoff else None),
                expectancy_R=exp, halves_R=half_means(R, ok, A["month"], A["date"], mid), reach_1R=_wil(A[f"{p}_r1"], ok), reach_2R=_wil(A[f"{p}_r2"], ok), reach_3R=_wil(A[f"{p}_r3"], ok),
                stopped=_wil(A[f"{p}_stopped"], ok), mae_R={"mean": _f(mae_r.mean()), "median": _f(np.median(mae_r)), "p10": _f(np.percentile(mae_r, 10))},
-               mae_pct={"mean": _f(mae_pct.mean()), "median": _f(np.median(mae_pct)), "p10": _f(np.percentile(mae_pct, 10))}, stop_distance_pct_mean=_f(np.asarray(A[f"{p}_unit_pct"], float)[ok].mean()))
+               mae_pct={"mean": _f(mae_pct.mean()), "median": _f(np.median(mae_pct)), "p10": _f(np.percentile(mae_pct, 10))}, stop_distance_pct_mean=_f(np.asarray(A[f"{p}_unit_pct"], float)[ok].mean()),
+               ret_pct_mean=_f(np.asarray(A[f"{p}_ret_pct"], float)[ok].mean()), hold_mean=_f(np.asarray(A[f"{p}_hold"], float)[ok].mean(), 1))
     return out
 
 
-def delta_R(A: dict, pa: str, ma, pb: str, mb) -> dict:
-    """Mean R of bucket rows (simulation pa) minus mean R of control rows (simulation pb), month-block interval, train / test halves."""
-    ya, yb = np.asarray(A[f"{pa}_R"], float), np.asarray(A[f"{pb}_R"], float)
+def delta_key(A: dict, pa: str, ma, pb: str, mb, key: str = "R") -> dict:
+    """Mean of `key` (R or ret_pct) of bucket rows (simulation pa) minus the same of control rows (simulation pb), month-block interval, train / test halves."""
+    ya, yb = np.asarray(A[f"{pa}_{key}"], float), np.asarray(A[f"{pb}_{key}"], float)
     ia, ib = np.where(np.asarray(ma, bool) & np.isfinite(ya))[0], np.where(np.asarray(mb, bool) & np.isfinite(yb))[0]
     y = np.concatenate([ya[ia], yb[ib]])
     a = np.zeros(len(y), bool)
     a[:len(ia)] = True
     return FU.prop_diff_halves(y, a, ~a, np.concatenate([A["month"][ia], A["month"][ib]]), np.concatenate([A["date"][ia], A["date"][ib]]))
+
+
+def delta_R(A: dict, pa: str, ma, pb: str, mb) -> dict:
+    return delta_key(A, pa, ma, pb, mb, "R")
 
 
 def bucket_masks(A: dict) -> dict:
@@ -326,13 +408,29 @@ def study_trades(A: dict, M: dict, mid) -> dict:
     return out
 
 
-def study_gate(A: dict) -> dict:
+def study_variants(A: dict, M: dict, mid, extra_controls: dict | None = None) -> dict:
+    """STUDY 2: the same rows under three stop / exit variants. Each bucket is compared with the control on the SAME variant (every stock at the next open, same stop and exit)."""
+    universe = np.isfinite(A["atr"])
+    out = {"control": {}, "extra_controls": {}, "buckets": {k: {} for k in M}, "definitions": {"A": "1.5 ATR stop, 20-session exit", "B": "2.5 ATR stop, 20-session exit",
+                                                                                              "C": f"2.5 ATR stop, trailing 20EMA exit (first close below the 20EMA after the entry session exits at the next open), max hold {TRAIL_MAX_HOLD}"}}
+    for name, suf, _mult, _tr in VARIANTS:
+        out["control"][name] = r_block(A, f"c{suf}", universe, mid)
+        for cname, cm in (extra_controls or {}).items():
+            out["extra_controls"].setdefault(cname, {})[name] = r_block(A, f"c{suf}", cm, mid)
+        for k, m in M.items():
+            out["buckets"][k][name] = {"as_traded": r_block(A, f"m{suf}", m, mid), "vs_control_R": delta_key(A, f"m{suf}", m, f"c{suf}", universe & ~m, "R"),
+                                       "vs_control_ret_pct": delta_key(A, f"m{suf}", m, f"c{suf}", universe & ~m, "ret_pct")}
+    return out
+
+
+def study_gate(A: dict, pop=None) -> dict:
     """The exhaustion gate's own value: for each live state, rows that PASSED the gate (the bucket) against rows that FAILED it (they sit in EXCLUDED), 20-session market-adjusted return, ATR-matched.
     Reported, never a recommendation: the owner's constraint is that the thresholds do not change."""
     out = {}
-    ex = A["bucket"] == "EXCLUDED"
+    pop = np.ones(len(A["atr"]), bool) if pop is None else pop
+    ex = (A["bucket"] == "EXCLUDED") & pop
     for st, bk in STATE_TO_BUCKET.items():
-        passed, failed = A["bucket"] == bk, ex & (A["state"] == st)
+        passed, failed = (A["bucket"] == bk) & pop, ex & (A["state"] == st)
         out[bk] = {"n_passed": int(passed.sum()), "n_failed_gate": int(failed.sum()), "failed_minus_passed": AS.halves(A["fwd"], failed, passed, A["atr"], A["month"], A["date"]),
                    "fwd20_passed": mean_ci(A["fwd"][passed], A["month"][passed], 300)["mean"], "fwd20_failed": mean_ci(A["fwd"][failed], A["month"][failed], 300)["mean"]}
     return out
@@ -362,14 +460,26 @@ def verdict(fwd: dict, trd: dict) -> dict:
             reading = "above the control with the interval excluding zero, but below the owner's edge rule" + ("" if (payoff or 0) > EDGE_PAYOFF else " (R-multiple not above 2)" if d > EDGE_PP else " (not more than 1 pp)")
         else:
             reading = "below the control (the interval excludes zero)"
+        dr = trd["buckets"][k].get("vs_control_R_as_traded") or {}
+        dra, drt, drs = (dr.get("all") or {}), (dr.get("train") or {}), (dr.get("test") or {})
+        r_all, r_tr, r_te, r_ci = dra.get("delta"), drt.get("delta"), drs.get("delta"), dra.get("ci95")
+        r_rule = bool(r_all is not None and r_all > EDGE_R and r_tr is not None and r_te is not None and r_tr > 0 and r_te > 0)
         out[k] = {"delta_pp_vs_universe": d, "ci95": ci, "train": tr, "test": te, "both_halves_positive": bool(tr is not None and te is not None and tr > 0 and te > 0), "interval_excludes_zero": excl0,
-                  "payoff_R": payoff, "expectancy_R": exp, "meets_owner_rule": rule, "reading": reading}
+                  "payoff_R": payoff, "expectancy_R": exp, "meets_owner_rule": rule, "reading": reading,
+                  "delta_R_vs_control": r_all, "delta_R_ci95": r_ci, "delta_R_train": r_tr, "delta_R_test": r_te, "meets_R_rule": r_rule,
+                  "R_reading": ("no estimate" if r_all is None else "meets the +0.20R rule with both halves positive" if r_rule else "above +0.20R but not in both halves" if r_all > EDGE_R else
+                                "indistinguishable from the control in R (the interval includes zero)" if (r_ci and r_ci[0] <= 0 <= r_ci[1]) else "above the control in R but under +0.20R" if r_all > 0 else "below the control in R")}
     return out
 
 
-def compute(ctx, out: dict, prog=None, step: int = STEP) -> dict:
+def population_masks(A: dict) -> dict:
+    t = A["tier"]
+    return {"ALL": np.ones(len(A["atr"]), bool), "TOP50": np.isin(t, ["A", "B", "C"]), "TIER_A": t == "A"}
+
+
+def compute(ctx, out: dict, prog=None, step: int = STEP, funnel: bool = True) -> dict:
     t0 = time.time()
-    A = collect(ctx, step=step, prog=prog)
+    A = collect(ctx, step=step, prog=prog, funnel=funnel)
     out["step"], out["rows"] = step, int(len(A["atr"]))
     out["collect_sec"] = round(time.time() - t0)
     M = bucket_masks(A)
@@ -380,11 +490,22 @@ def compute(ctx, out: dict, prog=None, step: int = STEP) -> dict:
                    "days": int(len(set(A["date"].tolist())))}
     out["counts"] = {k: int(m.sum()) for k, m in M.items()}
     out["counts"].update(universe=int(len(A["atr"])), stage2=int((A["stage"] == 2).sum()), surfaced_stage2=int(((A["stage"] == 2) & (A["surf"] == 1.0)).sum()),
+                         pool=int((A["pool"] == 1.0).sum()), tier_A=int((A["tier"] == "A").sum()), tier_B=int((A["tier"] == "B").sum()), tier_C=int((A["tier"] == "C").sum()),
                          ttypes={k: int((A["ttype"] == k).sum()) for k in sorted({str(x) for x in A["ttype"].tolist() if x})})
-    out["forward"] = study_forward(A, M, mid)
-    out["trades"] = study_trades(A, M, mid)
-    out["gate"] = study_gate(A)
-    out["verdict"] = verdict(out["forward"], out["trades"])
+    out["funnel_diag"] = A["_diag"]
+    pops = population_masks(A)
+    out["populations"] = {}
+    universe = np.isfinite(A["atr"])
+    extra = {"POOL": A["pool"] == 1.0, "POOL_TOP50": pops["TOP50"]}                       # the tier alone, any status: does the status add anything to the tier
+    out["extra_controls_forward"] = {k: _fwd_block(A, m, mid) for k, m in extra.items()}
+    for pname, pm in pops.items():
+        Mp = {k: (m & pm) for k, m in M.items()}
+        fwd = study_forward(A, Mp, mid)
+        trd = study_trades(A, Mp, mid)
+        blk = {"rows": int(pm.sum()), "counts": {k: int(m.sum()) for k, m in Mp.items()}, "forward": fwd, "trades": trd, "gate": study_gate(A, pm), "verdict": verdict(fwd, trd)}
+        if pname in ("ALL", "TOP50"):
+            blk["variants"] = study_variants(A, Mp, mid, extra if pname == "ALL" else None)
+        out["populations"][pname] = blk
     out["compute_sec"] = round(time.time() - t0)
     return out
 
@@ -438,73 +559,99 @@ def _ex(tb) -> str:
     return "n/a" if not e or e.get("mean") is None else f"{e['mean']:+.2f}"
 
 
+def _er(tb) -> str:
+    return _ex(tb)
+
+
+def _owner_table(d: dict, pname: str) -> list:
+    pb = d["populations"][pname]
+    f, t, v = pb["forward"], pb["trades"], pb["verdict"]
+    cu, ctl = d["populations"]["ALL"]["forward"]["controls"]["UNIVERSE"], d["populations"]["ALL"]["trades"]["control"]["UNIVERSE_next_open"]
+    ce = _er(ctl)
+    L = [f"{'Status':10}| {'20d Fwd (mkt-adj.) [95%]':28}| {'E[R]':6}| {'ATR-delta pp [95%] (train/test)':40}| {'Ctrl E[R]':9}| {'E[R] minus control [95%] (train/test)':44}| rows (trades)"]
+    for k in BUCKETS + COMBOS:
+        fb, tb, vs = f["buckets"][k], t["buckets"][k]["as_traded"], f["buckets"][k]["vs_universe"]
+        L.append(f"{k:10}| {_ci(fb['fwd20']):28}| {_er(tb):6}| {_dl(vs):40}| {ce:9}| {_dr(t['buckets'][k]['vs_control_R_as_traded']):44}| {fb['rows']} ({tb['n_trades']})")
+    L.append(f"{'Control':10}| {_ci(cu['fwd20']):28}| {ce:6}| {'0':40}| {ce:9}| {'0':44}| {cu['rows']} ({ctl['n_trades']})")
+    L.append("   the +0.20R rule (E[R] minus control above +0.20R with both halves positive), per status:")
+    for k in ("READY", "LATE", "WATCHING", "WATCHLIST", "FUNNEL", "BROKEN_OUT", "UNBROKEN"):
+        r = v[k]
+        L.append(f"      {k:10} {('n/a' if r['delta_R_vs_control'] is None else format(r['delta_R_vs_control'], '+.3f'))}R {r['delta_R_ci95']} halves {r['delta_R_train']} / {r['delta_R_test']} -> {r['R_reading']}")
+    return L
+
+
+def _variant_lines(d: dict, pname: str) -> list:
+    pb = d["populations"][pname]
+    vr = pb["variants"]
+    L = [f"{'Status':10}| " + " | ".join(f"{nm}: E[R] / vs ctrl [95%] / mean ret% / stopped / hold" for nm in ("A", "B", "C"))]
+    def cell(blk):
+        a, dr, dp = blk["as_traded"], blk["vs_control_R"], blk["vs_control_ret_pct"]
+        if a["n_trades"] < 5:
+            return f"n {a['n_trades']} (too few)"
+        al = (dr or {}).get("all") or {}
+        ci = al.get("ci95")
+        pl = (dp or {}).get("all") or {}
+        return (f"{_er(a)} / {('n/a' if al.get('delta') is None else format(al['delta'], '+.3f'))}R" + (f" [{ci[0]:+.2f},{ci[1]:+.2f}]" if ci else "") + f" / {_h({'mean': a['ret_pct_mean']})}%"
+                f" (vs ctrl {('n/a' if pl.get('delta') is None else format(pl['delta'], '+.2f'))}pp) / {_p(a['stopped'])} / {a['hold_mean']}d (n {a['n_trades']})")
+    for k in BUCKETS + COMBOS:
+        L.append(f"{k:10}| " + " | ".join(cell(vr["buckets"][k][nm]) for nm in ("A", "B", "C")))
+    cl = []
+    for nm in ("A", "B", "C"):
+        c = vr["control"][nm]
+        cl.append(f"{nm}: E[R] {_er(c)} (ret {_h({'mean': c.get('ret_pct_mean')})}%, stopped {_p(c.get('stopped'))}, hold {c.get('hold_mean')}d, payoff {_pay(c.get('payoff'))}, n {c['n_trades']})")
+    L.append(f"{'CONTROL':10}| " + " | ".join(cl))
+    for cname, cv in vr.get("extra_controls", {}).items():
+        L.append(f"{cname:10}| " + " | ".join(f"{nm}: E[R] {_er(cv[nm])} (ret {_h({'mean': cv[nm].get('ret_pct_mean')})}%, stopped {_p(cv[nm].get('stopped'))}, n {cv[nm]['n_trades']})" for nm in ("A", "B", "C")))
+    return L
+
+
 def render(d: dict) -> str:
     if d.get("state") != "done":
         return f"Surge status study: {d.get('state')} {d.get('error', '')}"
-    f, t, v = d["forward"], d["trades"], d["verdict"]
-    cu, c2 = f["controls"]["UNIVERSE"], f["controls"]["STAGE2"]
-    L = ["SURGE FORWARD RETURNS BY STATUS (owner's order of 11 Dec 2026)", f"generated {d['generated_at']} | {d['rows']} stock-days | {d['span']['symbols']} symbols | {d['span']['days']} signal days "
-         f"{d['span']['first_signal_day']} -> {d['span']['last_signal_day']} | step {d['step']} | train/test split {d['split_date']} | {d.get('runtime_sec')} s",
-         "Measurement only. No threshold, state, trigger or level is changed by this study.", "",
-         f"counts: {', '.join(f'{k} {n}' for k, n in d['counts'].items() if k not in ('ttypes',))}", f"trigger types: {d['counts']['ttypes']}", "",
-         "== THE TABLE (20-session forward return is market-adjusted, next open -> close of j+20; R-Mult = average win / average loss on trades with the 1.5 ATR stop, entry as the report states it;",
-         "   Max DD = mean lowest-low drawdown over the 20 sessions from the next open, no stop; halves = mean 20-session return in the train / test half)",
-         f"{'Status':11}| {'Fwd Ret (20d) [95% interval]':30}| {'Both halves':16}| {'R-Mult':7}| {'+2R rate':9}| {'Max DD':8}| {'E[R]':7}| {'win%':5}| {'n rows':7}| n trades"]
-    for k in BUCKETS + COMBOS:
-        fb, tb = f["buckets"][k], t["buckets"][k]["as_traded"]
-        hv = fb["halves"]
-        L.append(f"{k:11}| {_ci(fb['fwd20']):30}| {_h(hv['train']) + ' / ' + _h(hv['test']):16}| {_pay(tb.get('payoff')):7}| {_p(tb.get('reach_2R')):9}| "
-                 f"{_pct1(fb['mae_pct']['mean']):8}| {_ex(tb):7}| {_p(tb.get('win_rate')):5}| {fb['rows']:7}| {tb['n_trades']}")
-    for nm, c in (("CONTROL any stock (UNIVERSE, next open)", cu), ("CONTROL Stage 2 stock-days (STAGE2, next open)", c2)):
-        tb = t["control"]["UNIVERSE_next_open" if nm.startswith("CONTROL any") else "STAGE2_next_open"]
-        L.append(f"{nm[:11]:11}| {_ci(c['fwd20']):30}| {_h(c['halves']['train']) + ' / ' + _h(c['halves']['test']):16}| {_pay(tb.get('payoff')):7}| {_p(tb.get('reach_2R')):9}| "
-                 f"{_pct1(c['mae_pct']['mean']):8}| {_ex(tb):7}| {_p(tb.get('win_rate')):5}| {c['rows']:7}| {tb['n_trades']}   <- {nm}")
-    L += ["", "== EACH STATUS AGAINST THE CONTROL (20-session market-adjusted return, ATR%-matched, month-block interval, halves)"]
-    for k in BUCKETS + COMBOS:
-        b = f["buckets"][k]
-        L += [f"{k:10} vs rest of UNIVERSE: {_dl(b['vs_universe'])}", f"{'':10} vs rest of STAGE2  : {_dl(b['vs_stage2'])}"]
-    cp = t["control"]["UNIVERSE_next_open"].get("payoff")
-    L += ["", "== THE OWNER'S RULE (delta vs the universe control above 1 pp AND R-multiple above 2 = edge; control-like = interval includes zero; otherwise filter by state)",
-          f"   NOTE: the CONTROL's own R-multiple is {_pay(cp)} (a stock picked at random, same stop, same exit). With losses capped near -1R by the stop and winners uncapped, an R-multiple above 2 is reached by almost any "
-          "bucket, so it does not separate a bucket from the control; the discriminating numbers are the delta above and E[R] minus the control's E[R] (R-MULTIPLES section)."]
-    for k, r in v.items():
-        dd = "n/a" if r["delta_pp_vs_universe"] is None else format(r["delta_pp_vs_universe"], "+.2f")
-        L.append(f"{k:10} delta {dd}pp {r['ci95']} | halves {r['train']} / {r['test']} | R-mult {r['payoff_R']} | E[R] {r['expectancy_R']} -> {r['reading']}")
-    L += ["", "== R-MULTIPLES, trades with the mechanical 1.5 ATR stop, 20-session time exit (stop wins a same-bar conflict). as traded = READY/LATE next open, un-broken at the report's buy-stop (5 sessions)"]
-    for k in BUCKETS + COMBOS:
-        for var, lab in (("as_traded", "as traded"), ("next_open", "next open")):
-            r = t["buckets"][k][var]
+    cn, dg = d["counts"], d["funnel_diag"]
+    L = ["SURGE FORWARD RETURNS BY STATUS: CONVICTION TIER (study 1) AND STOP-WIDTH SENSITIVITY (study 2), owner's orders of 11 Dec 2026",
+         f"generated {d['generated_at']} | {d['rows']} stock-days | {d['span']['symbols']} symbols | {d['span']['days']} signal days {d['span']['first_signal_day']} -> {d['span']['last_signal_day']} | step {d['step']} | "
+         f"train/test split {d['split_date']} | {d.get('runtime_sec')} s", "Measurement only. No threshold, state, trigger or level is changed by this study.", "",
+         f"counts: {', '.join(f'{k} {n}' for k, n in cn.items() if k != 'ttypes')}", f"funnel (near horizon, Stage 2 rows): {dg}",
+         "Definitions: 20d Fwd = next open -> close of j+20 minus the index; E[R] = trades with the stop of variant A (1.5 ATR, 20-session exit), READY/LATE at the next open, un-broken at the report's buy-stop; Control = every stock at the next open "
+         "with the same stop and exit; ATR-delta = matched against the rest of the universe; TOP50 = the rows the Trade Desk would surface (tiers A, B, C: the top half of the day's funnel pool by conviction)."]
+    for pname, title in (("TOP50", "STUDY 1: TOP 50% BY CONVICTION (tiers A, B, C: the funnel as the Trade Desk shows it)"), ("TIER_A", "TIER A ONLY (top 10%)"), ("ALL", "NO TIER (every Stage 2 row: the earlier study, same rows)")):
+        pb = d["populations"][pname]
+        L += ["", f"== {title}: {pb['rows']} rows in the population; counts {pb['counts']}"] + _owner_table(d, pname)
+    ec = d.get("extra_controls_forward", {})
+    vr_all = d["populations"]["ALL"].get("variants", {})
+    L += ["", "== DOES THE STATUS ADD ANYTHING TO THE TIER? (the tier alone, any status, entered at the next open; 20-session forward return and E[R] on variants A / B / C)"]
+    for nm, blk in ec.items():
+        er = (vr_all.get("extra_controls", {}).get(nm) or {})
+        L.append(f"{nm:11}| rows {blk['rows']} | 20d fwd {_ci(blk['fwd20'])} (halves {_h(blk['halves']['train'])} / {_h(blk['halves']['test'])}) | E[R] " + " | ".join(f"{v}: {_er(er.get(v) or {})}" for v in ("A", "B", "C")))
+    L += ["", "== STUDY 2: STOP-WIDTH SENSITIVITY, same rows, no tier. " + " | ".join(f"{k}: {v}" for k, v in vr_all["definitions"].items()),
+          "   E[R] is each variant's own R (not comparable across variants); the mean % return per trade is. 'vs ctrl' = the control on the SAME variant (every stock, next open, same stop and exit)."] + _variant_lines(d, "ALL")
+    L += ["", "== STUDY 2 on the TOP 50% by conviction"] + _variant_lines(d, "TOP50")
+    for pname in ("TOP50",):
+        t = d["populations"][pname]["trades"]
+        L += ["", f"== R-MULTIPLES, variant A, population {pname} (as traded)"]
+        for k in BUCKETS + COMBOS:
+            r = t["buckets"][k]["as_traded"]
             if r["n_trades"] < 5:
-                L.append(f"{k:10} {lab:9}: n {r['n_trades']} (too few)")
+                L.append(f"{k:10} n {r['n_trades']} (too few)")
                 continue
-            L.append(f"{k:10} {lab:9}: n {r['n_trades']} | win {_p(r['win_rate'])} avg win {r['avg_win_R']:+.2f}R avg loss {r['avg_loss_R']:+.2f}R payoff {r['payoff'] if r['payoff'] is not None else 'n/a'} (break-even win rate {r['breakeven_win_rate']}) | "
-                     f"E[R] {_ci(r['expectancy_R'], '{:+.3f}')} halves {_h(r['halves_R']['train'])}/{_h(r['halves_R']['test'])} | +1R {_p(r['reach_1R'])} +2R {_p(r['reach_2R'])} +3R {_p(r['reach_3R'])} stopped {_p(r['stopped'])} | "
-                     f"MAE mean {r['mae_R']['mean']:+.2f}R / {r['mae_pct']['mean']:+.1f}% (p10 {r['mae_R']['p10']:+.2f}R) | stop {r['stop_distance_pct_mean']:.1f}% of price")
-        fr = t["buckets"][k].get("fill_rate")
-        if fr:
-            L.append(f"{'':10} order fill rate (5 sessions): {_p(fr)} of {fr['n']}")
-        L.append(f"{'':10} E[R] minus the control (next-open universe): as traded {_dr(t['buckets'][k]['vs_control_R_as_traded'])} | next open {_dr(t['buckets'][k]['vs_control_R_next_open'])}")
-    for lab, key in (("UNIVERSE next open", "UNIVERSE_next_open"), ("STAGE2 next open", "STAGE2_next_open")):
-        r = t["control"][key]
-        if r["n_trades"] >= 5:
-            L.append(f"CONTROL {lab:18}: n {r['n_trades']} | win {_p(r['win_rate'])} payoff {r['payoff']} E[R] {_ci(r['expectancy_R'], '{:+.3f}')} | +1R {_p(r['reach_1R'])} +2R {_p(r['reach_2R'])} +3R {_p(r['reach_3R'])} stopped {_p(r['stopped'])} | MAE {r['mae_R']['mean']:+.2f}R")
-    L += ["", "== LIVE CARD LEVELS (the Layer 13 structural stop the Trade Desk shows; rows over the 6% near-horizon risk cap are dropped, as the report drops them; R = fill - that stop)"]
-    for k in BUCKETS + COMBOS:
-        r, lr = t["buckets"][k]["live_card"], t["buckets"][k]["live_card_rows"]
-        pre = f"{k:10} rows with a card {lr['ok']} (structural {lr['structural_share']}), over the cap {lr['over_risk_cap']}, no levels {lr['no_levels']}"
-        if r["n_trades"] < 5:
-            L.append(f"{pre} | n {r['n_trades']} (too few)")
-            continue
-        L.append(f"{pre} | n {r['n_trades']} | win {_p(r['win_rate'])} payoff {r['payoff']} E[R] {_ci(r['expectancy_R'], '{:+.3f}')} halves {_h(r['halves_R']['train'])}/{_h(r['halves_R']['test'])} | "
-                 f"+1R {_p(r['reach_1R'])} +2R {_p(r['reach_2R'])} +3R {_p(r['reach_3R'])} stopped {_p(r['stopped'])} | MAE {r['mae_R']['mean']:+.2f}R / {r['mae_pct']['mean']:+.1f}% | stop {r['stop_distance_pct_mean']:.1f}% | "
-                 f"vs control {_dr(t['buckets'][k]['vs_control_R_live_card'])}")
-    L += ["", "== THE EXHAUSTION GATE, by state: rows that failed it (now EXCLUDED) minus rows that passed it, 20-session market-adjusted return (reported, not a recommendation; the thresholds are not changed)"]
-    for k, g in d["gate"].items():
-        L.append(f"{k:10} passed {g['n_passed']} (mean {g['fwd20_passed']}) | failed {g['n_failed_gate']} (mean {g['fwd20_failed']}) | failed minus passed {_dl(g['failed_minus_passed'])}")
-    L += ["", "CAVEATS: today's constituents (survivorship); consecutive days of one stock are one trade seen many times, so rows are not independent trades and the effective sample is far smaller than the row counts; "
-          "no costs or slippage; about 2.3 years after the warm-up, one regime period; the conviction tier (layers 1-9) is NOT applied; daily bars hide the intraday order of stop and target (the stop wins ties); "
-          "the exit is a 20-session time exit with no targets and no trailing; Layer 13's levels are design values never fitted or backtested; ATR-matching removes the volatility difference between a bucket and the control but not a sector or regime tilt.",
-          "Nothing is changed by this study."]
+            L.append(f"{k:10} n {r['n_trades']} | win {_p(r['win_rate'])} avg win {r['avg_win_R']:+.2f}R avg loss {r['avg_loss_R']:+.2f}R payoff {_pay(r['payoff'])} | E[R] {_ci(r['expectancy_R'], '{:+.3f}')} halves {_h(r['halves_R']['train'])}/{_h(r['halves_R']['test'])} | "
+                     f"+1R {_p(r['reach_1R'])} +2R {_p(r['reach_2R'])} +3R {_p(r['reach_3R'])} stopped {_p(r['stopped'])} | MAE {r['mae_R']['mean']:+.2f}R / {r['mae_pct']['mean']:+.1f}%")
+        L += ["", f"== LIVE CARD LEVELS (Layer 13 structural stops, 6% cap), population {pname}"]
+        for k in BUCKETS + COMBOS:
+            r, lr = t["buckets"][k]["live_card"], t["buckets"][k]["live_card_rows"]
+            if r["n_trades"] < 5:
+                L.append(f"{k:10} rows with a card {lr['ok']}, over the cap {lr['over_risk_cap']} | n {r['n_trades']} (too few)")
+                continue
+            L.append(f"{k:10} rows with a card {lr['ok']}, over the cap {lr['over_risk_cap']} | n {r['n_trades']} | win {_p(r['win_rate'])} E[R] {_ci(r['expectancy_R'], '{:+.3f}')} | vs control {_dr(t['buckets'][k]['vs_control_R_live_card'])}")
+    for pname in ("TOP50", "ALL"):
+        L += ["", f"== THE EXHAUSTION GATE by state, population {pname}: rows that failed it (now EXCLUDED) minus rows that passed, 20-session market-adjusted return (reported; thresholds not changed)"]
+        for k, g in d["populations"][pname]["gate"].items():
+            L.append(f"{k:10} passed {g['n_passed']} (mean {g['fwd20_passed']}) | failed {g['n_failed_gate']} (mean {g['fwd20_failed']}) | failed minus passed {_dl(g['failed_minus_passed'])}")
+    L += ["", "CAVEATS: today's constituents (survivorship); consecutive days of one stock are one trade seen many times, so rows are not independent trades and the effective sample is far smaller than the row counts (TOP50 statuses "
+          "are small); no costs or slippage; about 2.3 years after the warm-up, one regime period; the conviction weights are hand-set design values; daily bars hide the intraday order of stop and target (the stop wins ties); "
+          "variant C has no trades in the last 40 sessions (window incomplete), A and B none in the last 20; trailing-EMA exits fill at the next open; Layer 13's levels were never fitted; ATR-matching removes the volatility "
+          "difference, not a sector or regime tilt; the stop variants are tried on the data they are judged on, so a winning variant is a hypothesis for a held-out period, not a result.", "Nothing is changed by this study."]
     return "\n".join(L)
 
 
