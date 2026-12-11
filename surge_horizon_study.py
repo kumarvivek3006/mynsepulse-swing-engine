@@ -1,20 +1,12 @@
 """
-surge_horizon_study.py — the 5-archetype / 3-horizon study (owner's order of 11 Dec 2026 04:38 IST). MEASUREMENT ONLY: nothing live is read or changed, no threshold, state, level or card is touched.
+surge_horizon_study.py — the three-desks study (owner's final architecture of 11 Dec 2026 11:15 IST). MEASUREMENT ONLY: nothing live is read or changed.
 
-For every (symbol, signal day) with a valid bar the router (surge_horizons.route) decides which archetype A-E, if any, fired. A routed row is traded on the daily bars by its own structural plan:
-entry (next open, or a buy-stop at the pivot + 0.25% valid 5 sessions for a pending breakout), the archetype's structural stop, T1, the horizon's trailing exit. The same trade is scored under both exit models:
-  Model 1  the whole position exits at T1 (or the stop / the trail, whichever comes first)
-  Model 2  half exits at T1, the other half is trailed (Near: 10EMA, Medium: 50EMA, Long: the 150-session average); the stop stays
-Rows are grouped by archetype and by horizon. Populations:
-  READY      HIGH + STEALTH conviction, not blocked by exhaustion v2 (the engine's would-be signals; the headline, with the size-weighted E[R])
-  HIGH       delivery above 1.5x, OBV at a high or promoter up: 1.0R        STEALTH  a good setup without that footprint: 0.5R
-  NONE       0R, watchlist only (volume under average and OBV flat; B without delivery / OBV evidence; C failing the promoter / institutions / fundamentals hard filter)
-  EXH        blocked by exhaustion v2, whatever the conviction
-CONTROL (per archetype and horizon): every stock-day (every CTRL_STEP-th signal day) in the archetype's required stage, entered at the next open, with that archetype's stop / T1 / trail built from the bars alone.
-A signal stands for the FIRST row of a streak: a repeat of the same archetype on the same stock within COOLDOWN sessions is not a new signal.
-Reading rule, fixed before the run (the owner's of 11 Dec 02:55 IST): a group has an edge only when its E[R] minus its control's E[R] is above +0.20R, with both halves (split at the median signal day) positive.
-E[R] is reported on MATURE trades only: those with at least RUNWAY[horizon] sessions of data after entry (Near 63, Medium 126, Long 252), so a trade is not judged before its horizon has elapsed; trades still open at the
-end are marked at the last close. The history is about 2.3 years: Medium is thin and Long cannot be validated; the report says so per group.
+For every (symbol, signal day) the router (surge_horizons.route) decides whether D (Event Desk), A or B (Trend Desk) or C (Core Desk) fired and, for C, whether the three gates pass. A routed row is traded on the daily bars
+by its desk's rules, each on its own holding window: Event 20 sessions (stop = gap-day low, full exit at T1, no trail), Trend 120 (stop below the base low / 0.5 ATR below the 50EMA, trail on the 50EMA, no target),
+Core 500 (stop = the multi-year base, trail on the 150-session average, no target). A trade ends at its stop, target (Event), trail, or the last close of its window. Reported per desk: E[R], WIN RATE, mean return, stop-out
+share, exits, against a control (every third signal day, same stage, next open, same stop / exit construction), with both halves and the owner's rule (E[R] minus the control above +0.20R, both halves positive).
+E[R] is on MATURE trades only (the whole window of data after entry). A signal = the first row of a streak (10-session cooldown). Also: a Risk/Reward ranking check (top half against bottom half by reward:risk to the first
+structural target) and exhaustion-v2 flags as a split. The Core Desk is NOT RUN when the fundamentals / promoter history is missing (a flagged data gap) or fewer than 30 gate-passing trades are mature.
 """
 from __future__ import annotations
 
@@ -37,10 +29,12 @@ CTRL_STEP = int(os.environ.get("SURGE_HZSTUDY_CTRL_STEP", "3"))
 COOLDOWN = int(os.environ.get("SURGE_HZSTUDY_COOLDOWN", "10"))
 START_BAR = SS.START_BAR
 EDGE_R = SS.EDGE_R
-POPS = ("READY", "HIGH", "STEALTH", "NONE", "EXH")
 HORIZONS = ("near", "medium", "long")
+DESKS = ("event", "trend", "core", "none")
+CORE_MIN_TRADES = int(os.environ.get("SURGE_HZSTUDY_CORE_MIN", "30"))                  # fewer mature, filter-passing Core trades than this: no E[R] is printed
 nan = float("nan")
-NUM = ("ret1", "ret2", "t1_pct", "R1", "R2", "Rb1", "Rb2", "risk_pct", "riskb_pct", "rr_t1", "hold1", "hold2", "open1", "open2", "t1hit", "stop1", "size", "runway", "fprem", "rs", "hidden", "stealth", "mature", "first")
+NUM = ("ret1", "ret2", "ret3", "t1_pct", "R1", "R2", "R3", "Rb1", "Rb2", "risk_pct", "riskb_pct", "rr_t1", "hold1", "hold2", "hold3", "open1", "open2", "open3", "t1hit", "stop1", "size", "runway", "fprem", "rs",
+       "hidden", "stealth", "mature", "first", "exh", "capped", "rr_plan")
 
 
 def _stage_ok(arch: str, stg, early: bool) -> bool:
@@ -54,7 +48,8 @@ def _stage_ok(arch: str, stg, early: bool) -> bool:
 
 
 def _trade(b, j: int, pl: dict, mode: str, trigger=None):
-    """(entry session, fill, result dict) or (None, None, why)."""
+    """(entry session, fill, result dict) or (None, None, why). EVENT: full exit at T1, no trail, stop or the 20-session window otherwise. TREND and CORE: no target; the stop, the trail (50EMA / 150-session average)
+    and the holding window (120 / 500 sessions) only. The result's R1 is that desk's own exit; R2 and R3 are not used."""
     if mode == "buy_stop":
         k, fill = HZ.buy_stop_fill(b, j, trigger)
         if k is None:
@@ -64,13 +59,24 @@ def _trade(b, j: int, pl: dict, mode: str, trigger=None):
         if j + 1 >= b.n or not b.o[j + 1] > 0:
             return None, None, "no_bar"
         k, fill, conf = j + 1, float(b.o[j + 1]), True
-    if not (pl["stop"] < fill < pl["t1"]):
+    desk = pl.get("desk")
+    if pl.get("arch") == "A":                                                       # a breakout stop is at most A_MAX_STOP_PCT below what was actually paid, not below the signal-day close
+        cap = HZ._tick(fill * (1.0 - HZ.A_MAX_STOP_PCT / 100.0))
+        if pl["stop"] < cap:
+            pl = dict(pl, stop=cap, stop_capped=True)
+    t1 = None if desk in ("trend", "core") else pl["t1"]
+    if not pl["stop"] < fill or (t1 is not None and not fill < t1):
         return None, None, "levels"
-    r = HZ.simulate_trade(b, k, fill, pl["stop"], pl["t1"], pl["trail"], unconfirmed_close=not conf)
+    r = HZ.simulate_trade(b, k, fill, pl["stop"], t1, pl["trail"], unconfirmed_close=not conf, max_hold=pl.get("max_hold"))
     if r is None:
         return None, None, "levels"
     r["runway"] = b.n - 1 - k
     r["fprem"] = 100.0 * (fill / float(b.o[j + 1]) - 1.0) if j + 1 < b.n else nan
+    r["R3"], r["kind3"], r["hold3"], r["open3"] = nan, "", nan, nan
+    r["rr_plan"] = nan if pl.get("rr_t1") is None else float(pl["rr_t1"])
+    r["capped"] = bool(pl.get("stop_capped"))
+    if t1 is None:
+        r["rr_t1"] = nan
     return k, fill, r
 
 
@@ -89,11 +95,12 @@ def _alt(b, j: int, arch: str, ref: float, info, mode: str, trigger):
 
 
 def _row(s, i, cal, arch, pl, r, alt, extra) -> dict:
-    d = {"sym": s, "date": cal[i], "month": int(str(cal[i])[:4]) * 12 + int(str(cal[i])[5:7]), "arch": arch, "horizon": pl["horizon"], "R1": r["R1"], "R2": r["R2"], "kind1": r["kind1"], "kind2": r["kind2"],
-         "risk_pct": r["risk_pct"], "riskb_pct": nan if alt is None else alt["risk_pct"], "rr_t1": r["rr_t1"], "hold1": r["hold1"], "hold2": r["hold2"], "open1": r["open1"], "open2": r["open2"],
-         "t1hit": r["t1hit"], "stop1": 1.0 if r["kind1"] == "stop" else 0.0, "ret1": r["R1"] * r["risk_pct"], "ret2": r["R2"] * r["risk_pct"], "t1_pct": r["rr_t1"] * r["risk_pct"], "runway": r["runway"], "fprem": r["fprem"],
-         "Rb1": nan if alt is None else alt["R1"], "Rb2": nan if alt is None else alt["R2"], "t1_basis": pl["t1_basis"],
-         "mature": 1.0 if r["runway"] >= HZ.RUNWAY[pl["horizon"]] else 0.0}
+    mh = pl.get("max_hold") or HZ.RUNWAY[pl["horizon"]]
+    d = {"sym": s, "date": cal[i], "month": int(str(cal[i])[:4]) * 12 + int(str(cal[i])[5:7]), "arch": arch, "desk": pl.get("desk") or "none", "horizon": pl["horizon"], "R1": r["R1"], "R2": r["R2"], "R3": r["R3"],
+         "kind1": r["kind1"], "kind2": r["kind2"], "kind3": r["kind3"], "risk_pct": r["risk_pct"], "riskb_pct": nan if alt is None else alt["risk_pct"], "rr_t1": r["rr_t1"], "hold1": r["hold1"], "hold2": r["hold2"],
+         "hold3": r["hold3"], "open1": r["open1"], "open2": r["open2"], "open3": r["open3"], "t1hit": r["t1hit"], "stop1": 1.0 if r["kind1"] == "stop" else 0.0, "ret1": r["R1"] * r["risk_pct"],
+         "ret2": r["R2"] * r["risk_pct"], "ret3": r["R3"] * r["risk_pct"], "t1_pct": r["rr_t1"] * r["risk_pct"], "runway": r["runway"], "fprem": r["fprem"], "capped": 1.0 if (pl.get("stop_capped") or r.get("capped")) else 0.0,
+         "Rb1": nan if alt is None else alt["R1"], "Rb2": nan if alt is None else alt["R2"], "rr_plan": r["rr_plan"], "t1_basis": pl["t1_basis"], "mature": 1.0 if r["runway"] + 1 >= mh else 0.0}
     d.update(extra)
     return d
 
@@ -111,7 +118,8 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
     syms = [s for s in (symbols or P.close.columns) if ctx.bars(s) is not None]
     sig: list[dict] = []
     con: list[dict] = []
-    diag = {"rows_seen": 0, "routed": 0, "unfilled": 0, "levels_invalid": 0, "no_plan": 0, "delivery_known_symbols": 0, "by_arch_routed": {a: 0 for a in HZ.ARCHETYPES}, "also": {}, "none_reasons": {}}
+    diag = {"rows_seen": 0, "routed": 0, "unfilled": 0, "levels_invalid": 0, "no_plan": 0, "delivery_known_symbols": 0, "by_arch_routed": {a: 0 for a in HZ.ARCHETYPES}, "also": {},
+            "core": {"routed": 0, "data_gap": 0, "hard_filter_failed": 0, "passed": 0, "gap_reasons": {}, "fail_reasons": {}}, "stop_capped_signals": 0}
     for si, s in enumerate(syms):
         b = ctx.bars(s)
         mk = _market(ctx.data, b)
@@ -131,33 +139,43 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
             rt = HZ.route(b, j, ctx=ctx, sym=s, i=i, rs_pct=rsv, sector_rank=sr, n_sectors=int(n_sec[i]), regime=reg.get(i), index_close=mk, stage_info=stg)
             if rt is not None:
                 diag["routed"] += 1
-                diag["by_arch_routed"][rt["archetype"]] += 1
+                arch = rt["archetype"]
+                diag["by_arch_routed"][arch] += 1
                 for a in rt["also"]:
-                    diag["also"][f"{rt['archetype']}+{a}"] = diag["also"].get(f"{rt['archetype']}+{a}", 0) + 1
-                cv = rt["conviction"]
-                pop = "EXH" if rt["exhaustion"]["blocked"] else (("HIGH" if cv["size_r"] >= 1.0 else "STEALTH") if cv["passed"] else "NONE")
-                if pop == "NONE":
-                    for rs_ in rt["conviction"]["blocked_because"]:
-                        kk = f"{rt['archetype']}: {rs_}"
-                        diag["none_reasons"][kk] = diag["none_reasons"].get(kk, 0) + 1
+                    diag["also"][f"{arch}+{a}"] = diag["also"].get(f"{arch}+{a}", 0) + 1
+                desk = rt["desk"] or "none"
+                exh = bool(rt["exhaustion"]["blocked"])
+                pop = "READY"
+                if desk == "core":
+                    pop = {"READY": "READY", "DATA_GAP": "GAP", "WATCHLIST": "FAIL"}[rt["status"]]
+                    dc = diag["core"]
+                    dc["routed"] += 1
+                    dc[{"READY": "passed", "GAP": "data_gap", "FAIL": "hard_filter_failed"}[pop]] += 1
+                    for rr_ in (rt["core"]["data_gap"] if pop == "GAP" else (rt["core"]["fails"] if pop == "FAIL" else [])):
+                        dc["gap_reasons" if pop == "GAP" else "fail_reasons"][rr_] = dc["gap_reasons" if pop == "GAP" else "fail_reasons"].get(rr_, 0) + 1
                 pl = rt["plan"]
-                key = (rt["archetype"], pop)
+                key = (arch, pop)
                 first = key not in last or i - last[key] >= COOLDOWN
                 last[key] = i
                 if pl is None:
                     diag["no_plan"] += 1
+                elif pop in ("GAP", "FAIL"):
+                    pass                                                            # the Core Desk is not evaluated without 8 quarters of fundamentals: no trade is simulated
                 else:
                     trig = rt["info"].get("trigger") if rt["entry_mode"] == "buy_stop" else None
                     k, fill, r = _trade(b, j, pl, rt["entry_mode"], trig)
                     if k is None:
                         diag["unfilled" if r == "unfilled" else "levels_invalid"] += 1
                     else:
-                        alt = _alt(b, j, rt["archetype"], pl["ref"], rt["info"], rt["entry_mode"], trig) if rt["archetype"] in ("D", "E") else None
-                        sig.append(_row(s, i, cal, rt["archetype"], pl, r, alt, {"pop": pop, "first": 1.0 if first else 0.0, "size": (cv["size_r"] if cv["passed"] else 1.0) * rt["sector_regime"]["size_r"], "hidden": 1.0 if rt["hidden_strength"] else 0.0, "stealth": 1.0 if rt["stealth"]["stealth"] else 0.0, "rs": rsv,
-                                                                                 "dv_known": 1.0 if dv is not None else 0.0, "entry": rt["entry_mode"]}))
+                        alt = None
+                        if pl.get("stop_capped") and first and pop == "READY":
+                            diag["stop_capped_signals"] += 1
+                        sig.append(_row(s, i, cal, arch, pl, r, alt, {"pop": pop, "first": 1.0 if first else 0.0, "size": rt["size"]["size_r"],
+                                                                       "hidden": 1.0 if rt["hidden_strength"] else 0.0, "stealth": 1.0 if rt["stealth"]["stealth"] else 0.0, "rs": rsv, "exh": 1.0 if exh else 0.0,
+                                                                       "dv_known": 1.0 if dv is not None else 0.0, "entry": rt["entry_mode"]}))
             if (i - start_bar) % ctrl_step == 0 and stg[0] is not None:
                 c_ = float(b.c[j])
-                for arch in HZ.ARCHETYPES:
+                for arch in ("A", "B", "C", "D"):
                     if not _stage_ok(arch, stg[0], stg[1]):
                         continue
                     pl = HZ.plan(b, j, arch, c_, None)
@@ -166,20 +184,23 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
                     k, fill, r = _trade(b, j, pl, "next_open")
                     if k is None:
                         continue
-                    alt = _alt(b, j, arch, c_, None, "next_open", None) if arch in ("D", "E") else None
-                    con.append(_row(s, i, cal, arch, pl, r, alt, {"pop": "CONTROL", "first": 1.0, "size": 1.0, "hidden": nan, "rs": rsv, "dv_known": nan, "stealth": nan, "entry": "next_open"}))
+                    alt = None
+                    con.append(_row(s, i, cal, arch, pl, r, alt, {"pop": "CONTROL", "first": 1.0, "size": 1.0, "hidden": nan, "rs": rsv, "dv_known": nan, "stealth": nan, "exh": nan, "entry": "next_open"}))
         if prog and si % 50 == 0:
             prog(f"{si}/{len(syms)} symbols, {len(sig)} signal rows, {len(con)} control rows")
     return {"sig": _arr(sig), "con": _arr(con), "diag": diag, "n_syms": len(syms), "days": days, "cal": cal}
 
 
+STRCOLS = ("sym", "arch", "desk", "horizon", "pop", "kind1", "kind2", "kind3", "t1_basis", "entry")
+
+
 def _arr(rows: list[dict]) -> dict:
     if not rows:
-        return {k: np.array([]) for k in ("sym", "date", "month", "arch", "horizon", "pop", "kind1", "kind2", "t1_basis", "entry") + NUM}
+        return {**{k: np.array([], dtype=object) for k in STRCOLS}, **{k: np.array([]) for k in NUM + ("month", "dv_known")}, "date": np.array([], dtype="datetime64[D]")}
     out = {}
     for k in rows[0]:
         v = [r.get(k) for r in rows]
-        out[k] = np.array(v, dtype="datetime64[D]") if k == "date" else (np.array(v, dtype=object) if k in ("sym", "arch", "horizon", "pop", "kind1", "kind2", "t1_basis", "entry") else np.array(v, float))
+        out[k] = np.array(v, dtype="datetime64[D]") if k == "date" else (np.array(v, dtype=object) if k in STRCOLS else np.array(v, float))
     return out
 
 
@@ -224,7 +245,7 @@ def _pct(x):
     return None if not len(x) else _f(100.0 * x.mean(), 1)
 
 
-def group_block(S: dict, C: dict, ms, mc, mid, models=(1, 2)) -> dict:
+def group_block(S: dict, C: dict, ms, mc, mid, models=(1, 2, 3)) -> dict:
     """One group: signals (first of a streak) against its control. ms / mc are boolean masks over the signal / control arrays; the mature filter is applied inside."""
     ms = np.asarray(ms, bool) & (S["first"] == 1.0)
     mat = ms & (S["mature"] == 1.0)
@@ -232,11 +253,14 @@ def group_block(S: dict, C: dict, ms, mc, mid, models=(1, 2)) -> dict:
     blk = {"signals": int(ms.sum()), "mature": int(mat.sum()), "control_mature": int(cmat.sum()), "symbols": int(len(set(S["sym"][ms].tolist()))), "open_end_pct": _pct(S["open1"][mat]) if mat.any() else None,
            "t1_hit_pct": _pct(S["t1hit"][mat]) if mat.any() else None, "stop_out_pct": _pct(S["stop1"][mat]) if mat.any() else None, "median_stop_distance_pct": _med(S["risk_pct"][mat]),
            "median_rr_to_t1": _med(S["rr_t1"][mat]), "median_t1_distance_pct": _med(S["t1_pct"][mat]),
-           "exit_kinds_m1": {k: _pct((S["kind1"][mat] == k).astype(float)) for k in sorted({str(x) for x in S["kind1"][mat].tolist()})} if mat.any() else {}, "median_hold_m1": _med(S["hold1"][mat]), "median_hold_m2": _med(S["hold2"][mat]), "median_fill_premium_pct": _med(S["fprem"][mat]),
+           "exit_kinds_m1": {k: _pct((S["kind1"][mat] == k).astype(float)) for k in sorted({str(x) for x in S["kind1"][mat].tolist()})} if mat.any() else {}, "median_hold_m1": _med(S["hold1"][mat]), "median_hold_m2": _med(S["hold2"][mat]), "median_hold_m3": _med(S["hold3"][mat]), "stop_capped_pct": _pct(S["capped"][mat]) if mat.any() else None,
+           "exit_kinds_m3": {k: _pct((S["kind3"][mat] == k).astype(float)) for k in sorted({str(x) for x in S["kind3"][mat].tolist()} - {""})} if mat.any() else {}, "median_fill_premium_pct": _med(S["fprem"][mat]),
            "t1_basis": {k: int((S["t1_basis"][mat] == k).sum()) for k in sorted({str(x) for x in S["t1_basis"][mat].tolist()})} if mat.any() else {}, "hidden_strength_pct": _pct(S["hidden"][mat]) if mat.any() else None, "stealth_accumulation_pct": _pct(S["stealth"][mat]) if mat.any() else None,
            "delivery_known_pct": _pct(S["dv_known"][mat]) if mat.any() and "dv_known" in S else None}
     for m in models:
         y, yc = S[f"R{m}"], C[f"R{m}"]
+        if not np.isfinite(y[mat]).any():
+            continue
         tb = SS.mean_ci(y[mat], S["month"][mat])
         tc = SS.mean_ci(yc[cmat], C["month"][cmat])
         d = diff_ci(y[mat], S["month"][mat], yc[cmat], C["month"][cmat])
@@ -252,26 +276,48 @@ def group_block(S: dict, C: dict, ms, mc, mid, models=(1, 2)) -> dict:
                         "rule": ("PASS" if (d["diff"] is not None and d["diff"] > EDGE_R and halves["train"] is not None and halves["test"] is not None and halves["train"] > 0 and halves["test"] > 0) else
                                  ("NO ESTIMATE" if d["diff"] is None else "NOT MET"))}
     if mat.any() and np.isfinite(S["Rb1"][mat]).any():
-        blk["buffer_0p5_atr"] = {f"M{m}": SS.mean_ci(S[f"Rb{m}"][mat], S["month"][mat])["mean"] for m in models}
+        blk["buffer_0p5_atr"] = {f"M{m}": SS.mean_ci(S[f"Rb{m}"][mat], S["month"][mat])["mean"] for m in (1, 2)}
         blk["buffer_0p5_atr"]["median_stop_distance_pct"] = _med(S["riskb_pct"][mat])
     return blk
 
 
+def ranking_check(S, ms, mid) -> dict:
+    """Hard gates followed by Risk/Reward ranking (the order of 11:15 IST): within a desk, the signals above and below the median reward:risk to the first structural target, compared on E[R]. Descriptive, not a filter."""
+    mat = np.asarray(ms, bool) & (S["first"] == 1.0) & (S["mature"] == 1.0) & np.isfinite(S["rr_plan"])
+    if mat.sum() < 20:
+        return {"n": int(mat.sum())}
+    cut = float(np.median(S["rr_plan"][mat]))
+    hi, lo = mat & (S["rr_plan"] >= cut), mat & (S["rr_plan"] < cut)
+    th, tl = SS.mean_ci(S["R1"][hi], S["month"][hi], 300), SS.mean_ci(S["R1"][lo], S["month"][lo], 300)
+    d = diff_ci(S["R1"][hi], S["month"][hi], S["R1"][lo], S["month"][lo])
+    return {"n": int(mat.sum()), "median_rr": _f(cut, 2), "top_half_E_R": th["mean"], "top_half_win_pct": _pct((S["R1"][hi] > 0).astype(float)), "bottom_half_E_R": tl["mean"], "bottom_half_win_pct": _pct((S["R1"][lo] > 0).astype(float)), "top_minus_bottom": d}
+
+
 def study(A: dict, mid) -> dict:
+    """Per desk, each on its own holding period. EVENT: D, full exit at T1, 20-session window. TREND: A and B, trail on the 50EMA, 120-session window. CORE: C, the three gates, trail on the 150-session average, 500-session
+    window: printed only when at least CORE_MIN_TRADES filter-passing trades are mature; fewer than 8 quarters of fundamentals is flagged as a data gap and the test is not run."""
     S, C = A["sig"], A["con"]
-    out = {"split_date": str(mid), "populations": {}}
-    for pop in POPS:
-        mp = np.isin(S["pop"], ["HIGH", "STEALTH"]) if pop == "READY" else (S["pop"] == pop)
-        pb = {"ALL": group_block(S, C, mp, np.ones(len(C["arch"]), bool), mid), "by_archetype": {}, "by_horizon": {}, "by_archetype_horizon": {}}
-        for a in HZ.ARCHETYPES:
-            pb["by_archetype"][a] = group_block(S, C, mp & (S["arch"] == a), C["arch"] == a, mid)
-            for h in HORIZONS:
-                ms, mc = mp & (S["arch"] == a) & (S["horizon"] == h), (C["arch"] == a) & (C["horizon"] == h)
-                if (ms & (S["first"] == 1.0)).any():
-                    pb["by_archetype_horizon"][f"{a}|{h}"] = group_block(S, C, ms, mc, mid)
-        for h in HORIZONS:
-            pb["by_horizon"][h] = group_block(S, C, mp & (S["horizon"] == h), C["horizon"] == h, mid)
-        out["populations"][pop] = pb
+    out = {"split_date": str(mid), "desks": {}}
+    pop = S["pop"]
+    ev_m = (S["arch"] == "D") & (pop == "READY")
+    out["desks"]["event"] = {"D": group_block(S, C, ev_m, C["arch"] == "D", mid, (1,)), "D_exhaustion_flagged": group_block(S, C, ev_m & (S["exh"] == 1.0), C["arch"] == "D", mid, (1,)),
+                             "D_not_flagged": group_block(S, C, ev_m & (S["exh"] == 0.0), C["arch"] == "D", mid, (1,)), "ranking": ranking_check(S, ev_m, mid)}
+    tr = {}
+    for a in ("A", "B"):
+        tr[a] = group_block(S, C, (S["arch"] == a) & (pop == "READY"), C["arch"] == a, mid, (1,))
+        tr[a + "_exhaustion_flagged"] = group_block(S, C, (S["arch"] == a) & (pop == "READY") & (S["exh"] == 1.0), C["arch"] == a, mid, (1,))
+    tm = np.isin(S["arch"], ["A", "B"]) & (pop == "READY")
+    tr["A+B"] = group_block(S, C, tm, np.isin(C["arch"], ["A", "B"]), mid, (1,))
+    tr["ranking"] = ranking_check(S, tm, mid)
+    out["desks"]["trend"] = tr
+    cm = (S["arch"] == "C")
+    dc = A["diag"]["core"]
+    core = {"counts": {"READY": dc["passed"], "GAP": dc["data_gap"], "FAIL": dc["hard_filter_failed"]}, "routed_rows": dc, "ready": group_block(S, C, cm & (pop == "READY"), C["arch"] == "C", mid, (1,)), "note": None}
+    if core["ready"].get("mature", 0) < CORE_MIN_TRADES or dc["data_gap"] > 0.5 * max(dc["routed"], 1):
+        core["ready"] = {k: v for k, v in core["ready"].items() if k in ("signals", "mature", "symbols")}
+        core["note"] = (f"NOT RUN: {dc['data_gap']} of {dc['routed']} Core setups (200-day reclaim, Stage 1 to 2) lack 8 quarters of fundamentals or a promoter history: a DATA GAP, flagged. {dc['passed']} passed all three gates, "
+                        f"of which {core['ready'].get('mature', 0)} have the 500-session runway; at least {CORE_MIN_TRADES} are needed to print an E[R].")
+    out["desks"]["core"] = core
     return out
 
 
@@ -309,43 +355,54 @@ def _d(m) -> str:
     return f"{d['diff']:+.3f}R" + (f" [{ci[0]:+.2f},{ci[1]:+.2f}]" if ci else "") + f" halves {hh} -> {m['rule']}"
 
 
-def _g(blk: dict) -> list[str]:
+def _g(blk: dict, label: str = "Exit") -> list[str]:
     if not blk or not blk.get("signals"):
         return ["    no signals"]
-    L = [f"    signals {blk['signals']} ({blk['symbols']} symbols), mature {blk['mature']}, control mature {blk['control_mature']}; stopped {blk['stop_out_pct']}%, T1 reached {blk['t1_hit_pct']}%, still open at data end {blk['open_end_pct']}%; "
-         f"median stop distance {blk['median_stop_distance_pct']}%, median reward:risk to T1 {blk['median_rr_to_t1']} (T1 {blk['median_t1_distance_pct']}% away), exits M1 {blk['exit_kinds_m1']}, median hold M1 {blk['median_hold_m1']} / M2 {blk['median_hold_m2']} sessions"]
-    for m, nm in ((1, "Model 1 full exit at T1"), (2, "Model 2 half at T1, half trailed")):
-        x = blk.get(f"M{m}")
-        if not x:
-            continue
-        L.append(f"    {nm}: E[R] {_e(x)}, mean return {x['mean_return_pct']}% per trade, win {x['win_pct']}%, control {x['control_E_R']}, minus control {_d(x)}; size-weighted E[R] {x['size_weighted_E_R']}")
-    if "buffer_0p5_atr" in blk:
-        b = blk["buffer_0p5_atr"]
-        L.append(f"    with a 0.5 ATR buffer under the stop (anti-hunt sensitivity, stop distance {b['median_stop_distance_pct']}%): Model 1 E[R] {b['M1']}, Model 2 {b['M2']}")
+    if "stop_out_pct" not in blk:
+        return [f"    signals {blk['signals']} ({blk.get('symbols')} symbols), mature {blk.get('mature')}: not evaluated"]
+    L = [f"    signals {blk['signals']} ({blk['symbols']} symbols), mature {blk['mature']}, control mature {blk['control_mature']}; stopped {blk['stop_out_pct']}%, T1 reached {blk['t1_hit_pct']}%; "
+         f"median stop distance {blk['median_stop_distance_pct']}%" + (f" (the 8% cap was used on {blk['stop_capped_pct']}%)" if blk.get("stop_capped_pct") else "") +
+         (f", median reward:risk to the first target {blk['median_rr_to_t1']} (target {blk['median_t1_distance_pct']}% away)" if blk.get("median_rr_to_t1") is not None else "") +
+         f", exits {blk['exit_kinds_m1']}, median hold {blk['median_hold_m1']} sessions, still marked open at data end {blk['open_end_pct']}%"]
+    x = blk.get("M1")
+    if x:
+        L.append(f"    {label}: E[R] {_e(x)}, WIN RATE {x['win_pct']}%, mean return {x['mean_return_pct']}% per trade, control {x['control_E_R']}, minus control {_d(x)}; size-weighted E[R] {x['size_weighted_E_R']}")
     return L
 
 
+def _rk(r: dict) -> list[str]:
+    if not r or "top_half_E_R" not in r:
+        return [f"  Risk/Reward ranking check: too few mature signals ({(r or {}).get('n', 0)})"]
+    d = r["top_minus_bottom"]
+    ci = d.get("ci95")
+    return [f"  Risk/Reward ranking check (median reward:risk {r['median_rr']}, n {r['n']}): top half E[R] {r['top_half_E_R']:+.3f}R (win {r['top_half_win_pct']}%), bottom half {r['bottom_half_E_R']:+.3f}R (win {r['bottom_half_win_pct']}%), "
+            f"top minus bottom {d['diff']:+.3f}R" + (f" [{ci[0]:+.2f},{ci[1]:+.2f}]" if ci else "")]
+
+
 def render(d: dict) -> str:
-    L = ["# 5-archetype / 3-horizon study (11 Dec 2026): measurement only, nothing live changed", "",
+    L = ["# Three desks study (11 Dec 2026, owner's final architecture of 11:15 IST): measurement only, nothing live changed", "",
          f"Signal days {d['span']['first_signal_day']} to {d['span']['last_signal_day']}, {d['span']['symbols']} symbols; {d['signal_rows']:,} routed trade rows, {d['control_rows']:,} control rows (every {d['ctrl_step']}rd signal day); split at {d['split_date']}.",
          f"Router diagnostics: {json.dumps(d['diag'], default=str)}",
-         "Reading rule (fixed before the run): E[R] minus the control's above +0.20R with both halves positive. E[R] on mature trades only (runway: Near 63, Medium 126, Long 252 sessions after entry). A signal is the first row of a streak (10-session cooldown)."]
-    names = {"A": "A Breakout", "B": "B Pullback", "C": "C Wyckoff accumulation", "D": "D Episodic pivot", "E": "E Pocket pivot"}
-    for pop, title in (("READY", "READY: HIGH (1.0R) and STEALTH (0.5R) conviction together, not exhausted (the would-be signals; size-weighted E[R] shown)"), ("HIGH", "HIGH conviction (1.0R): delivery, OBV high or promoter up"),
-                       ("STEALTH", "STEALTH conviction (0.5R): a good setup without the footprint"), ("NONE", "NO conviction (0R, watchlist only): retail trap, or B / C requirement not met"), ("EXH", "EXH: blocked by exhaustion v2 (VSA upthrust or volume climax)")):
-        pb = d["populations"][pop]
-        L += ["", f"## {title}", "", "All archetypes:"] + _g(pb["ALL"])
-        L += ["", "By archetype:"]
-        for a in HZ.ARCHETYPES:
-            L += [f"  {names[a]}"] + _g(pb["by_archetype"][a])
-        L += ["", "By horizon:"]
-        for h in HORIZONS:
-            L += [f"  {HZ.HLABEL[h]}"] + _g(pb["by_horizon"][h])
-        L += ["", "By archetype and horizon:"]
-        for k, v in pb["by_archetype_horizon"].items():
-            a, h = k.split("|")
-            L += [f"  {names[a]} / {HZ.HLABEL[h]}"] + _g(v)
-    L += ["", "Limits: the history is about 2.3 years, so Medium (3-12 months) is thin and Long (1-3+ years) cannot be validated here; the 15-minute-high trigger for D and the earnings / news catalyst cannot be tested on daily bars; "
+         "Reading rule (fixed before the run): E[R] minus the control's above +0.20R with both halves positive. Each desk is measured on its own holding window: Event 20 sessions, Trend 120, Core 500; a trade ends at its stop, "
+         "its target (Event only), its trail, or the last close of the window. E[R] is on MATURE trades only (the whole window of data after entry). A signal = the first row of a streak (10-session cooldown).", ""]
+    ds = d["desks"]
+    L += ["## EVENT DESK (20 sessions): D episodic pivot. Gap > 4% on > 5x volume, buy next open, stop = gap-day low (no buffer), full exit at T1, no trailing"]
+    L += ["  All D signals:"] + _g(ds["event"]["D"], "Full exit at T1")
+    L += ["  of which exhaustion v2 would have flagged (a flag only):"] + _g(ds["event"]["D_exhaustion_flagged"], "Full exit at T1")
+    L += ["  of which not flagged:"] + _g(ds["event"]["D_not_flagged"], "Full exit at T1")
+    L += _rk(ds["event"]["ranking"])
+    L += ["", "## TREND DESK (120 sessions): A base breakout (today's close above the 52-week high on > 1.5x volume) and B pullback to the 50EMA on a reversal candle; buy next open; stop: A below the base low minus 0.5 ATR, max 8%; B 0.5 ATR below the 50EMA; exit: trail on the 50EMA only"]
+    for k, t in (("A+B", "A and B together"), ("A", "A Base breakout"), ("B", "B Pullback to the 50EMA"), ("A_exhaustion_flagged", "A, of which exhaustion v2 would have flagged"), ("B_exhaustion_flagged", "B, of which exhaustion v2 would have flagged")):
+        L += [f"  {t}:"] + _g(ds["trend"][k], "Trail on the 50EMA")
+    L += _rk(ds["trend"]["ranking"])
+    c = ds["core"]
+    L += ["", "## CORE DESK (500 sessions): C Wyckoff. Gate 1 the 200-day average reclaimed (Stage 1 to 2); gate 2 promoter stable / rising and revenue / profit growth > 20%; gate 3 OBV rising while price is flat; stop = the multi-year base, no ATR; exit: trail on the 150-session average only",
+          f"  Counts (first rows of a streak): passed all gates {c['counts']['READY']}, data gap {c['counts']['GAP']}, failed a gate {c['counts']['FAIL']}; all routed rows: {json.dumps(c['routed_rows'])}"]
+    if c.get("note"):
+        L.append("  " + c["note"])
+    else:
+        L += ["  Gate-passing C signals:"] + _g(c["ready"], "Trail on the 150-session average")
+    L += ["", "Limits: the history is about 2.3 years, so a 500-session Core measurement has almost no runway and Trend (120 sessions) only about 1.6 years of signals; the 15-minute-high trigger for D and the earnings / news catalyst cannot be tested on daily bars; "
           "the design was written after the owner saw this data, so the second half (from the split date) is the only fair reading; where the order was silent the defaults are in the surge_horizons.py docstring."]
     return "\n".join(L)
 

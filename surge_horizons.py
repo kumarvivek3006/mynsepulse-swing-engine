@@ -1,38 +1,21 @@
 """
-surge_horizons.py — THE 5-ARCHETYPE ROUTER AND THE 3-HORIZON EXECUTION MODEL (owner's order of 11 Dec 2026 04:38 IST, replacing the orders of 04:19 / 04:24 / 04:34).
+surge_horizons.py — THE THREE DESKS (owner's final architecture of 11 Dec 2026 11:15 IST, replacing every earlier order: the 5-archetype / 3-horizon spec, the conviction tiers and the 0-100 score).
+Pure functions of one symbol's daily bars (e2_features.Bars) plus a few optional series. No I/O, no score, no change to layers 1-13, the funnel, arming or the live exhaustion gate: a SECOND, separate set of rules,
+off in the live report (nothing live reads it) and measured by surge_horizon_study.py. Institutions use HARD GATES, then Risk/Reward ranking, then SIZE.
 
-Pure functions of one symbol's daily bars (e2_features.Bars) plus a few optional series. No I/O, no scoring, no change to layers 1-13, the funnel, the arming criteria or the live exhaustion gate:
-this module is a SECOND, separate set of rules, off by default in the live report (SURGE_HZ_MODE) and measured by surge_horizon_study.py.
-
-ARCHETYPES (the router classifies every stock-day into at most one; precedence D, C, A, B, E; every archetype whose conditions hold is also recorded under `also`)
-  A  breakout        Stage 2; a close above the 52-week high on > 1.5x the 50-day volume within the last 5 sessions (CONFIRMED: entry at the next open) or within 3% below the high (PENDING:
-                     buy-stop at the pivot + 0.25%, the fill valid for 5 sessions, the breakout session's volume judged at its close: below 1.5x the trade is closed at that close).
-                     Stop = lowest low of the last 40 sessions (the base low) MINUS 0.5 ATR. Horizon: Near; Medium when the base is 40 or more sessions long (bars since the 52-week high was set).
-  B  pullback        Stage 2; at least a 5% pullback from the 30-session high on volume below 0.9x the 50-day average (leg average), the low of the last 3 sessions at the 50EMA (else the 20EMA) and
-                     the close back above it, and a bullish engulfing or hammer candle today. Entry: next open. Stop = the lower of the EMA and the last 3 lows, MINUS 0.5 ATR. Horizon: Medium.
-  C  Wyckoff         Stage 1, or Stage 2 for under 40 sessions; a Spring (undercut of the 60-session low reclaimed within 3 sessions) inside the last 5 sessions, OR a reclaim of the 200-day average
-                     inside the last 3 sessions together with Wyckoff evidence (a Spring in the last 40 sessions, or a Selling Climax + Automatic Rally + low-volume Secondary Test). NO RSI divergence.
-                     Entry: next open. Stop = the lowest low of the last 504 sessions (multi-year base bottom, at least 252) MINUS 0.5 ATR (a buffer under the structure, not an ATR stop). Horizon: Long.
-  D  episodic pivot  gap up of more than 4% on more than 5x the 50-day volume, today. Entry: next open (the 15-minute-high alternative needs intraday bars: not testable here). Stop = today's low.
-                     Stage 1 or 2. Horizon: Near.
-  E  pocket pivot    an up-day on volume above the highest down-day volume of the prior 10 sessions (at least one down-day), Stage 2. Entry: next open. Stop = today's low. Horizon: Near; Medium when
-                     today's low is within 1 ATR of the 50EMA (a pocket pivot off the 50-day support).
-HORIZON RULES (trail = the exit of the rest; target = T1)
-  Near    trail: a close below the 10EMA exits at the next open. T1 = the nearest structural resistance above the entry (confirmed swing high, 52-week high, volume point of control of the last 120 sessions).
-  Medium  trail: a close below the 50EMA (the 10-week average is about the 50-day). T1 = the measured move: the pivot plus the base height (A: pivot - 40-session low; B / E: 60-session high plus its height).
-  Long    trail: a close below the 30-week (150-session) average only. T1 = the first Fibonacci extension (1.272) of the multi-year leg; open-ended beyond it.
-  Where the horizon's own target does not exist above the entry, the next kind in this order is used and labelled: nearest resistance, measured move, 1.272 extension, 1.618 extension.
-GATES AND SIZE (order of 11 Dec 04:47 IST, which replaces the hard smart-money filter): conviction is a SIZE. HIGH 1.0R = delivery % above 1.5x its 20-session mean, OR OBV at a 60-session high, OR the promoter holding up.
-  STEALTH 0.5R = a good setup without that footprint. NONE 0R (watchlist only) = no footprint, volume under average and OBV flat. By archetype: A, D, E take the tier as a sizing modifier; B needs some delivery or OBV
-  evidence (else 0R); C is a hard filter on the promoter (stable or rising), institutions (not reducing) and intact revenue / profit growth. Exhaustion v2 is the only other block: a VSA upthrust, or a volume climax
-  (>= 5x volume on a candle of at least 1.5 ATR range closing in the bottom half), in the last 3 sessions. RSI is not used anywhere. SECTOR / REGIME SIZE (never a block): top 3 sectors 1.0, bottom 3 x0.5 (RS above 80
-  there = Turnaround Leader 1.0), risk-off regime x0.5; the final size is conviction x sector x regime.
-STEALTH ACCUMULATION (score +15): price flat, and two of: RS line at a 252-session high, OBV trending up, volume drying up on down days.
-HIDDEN STRENGTH: price not at a new 252-session closing high, within 10% of it, while the RS line (close / index) is at a 252-session high: +15 on the conviction score.
-EXECUTION MODELS (for the study and the card): Model 1 = the whole position exits at T1. Model 2 = half exits at T1, the other half is trailed by the horizon's rule; the stop stays where it was.
-
-Every number above is a hand-set design value from the order or chosen where the order is silent; none is fitted. Each is an env switch (SURGE_HZ_*). Where the order is silent the choice is named in the docstring
-of the function that makes it, and in the study's caveats.
+EVENT DESK  (1-8 weeks, measured over 20 sessions)   D episodic pivot: a gap above 4% on more than 5x the 50-day volume, in a Stage 1 or 2 stock. Hard filters only. Buy the next open. Stop = the low of the gap
+            day, no ATR buffer. Exit: the whole position at T1 (the first structural resistance above the entry: a confirmed swing high, the 52-week high, the volume point of control). No trailing.
+TREND DESK  (3-12 months, measured over 120 sessions)  A base breakout: today's close above the prior 52-week high on more than 1.5x the 50-day volume, Stage 2 (the breakout bar is the signal; buy the next open).
+            B pullback to the 50EMA: Stage 2, a pullback of at least 5% from the 30-session high on light volume, the last three lows within 0.25 ATR of the 50EMA, a close back above it and a bullish engulfing / hammer
+            candle. Buy the next open. Stop: A below the base low (the base proper, 10-60 sessions, from the bar that set the pivot) minus 0.5 ATR and never more than 8% below the price paid; B 0.5 ATR below the 50EMA.
+            Exit: a close below the 50EMA (about the 10-week average) exits at the next open; no target.
+CORE DESK   (1-3+ years, measured over 500 sessions)  C Wyckoff accumulation, three hard gates: (1) the 200-day average reclaimed in a Stage 1 stock or one in Stage 2 for under 40 sessions; (2) promoter holding
+            stable or rising AND revenue and profit growth (trailing four quarters over the four before) both above 20%; (3) OBV rising while price is flat. Buy the 200-day reclaim at the next open. Stop = the lowest
+            low of the last 504 sessions (at least 252), no ATR. Exit: a close below the 30-week (150-session) average, only. Fewer than 8 quarters of fundamentals, or no promoter history, is a DATA GAP: not evaluated.
+SIZE        smart money: HIGH delivery (above 1.5x its 20-session mean on a recent session) or OBV at a 60-session high = 1.0R; low delivery / stealth = 0.5R. Sector: top 3 sectors 1.0, bottom 3 0.5, the rest 1.0.
+            The earlier regime halving and the RS > 80 turnaround exception are off (SURGE_HZ_REGIME_SIZE, SURGE_HZ_TURNAROUND switch them on). Final size = smart money x sector.
+FLAGS ONLY  exhaustion v2 (a VSA upthrust or a volume climax in the last 3 sessions), hidden strength, stealth accumulation: reported, gate nothing.
+Archetype E (pocket pivot) is on no desk and is not routed. Every number is a hand-set design value from the order or chosen where the order is silent; none is fitted. Each is an env switch (SURGE_HZ_*).
 """
 from __future__ import annotations
 
@@ -52,10 +35,25 @@ ARCHETYPES = ("A", "B", "C", "D", "E")
 PRECEDENCE = ("D", "C", "A", "B", "E")
 NAMES = {"A": "Breakout", "B": "Pullback", "C": "Wyckoff accumulation", "D": "Episodic pivot", "E": "Pocket pivot"}
 HLABEL = {"near": "Near", "medium": "Med", "long": "Long"}
-BUF_ATR = {"A": _f("SURGE_HZ_BUF_A", "0.5"), "B": _f("SURGE_HZ_BUF_B", "0.5"), "C": _f("SURGE_HZ_BUF_C", "0.5"), "D": _f("SURGE_HZ_BUF_D", "0"), "E": _f("SURGE_HZ_BUF_E", "0")}
+BUF_ATR = {"A": _f("SURGE_HZ_BUF_A", "0.5"), "B": _f("SURGE_HZ_BUF_B", "0.5"), "C": _f("SURGE_HZ_BUF_C", "0"), "D": _f("SURGE_HZ_BUF_D", "0"), "E": _f("SURGE_HZ_BUF_E", "0")}
 TRAIL = {"near": "ema10", "medium": "ema50", "long": "sma150"}
 TRAIL_TEXT = {"near": "exit at the next open after a close below the 10EMA", "medium": "exit at the next open after a close below the 50EMA (about the 10-week average)",
               "long": "exit at the next open after a close below the 30-week average (150 sessions); ignore daily noise"}
+DESKS_ON = os.environ.get("SURGE_HZ_DESKS", "1") == "1"                     # owner, 11 Dec 11:11 IST: three desks (Event / Trend / Core) with their own holding periods
+DESK_OF = {"D": "event", "A": "trend", "B": "trend", "C": "core"}           # E (pocket pivot) is not assigned to a desk by the order
+DESK = {"event": {"label": "Event Desk", "weeks": "1-8 weeks", "max_hold": int(_f("SURGE_HZ_EVENT_HOLD", "20")), "trail": None, "horizon": "near",
+                  "trail_text": "no trail: the whole position exits at T1 (they pop and fade); the stop or the 8-week time exit otherwise"},
+        "trend": {"label": "Trend Desk", "weeks": "3-12 months", "max_hold": int(_f("SURGE_HZ_TREND_HOLD", "120")), "trail": "ema50", "horizon": "medium",
+                  "trail_text": "trail: exit at the next open after a close below the 50EMA (about the 10-week average)"},
+        "core": {"label": "Core Desk", "weeks": "1-3+ years", "max_hold": int(_f("SURGE_HZ_CORE_HOLD", "500")), "trail": "sma150", "horizon": "long",
+                 "trail_text": "trail: only a close below the 30-week (150-session) average; no ATR stop"}}
+A_BASE_MIN = int(_f("SURGE_HZ_A_BASE_MIN", "10"))
+A_BASE_MAX = int(_f("SURGE_HZ_A_BASE_MAX", "60"))
+A_MAX_STOP_PCT = _f("SURGE_HZ_A_MAX_STOP_PCT", "8")                               # owner, 11 Dec 11:15 IST: a breakout stop is below the base low and at most 8% away
+REGIME_SIZE = os.environ.get("SURGE_HZ_REGIME_SIZE", "0") == "1"                   # the 11:15 order lists only the sector modifier: the risk-off halving is off unless switched on
+TURNAROUND = os.environ.get("SURGE_HZ_TURNAROUND", "0") == "1"                     # ... and so is the RS > 80 exception for a bottom-3 sector
+CORE_GROWTH_PCT = _f("SURGE_HZ_CORE_GROWTH_PCT", "20")                             # Core Desk gate: revenue and profit growth (trailing four quarters over the four before) above this
+TREND_TRAIL_ONLY = True                                                           # Trend and Core exit on the trail alone (no target exit)
 RUNWAY = {"near": int(_f("SURGE_HZ_RUNWAY_NEAR", "63")), "medium": int(_f("SURGE_HZ_RUNWAY_MEDIUM", "126")), "long": int(_f("SURGE_HZ_RUNWAY_LONG", "252"))}   # sessions after the entry for a signal to count as mature
 READY_VOL = _f("SURGE_READY_VOL", "1.5")
 READY_LOOK = int(_f("SURGE_READY_LOOK", "5"))
@@ -149,7 +147,7 @@ def breakout(b, j: int) -> dict | None:
     """A. CONFIRMED: the latest close above the prior 52-week high on more than READY_VOL x the 50-day volume within READY_LOOK sessions, still at or above that pivot. PENDING: not broken out and the
     close within NEAR_HIGH_PCT below the 52-week high: a buy-stop at the 52-week high + PIVOT_OFFSET_PCT. None otherwise. base_len = sessions between the bar that set the pivot and the breakout / today."""
     hit = None
-    for k in range(max(1, j - READY_LOOK + 1), j + 1):
+    for k in (range(j, j + 1) if DESKS_ON else range(max(1, j - READY_LOOK + 1), j + 1)):             # Trend Desk: the breakout is today's bar, entry at the next open
         ph, rv = b.high52[k - 1], b.relvol[k]
         if np.isnan(ph) or np.isnan(rv):
             continue
@@ -161,7 +159,7 @@ def breakout(b, j: int) -> dict | None:
         base_len = int(k - (max(0, k - 252) + prev[-1])) if len(prev) else int(min(252, k))
         return {"mode": "confirmed", "pivot": hit["pivot"], "trigger": None, "base_len": base_len, "sessions_ago": j - k, "relvol": hit["relvol"]}
     h52 = b.high52[j]
-    if not np.isnan(h52) and h52 > 0 and b.c[j] >= (1.0 - NEAR_HIGH_PCT / 100.0) * h52:
+    if not DESKS_ON and not np.isnan(h52) and h52 > 0 and b.c[j] >= (1.0 - NEAR_HIGH_PCT / 100.0) * h52:
         a = max(0, j - 251)
         base_len = int(j - (a + int(np.argmax(b.h[a:j + 1]))))
         return {"mode": "pending", "pivot": float(h52), "trigger": float(h52) * (1.0 + PIVOT_OFFSET_PCT / 100.0), "base_len": base_len, "sessions_ago": None, "relvol": None}
@@ -198,12 +196,12 @@ def pullback(b, j: int) -> dict | None:
     if not len(leg) or float(leg.mean()) > PULL_VOL_X:
         return None
     lo3 = float(np.min(b.l[j - 2:j + 1]))
-    for span in (50, 20):
+    for span in ((50,) if DESKS_ON else (50, 20)):
         e = float(ma(b, f"ema{span}")[j])
         if lo3 <= e + EMA_TOUCH_ATR * atr and b.c[j] >= e:
             if not (bullish_engulfing(b, j) or hammer(b, j)):
                 return None
-            return {"ema": span, "ema_value": e, "support": min(e, lo3), "depth_pct": depth, "leg_relvol": float(leg.mean()), "candle": "engulfing" if bullish_engulfing(b, j) else "hammer"}
+            return {"ema": span, "ema_value": e, "support": e if DESKS_ON else min(e, lo3), "depth_pct": depth, "leg_relvol": float(leg.mean()), "candle": "engulfing" if bullish_engulfing(b, j) else "hammer"}
     return None
 
 
@@ -400,69 +398,88 @@ def stealth_accumulation(b, j: int, index_close) -> dict:
     return out
 
 
-def conviction(b, j: int, arch: str, dv=None, share=None, fund=None, sym=None) -> dict:
-    """Smart money as a SIZE, not a block (order of 11 Dec 04:47 IST). Tier: HIGH 1.0R = delivery above DELIV_X x its 20-session mean on a recent session, OR OBV at a 60-session high, OR the promoter holding up.
-    NONE 0R (watchlist only, a retail trap) = none of those AND average volume of the last 5 sessions under NOCONV_RELVOL x the 50-day average AND OBV not above its 20-day average. Everything else is STEALTH
-    TIER_STEALTH_R (0.5R). Horizon rules: A, D, E take the tier as it is (sizing modifier). B needs medium evidence (delivery 5-session mean above its 20-session mean, or OBV above its 20-day average) else 0R.
-    C is a HARD filter on the promoter (stable or rising), institutions (FII + DII not falling) and intact revenue / profit growth, whatever the tier: it takes 1.0R when the tier is HIGH, else TIER_STEALTH_R.
-    A missing source never counts as a pass for C and never as a failure for A / B / D / E."""
-    sm = smart_money(b, j, dv)
+def core_setup(b, j: int, stg: int | None, early: bool) -> dict | None:
+    """C, the Core Desk's trigger (order of 11 Dec 11:15 IST): the 200-day average reclaimed (today's close above it, at least one of the previous RECLAIM_FRESH closes at or below it) in a Stage 1 stock or one in
+    Stage 2 for under 40 sessions (gate 1: Stage 1 to Stage 2 transition, above the 200-day average)."""
+    if j < max(LONG_BASE_MIN, 260) or stg is None or not (stg == 1 or (stg == 2 and early)):
+        return None
+    s200 = b.sma200
+    if not (_ok(s200[j]) and b.c[j] > s200[j] and np.any(b.c[j - RECLAIM_FRESH:j] <= s200[j - RECLAIM_FRESH:j])):
+        return None
+    return {"trigger": "reclaim of the 200-day average", "sma200": float(s200[j]), "stage": stg, "early_stage2": bool(early)}
+
+
+def fundamentals_growth(fund, sym, b, j) -> dict:
+    """Gate 2, fundamentals: revenue and profit growth (the trailing four published quarters over the four before) both above CORE_GROWTH_PCT. Needs eight published quarters: otherwise known = False, a DATA GAP (never
+    a pass, never a fail). The growth over one year is the CAGR the order asks for."""
+    out = {"known": False, "ok": None, "rev_growth_pct": None, "pat_growth_pct": None}
+    fa = fund.get(sym) if fund else None
+    if fa is None:
+        return out
+    rows = fa.last_n(_asof_date(b, j), 8)
+    if len(rows) < 8:
+        return out
+    try:
+        rev = [float(r["revenue"]) for r in rows]
+        pat = [float(r["pat"]) for r in rows]
+    except (TypeError, ValueError, KeyError):
+        return out
+    if not (np.isfinite(rev).all() and np.isfinite(pat).all()):
+        return out
+    r1, r0, p1, p0 = sum(rev[4:]), sum(rev[:4]), sum(pat[4:]), sum(pat[:4])
+    if r0 <= 0 or p0 <= 0:
+        out["known"] = True
+        out["ok"] = False                                                        # a base of zero or a loss has no meaningful growth rate: not above 20%
+        return out
+    g_r, g_p = 100.0 * (r1 / r0 - 1.0), 100.0 * (p1 / p0 - 1.0)
+    out.update(known=True, rev_growth_pct=round(g_r, 1), pat_growth_pct=round(g_p, 1), ok=bool(g_r > CORE_GROWTH_PCT and g_p > CORE_GROWTH_PCT))
+    return out
+
+
+def core_gates(b, j: int, sym, share, fund, index_close=None) -> dict:
+    """The Core Desk's gates 2 and 3. Gate 2: promoter holding stable or rising AND revenue / profit growth above CORE_GROWTH_PCT (missing data: DATA GAP). Gate 3: accumulation footprint: OBV rising while price is flat."""
     pr = promoter_state(share, sym, b, j)
-    fu = fundamentals_intact(fund, sym, b, j)
-    high = bool(sm["delivery"]) or sm["obv_high"] or bool(pr["up"])
-    rv5 = b.relvol[max(0, j - 4):j + 1]
-    rv5 = rv5[np.isfinite(rv5)]
-    obv_flat = bool(not (_ok(b.obv_sma20[j]) and b.obv[j] > b.obv_sma20[j]))
-    noconv = bool((not high) and len(rv5) and float(rv5.mean()) < NOCONV_RELVOL and obv_flat)
-    tier = "HIGH" if high else ("NONE" if noconv else "STEALTH")
-    tier_r = {"HIGH": 1.0, "STEALTH": TIER_STEALTH_R, "NONE": 0.0}[tier]
-    reasons = list(sm["reasons"]) if high else []
-    if pr["up"]:
-        reasons.append("promoter holding up")
-    why_not, req = [], "sizing"
-    r = tier_r
-    if arch == "B":
-        req = "medium"
-        evid = bool(sm["obv_high"] or (not obv_flat))
-        if dv is not None:
-            ks = np.arange(max(21, j - 4), j + 1)
-            m5 = np.nanmean(dv[ks]) if np.isfinite(dv[ks]).any() else np.nan
-            m20 = np.nanmean(dv[j - 24:j - 4]) if np.isfinite(dv[j - 24:j - 4]).any() else np.nan
-            evid = evid or bool(np.isfinite(m5) and np.isfinite(m20) and m20 > 0 and m5 > m20)
-        evid = evid or high
-        if not evid:
-            r = 0.0
-            why_not.append("medium-term pullback needs some delivery or OBV evidence")
-    elif arch == "C":
-        req = "hard"
-        bad = []
-        if not pr["known"] or not pr["stable_or_rising"]:
-            bad.append("promoter holding not stable or rising" if pr["known"] else "no promoter holding data")
-        if pr["inst_exiting"]:
-            bad.append("institutions (FII + DII) reducing")
-        if not fu["known"] or not fu["intact"]:
-            bad.append("revenue / profit growth not intact" if fu["known"] else "no fundamentals history")
-        r = (1.0 if tier == "HIGH" else TIER_STEALTH_R) if not bad else 0.0
-        why_not += bad
-    if tier == "NONE" and arch != "C":
-        why_not.append("no institutional footprint: volume under average and OBV flat (retail trap)")
-    return {"tier": tier, "tier_r": tier_r, "size_r": r, "passed": bool(r > 0), "requirement": req, "reasons": reasons or ["no delivery spike, OBV high or promoter increase"], "blocked_because": why_not,
-            "delivery": sm["delivery"], "delivery_known": sm["delivery_known"], "obv_high": sm["obv_high"], "promoter": pr, "fundamentals": fu}
+    fu = fundamentals_growth(fund, sym, b, j)
+    st = stealth_accumulation(b, j, index_close)
+    gap = []
+    if not pr["known"]:
+        gap.append("no promoter holding history")
+    if not fu["known"]:
+        gap.append("fewer than 8 quarters of fundamentals")
+    fails = []
+    if pr["known"] and not pr["stable_or_rising"]:
+        fails.append("promoter holding falling")
+    if fu["known"] and not fu["ok"]:
+        fails.append(f"revenue / profit growth not above {CORE_GROWTH_PCT:g}%")
+    footprint = bool(st["flat"] and st["obv_up"])
+    if not footprint:
+        fails.append("no accumulation footprint (OBV rising while price flat)")
+    status = "DATA_GAP" if gap else ("WATCHLIST" if fails else "READY")
+    return {"status": status, "data_gap": gap, "fails": fails, "promoter": pr, "growth": fu, "footprint": footprint, "stealth": st}
+
+
+def size_tier(b, j: int, dv=None) -> dict:
+    """Sizing by smart money, not a score and not a block (order of 11 Dec 11:15 IST): HIGH delivery or OBV (delivery above 1.5x its 20-session mean on a recent session, or OBV at a 60-session high) = 1.0R;
+    low delivery / stealth = 0.5R."""
+    sm = smart_money(b, j, dv)
+    high = bool(sm["delivery"]) or bool(sm["obv_high"])
+    return {"tier": "HIGH" if high else "STEALTH", "tier_r": 1.0 if high else TIER_STEALTH_R, "reasons": sm["reasons"] if high else ["low delivery / stealth"], "delivery_known": sm["delivery_known"]}
 
 
 def size_multiplier(sector_rank, n_sectors, rs_pct, regime_label) -> dict:
-    """R sizing, never a block: top 3 sectors 1.0, bottom 3 BOTTOM_MULT (1.0 when the stock's RS percentile is above BOTTOM_RS: a Turnaround Leader), the rest 1.0 (the order is silent on them); risk-off x RISK_OFF_MULT."""
+    """The sector modifier (order of 11 Dec 11:15 IST): top 3 sectors 1.0, bottom 3 BOTTOM_MULT (0.5), the rest 1.0. Two earlier modifiers are off unless switched on (SURGE_HZ_TURNAROUND, SURGE_HZ_REGIME_SIZE): the
+    RS-above-80 exception for a bottom-3 sector, and halving everything in a risk-off regime. A missing rank never blocks."""
     m, notes = 1.0, []
     if sector_rank is not None and np.isfinite(sector_rank) and n_sectors is not None and n_sectors >= 6:
         if sector_rank > n_sectors - 3:
-            if rs_pct is not None and np.isfinite(rs_pct) and rs_pct > BOTTOM_RS:
+            if TURNAROUND and rs_pct is not None and np.isfinite(rs_pct) and rs_pct > BOTTOM_RS:
                 notes.append("Turnaround Leader: RS above 80 in a bottom-3 sector")
             else:
                 m *= BOTTOM_MULT
                 notes.append("bottom-3 sector")
         elif sector_rank <= 3:
             notes.append("top-3 sector")
-    if regime_label == "risk_off":
+    if REGIME_SIZE and regime_label == "risk_off":
         m *= RISK_OFF_MULT
         notes.append("risk-off regime")
     return {"size_r": m, "notes": notes}
@@ -506,18 +523,21 @@ def plan(b, j: int, arch: str, ref: float, info: dict | None = None) -> dict | N
     atr = float(b.atr14[j])
     gap = MIN_GAP_ATR * atr
     horizon, pivot, base_low, support, note = "near", None, None, None, ""
+    stop_capped = False
     if arch == "A":
-        a = max(0, j - BASE_LOOK + 1)
-        base_low = float(np.min(b.l[a:j + 1]))
-        support = base_low
         h52 = b.high52[j]
-        pivot = float(info.get("pivot") if info.get("pivot") is not None else (h52 if _ok(h52) else np.max(b.h[a:j + 1])))
         bl = info.get("base_len")
         if bl is None:
             w = max(0, j - 251)
             bl = j - (w + int(np.argmax(b.h[w:j + 1])))
-        horizon = "medium" if bl >= MEDIUM_BASE_BARS else "near"
-        note = f"base low {base_low:,.2f}"
+        bl_c = int(min(max(bl, A_BASE_MIN), A_BASE_MAX))
+        ago = int(info.get("sessions_ago") or 0)
+        a = max(0, j - ago - bl_c)                                                   # the base proper: from the bar that set the pivot to today (at least A_BASE_MIN, at most A_BASE_MAX sessions)
+        base_low = float(np.min(b.l[a:j + 1]))
+        support = base_low
+        pivot = float(info.get("pivot") if info.get("pivot") is not None else (h52 if _ok(h52) else np.max(b.h[a:j + 1])))
+        horizon = "medium" if (DESKS_ON or bl >= MEDIUM_BASE_BARS) else "near"
+        note = f"base low {base_low:,.2f} ({bl_c}-session base)"
     elif arch == "B":
         e50 = float(ma(b, "ema50")[j])
         lo3 = float(np.min(b.l[j - 2:j + 1]))
@@ -553,6 +573,8 @@ def plan(b, j: int, arch: str, ref: float, info: dict | None = None) -> dict | N
     else:
         return None
     stop = _tick(support - BUF_ATR[arch] * atr)
+    if arch == "A" and ref > 0 and 100.0 * (ref - stop) / ref > A_MAX_STOP_PCT:
+        stop, stop_capped = _tick(ref * (1.0 - A_MAX_STOP_PCT / 100.0)), True       # the structural stop is wider than the cap: the cap is used, flagged on the card
     if not stop < ref:
         return None
     pool = resistances(b, j, ref, atr)
@@ -561,17 +583,21 @@ def plan(b, j: int, arch: str, ref: float, info: dict | None = None) -> dict | N
     leg_lo = float(np.min(b.l[max(0, j - (LONG_BASE_LOOK if arch == "C" else 120)):j + 1]))
     leg_hi = float(np.max(b.h[max(0, j - 251):j + 1]))
     fib = [(leg_lo + k * (leg_hi - leg_lo), f"{k} Fibonacci extension") for k in (1.272, 1.618)] if leg_hi > leg_lo else []
+    desk = DESK_OF.get(arch) if DESKS_ON else None
+    if desk:
+        horizon = DESK[desk]["horizon"]
     order = {"near": ("res", "mm", "fib"), "medium": ("mm", "res", "fib"), "long": ("fib", "res", "mm")}[horizon]
     cand = {"res": [near_res] if near_res else [], "mm": [(mm, "measured move (base height added to the pivot)")] if (mm is not None and mm > ref + gap) else [],
             "fib": [f for f in fib if f[0] > ref + gap][:1]}
     t1 = next((cand[k][0] for k in order if cand[k]), None)
-    if t1 is None:
+    if t1 is None and desk not in ("trend", "core"):
         return None
-    t1p, t1b = _tick(t1[0]), t1[1]
-    return {"arch": arch, "horizon": horizon, "ref": float(ref), "stop": stop, "stop_basis": f"{note} minus {BUF_ATR[arch]:g} ATR" if BUF_ATR[arch] else note, "t1": t1p, "t1_basis": t1b,
+    t1p, t1b = (_tick(t1[0]), t1[1]) if t1 is not None else (None, "none: this desk exits on the trail alone")
+    return {"arch": arch, "horizon": horizon, "ref": float(ref), "stop": stop, "stop_basis": (f"{note} minus {BUF_ATR[arch]:g} ATR" if BUF_ATR[arch] else note) + (f"; capped at {A_MAX_STOP_PCT:g}% below the entry" if stop_capped else ""), "t1": t1p, "t1_basis": t1b,
             "next_resistance": None if near_res is None else _tick(near_res[0]), "next_resistance_basis": None if near_res is None else near_res[1],
-            "measured_move": None if mm is None else _tick(mm), "trail": TRAIL[horizon], "trail_text": TRAIL_TEXT[horizon], "atr": atr, "pivot": pivot, "base_low": base_low,
-            "risk_pct": 100.0 * (ref - stop) / ref, "rr_t1": (t1p - ref) / (ref - stop)}
+            "measured_move": None if mm is None else _tick(mm), "trail": DESK[desk]["trail"] if desk else TRAIL[horizon], "trail_text": DESK[desk]["trail_text"] if desk else TRAIL_TEXT[horizon],
+            "desk": desk, "desk_label": DESK[desk]["label"] if desk else None, "max_hold": DESK[desk]["max_hold"] if desk else None, "stop_capped": stop_capped, "atr": atr, "pivot": pivot, "base_low": base_low,
+            "risk_pct": 100.0 * (ref - stop) / ref, "rr_t1": (t1p - ref) / (ref - stop) if t1p is not None else None}
 
 
 # ---------------------------------------------------------------------------------------------- the trade (both exit models in one pass)
@@ -588,7 +614,7 @@ def buy_stop_fill(b, j: int, trigger: float, expiry: int = EXPIRY):
     return None, None
 
 
-def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, unconfirmed_close: bool = False) -> dict | None:
+def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str | None, unconfirmed_close: bool = False, max_hold: int | None = None) -> dict | None:
     """Both exit models on the daily bars from the entry session k0 (fill = the entry price).
     Stop: the first session whose low touches it (exit at min(open, stop) when it gaps; the stop wins a same-session conflict with T1). T1: the first session whose high reaches it (exit at max(open, T1)).
     Trail: armed by the first close above the horizon's average on or after the entry session (an entry below the average, such as a Wyckoff Spring under the 30-week average, is not exited by it before it
@@ -601,9 +627,12 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, 
     risk = fill - stop
     if k0 >= n or not risk > 0:
         return None
-    o, h, l, c = b.o[k0:], b.h[k0:], b.l[k0:], b.c[k0:]
+    end = n if max_hold is None else min(n, k0 + int(max_hold))
+    o, h, l, c = b.o[k0:end], b.h[k0:end], b.l[k0:end], b.c[k0:end]
     m = len(c)
-    mav = ma(b, trail)[k0:]
+    op_end = 0 if (max_hold is not None and k0 + int(max_hold) <= n) else 1       # a position still held at the end of the holding window exits at that session's close (a real exit); at the end of the data it is only marked
+    kind_end = "time" if op_end == 0 else "open"
+    mav = ma(b, trail)[k0:end] if trail else np.full(m, np.nan)
     below = np.isfinite(mav) & (c < mav)
     sh = l <= stop
     th = (h >= t1) if t1 is not None else np.zeros(m, bool)
@@ -628,7 +657,7 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, 
     best = min(ks, kt, kr)
     if best == INF:
         r = (float(c[-1]) - fill) / risk
-        out.update(R1=r, R2=r, kind1="open", kind2="open", hold1=m, hold2=m, open1=1, open2=1)
+        out.update(R1=r, R2=r, kind1=kind_end, kind2=kind_end, hold1=m, hold2=m, open1=op_end, open2=op_end)
         return out
     if ks == best:                                                                # a stop beats a same-session T1
         r = (px_stop(s_stop) - fill) / risk
@@ -638,7 +667,7 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, 
         if e_tr < m:
             r, op = (float(o[e_tr]) - fill) / risk, 0
         else:
-            r, op = (float(c[-1]) - fill) / risk, 1
+            r, op = (float(c[-1]) - fill) / risk, op_end
         out.update(R1=r, R2=r, kind1="trail", kind2="trail", hold1=min(e_tr, m - 1) + 1, hold2=min(e_tr, m - 1) + 1, open1=op, open2=op)
         return out
     r1 = (max(float(o[s_t1]), t1) - fill) / risk                                  # T1 first
@@ -648,21 +677,25 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str, 
     k_s = 2 * rs + 1 if rs < m else INF
     k_t = 2 * (rt + 1) if rt < m else INF
     if k_s == INF and k_t == INF:
-        rr, k2, hd, op = (float(c[-1]) - fill) / risk, "open", m, 1
+        rr, k2, hd, op = (float(c[-1]) - fill) / risk, kind_end, m, op_end
     elif k_s < k_t:
         rr, k2, hd, op = (px_stop(rs) - fill) / risk, "stop", rs + 1, 0
     elif rt + 1 < m:
         rr, k2, hd, op = (float(o[rt + 1]) - fill) / risk, "trail", rt + 2, 0
     else:
-        rr, k2, hd, op = (float(c[-1]) - fill) / risk, "open", m, 1
+        rr, k2, hd, op = (float(c[-1]) - fill) / risk, kind_end, m, op_end
     out.update(R2=0.5 * r1 + 0.5 * rr, kind2="t1+" + k2, hold2=hd, open2=op)
     return out
 
 
 # ---------------------------------------------------------------------------------------------- the router
 def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_pct=None, sector_rank=None, n_sectors=None, regime=None, index_close=None, stage_info=None) -> dict | None:
-    """The five archetypes on bar j. Returns None when nothing fires; otherwise the routed archetype's row (first of PRECEDENCE), the archetypes whose conditions held (`also`), the gates, the sizing and
-    the levels. status: READY when the smart-money filter passed and exhaustion v2 did not block; WATCHLIST (with the reason) when the filter failed or no delivery / OBV evidence exists; BLOCKED when exhausted."""
+    """The router (owner's architecture of 11 Dec 11:15 IST). Archetypes: D -> Event Desk, A and B -> Trend Desk, C -> Core Desk (E is on no desk and is not routed). One archetype per stock-day (precedence D, C, A, B);
+    the others that held are listed under `also`.
+    EVENT   D: hard filters only (the gap and the volume, Stage 1 or 2): READY.   TREND  A, B: Stage 2 and the trigger: READY.
+    CORE    C: gate 1 (the 200-day average reclaimed, Stage 1 to 2), gate 2 (promoter stable or rising AND revenue / profit growth above 20%), gate 3 (OBV rising while price is flat): READY only when all hold;
+            fewer than 8 quarters of fundamentals (or no promoter history) is DATA_GAP, not evaluated.
+    SIZE    smart money (HIGH delivery / OBV 1.0R, else 0.5R) x the sector modifier. No score. Exhaustion v2, hidden strength and stealth accumulation are reported as flags and gate nothing."""
     stg, early = stage_info if stage_info is not None else stage(b, j)
     if stg is None:
         return None
@@ -670,7 +703,7 @@ def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_
     d = gap_day(b, j) if stg in (1, 2) else None
     if d:
         found["D"] = d
-    c_ = wyckoff(b, j, stg, early)
+    c_ = core_setup(b, j, stg, early) if DESKS_ON else wyckoff(b, j, stg, early)
     if c_:
         found["C"] = c_
     if stg == 2:
@@ -680,9 +713,10 @@ def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_
         b_ = pullback(b, j)
         if b_:
             found["B"] = b_
-        e_ = pocket_pivot(b, j)
-        if e_:
-            found["E"] = e_
+        if not DESKS_ON:
+            e_ = pocket_pivot(b, j)
+            if e_:
+                found["E"] = e_
     if not found:
         return None
     arch = next(a for a in PRECEDENCE if a in found)
@@ -690,25 +724,25 @@ def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_
     ref = info["trigger"] if arch == "A" and info.get("mode") == "pending" else float(b.c[j])
     pl = plan(b, j, arch, ref, info)
     dv = ctx.deliv(sym) if (ctx is not None and sym is not None) else None
-    cv = conviction(b, j, arch, dv, getattr(ctx, "share", None), getattr(ctx, "fund", None), sym)
+    desk = DESK_OF.get(arch) if DESKS_ON else None
     ex = exhaustion_v2(b, j)
-    status, why = "READY", []
-    if ex["blocked"]:
-        status, why = "BLOCKED", ex["reasons"]
-    elif not cv["passed"]:
-        status, why = "WATCHLIST", cv["blocked_because"] or cv["reasons"]
     hs = hidden_strength(b, j, index_close)
     st = stealth_accumulation(b, j, index_close)
     sz = size_multiplier(sector_rank, n_sectors, rs_pct, regime)
-    final = cv["size_r"] * sz["size_r"] if status == "READY" else 0.0
+    tier = size_tier(b, j, dv)
+    status, why, core = "READY", [], None
+    if desk == "core":
+        core = core_gates(b, j, sym, getattr(ctx, "share", None), getattr(ctx, "fund", None), index_close)
+        status, why = core["status"], core["data_gap"] or core["fails"]
+    final = tier["tier_r"] * sz["size_r"] if status == "READY" else 0.0
     hz = pl["horizon"] if pl else None
     label = None
-    if hz is not None and status == "READY":
-        tag = "Stealth" if cv["tier"] == "STEALTH" else None
-        extra = ", ".join(([tag] if tag else []) + sz["notes"])
-        label = f"[{HLABEL[hz]} - {final:g}R" + (f" ({extra})]" if extra else " Size]")
+    if pl is not None and status == "READY":
+        tag = ["Stealth"] if tier["tier"] == "STEALTH" else []
+        extra = ", ".join(tag + sz["notes"])
+        name = DESK[desk]["label"] if desk else HLABEL[hz]
+        label = f"[{name} - {final:g}R" + (f" ({extra})]" if extra else "]")
     return {"archetype": arch, "archetype_name": NAMES[arch], "also": [a for a in ARCHETYPES if a in found and a != arch], "info": info, "plan": pl, "stage": stg, "early_stage2": early,
             "horizon": hz, "horizon_label": HLABEL[hz] if hz else None, "entry_mode": "buy_stop" if (arch == "A" and info.get("mode") == "pending") else "next_open",
-            "conviction": cv, "smart_money": cv, "exhaustion": ex, "status": status, "status_reason": why, "hidden_strength": hs, "stealth": st,
-            "score_bonus": (HIDDEN_BONUS if hs else 0.0) + (STEALTH_BONUS if st["stealth"] else 0.0),
-            "sector_regime": sz, "size": {"size_r": final, "tier_r": cv["size_r"], "sector_regime_r": sz["size_r"], "notes": sz["notes"]}, "sizing_label": label}
+            "desk": desk, "desk_label": DESK[desk]["label"] if desk else None, "core": core, "sizing": tier, "exhaustion": ex, "status": status, "status_reason": why, "hidden_strength": hs, "stealth": st,
+            "sector_regime": sz, "size": {"size_r": final, "tier_r": tier["tier_r"], "sector_regime_r": sz["size_r"], "notes": sz["notes"]}, "sizing_label": label}

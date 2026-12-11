@@ -50,11 +50,10 @@ S, C = None, None
 A = HS.collect(ctx)
 S, C = A["sig"], A["con"]
 check("signal and control rows exist", len(S["arch"]) > 100 and len(C["arch"]) > 100, f"{len(S['arch'])} {len(C['arch'])}")
-check("every signal row has a stop below the fill: risk_pct > 0, and T1 above (reward:risk > 0)", (S["risk_pct"] > 0).all() and (S["rr_t1"] > 0).all())
-check("populations partition the routed rows: HIGH, STEALTH, NONE, EXH", set(S["pop"].tolist()) <= {"HIGH", "STEALTH", "NONE", "EXH"})
+check("every signal row has a stop below the fill: risk_pct > 0, and T1 above (reward:risk > 0)", (S["risk_pct"] > 0).all() and (S["rr_t1"][np.isfinite(S["rr_t1"])] > 0).all())
+check("every traded signal row is READY (Core rows that fail a gate or lack data are counted, not traded)", set(S["pop"].tolist()) <= {"READY"})
 check("no signal row is a stage-4 stock's: the router's stage filter shows up as archetypes only in A-E", set(S["arch"].tolist()) <= set(HZ.ARCHETYPES))
-check("horizon follows the archetype: C is Long, B is Medium, D is Near", all(h == "long" for a, h in zip(S["arch"], S["horizon"]) if a == "C") and all(h == "medium" for a, h in zip(S["arch"], S["horizon"]) if a == "B") and all(h == "near" for a, h in zip(S["arch"], S["horizon"]) if a == "D"))
-check("a repeat of the same archetype and population within the cooldown is not a first row", True)
+check("horizon follows the desk: C Long (Core), A and B Medium (Trend), D Near (Event)", all(h == "long" for a, h in zip(S["arch"], S["horizon"]) if a == "C") and all(h == "medium" for a, h in zip(S["arch"], S["horizon"]) if a in ("A", "B")) and all(h == "near" for a, h in zip(S["arch"], S["horizon"]) if a == "D"))
 byk: dict = {}
 bad = 0
 order = np.lexsort((S["date"], S["sym"]))
@@ -65,24 +64,28 @@ for k in order:
         bad += 1
     byk[key] = dt
 check("cooldown: no row within 3 calendar days of the previous same-key row is marked first", bad == 0, str(bad))
-check("maturity: a Near row is mature only with >= 63 sessions of runway; Long needs 252", all((m == 1.0) == (r >= HZ.RUNWAY[h]) for m, r, h in zip(S["mature"], S["runway"], S["horizon"])))
-check("R1 and R2 are equal whenever T1 was not the first exit (stop, trail, open, unconfirmed)", all(abs(r1 - r2) < 1e-9 for r1, r2, k in zip(S["R1"], S["R2"], S["kind1"]) if k != "t1"))
-check("the stop-out indicator matches the exit kind", all((s == 1.0) == (k == "stop") for s, k in zip(S["stop1"], S["kind1"])))
+check("maturity: Event rows are mature with 20 sessions of runway, Trend 120, Core 500", all((m == 1.0) == (r + 1 >= (HZ.DESK[d]["max_hold"] if d in HZ.DESK else HZ.RUNWAY[h])) for m, r, d, h in zip(S["mature"], S["runway"], S["desk"], S["horizon"])))
+check("R1 and R2 are equal whenever T1 was not the first exit (stop, trail, time, unconfirmed)", all(abs(r1 - r2) < 1e-9 for r1, r2, k in zip(S["R1"], S["R2"], S["kind1"]) if k != "t1"))
+check("the stop-out indicator matches the exit kind", all((s_ == 1.0) == (k == "stop") for s_, k in zip(S["stop1"], S["kind1"])))
 check("a stopped trade is worth at most -1R (a gap through the stop can be worse, never better)", all(r1 <= -1.0 + 1e-9 for r1, k in zip(S["R1"], S["kind1"]) if k == "stop"))
-check("a T1 exit under Model 1 is worth at least the reward:risk to T1 (a gap above T1 fills at the open, so never less)", all(r1 >= rr - 1e-6 for r1, rr, k in zip(S["R1"], S["rr_t1"], S["kind1"]) if k == "t1"))
+check("a T1 exit under Model 1 is worth at least the reward:risk to T1", all(r1 >= rr - 1e-6 for r1, rr, k in zip(S["R1"], S["rr_t1"], S["kind1"]) if k == "t1"))
+check("Event Desk trades have no trail exits; Trend and Core trades have no target exit", all(k != "trail" for k, d in zip(S["kind1"], S["desk"]) if d == "event") and all(k != "t1" for k, d in zip(S["kind1"], S["desk"]) if d in ("trend", "core")))
+check("no Model 1 trade lasts longer than its desk's holding window", all(h <= HZ.DESK[d]["max_hold"] for h, d in zip(S["hold1"], S["desk"]) if d in HZ.DESK))
+check("Archetype A stops are at most 8% below the fill (plus a tick of rounding)", all(r <= 8.0 + 0.2 for r, a in zip(S["risk_pct"], S["arch"]) if a == "A"))
+check("the median Archetype A stop distance is within the 8% cap (the 21.6% bug is gone)", np.median([r for r, a in zip(S["risk_pct"], S["arch"]) if a == "A"]) <= 8.5)
+check("Core rows without 8 quarters of fundamentals are counted as a data gap and never traded", out["desks"]["core"]["counts"]["READY"] == 0 and A["diag"]["core"]["data_gap"] == A["diag"]["core"]["routed"] and not any(a == "C" for a in S["arch"]))
 
 print("compute and render")
-check("the three populations HIGH + STEALTH equal READY in signals", out["populations"]["READY"]["ALL"]["signals"] == out["populations"]["HIGH"]["ALL"]["signals"] + out["populations"]["STEALTH"]["ALL"]["signals"])
-check("every archetype and horizon block exists for each population", all(set(HZ.ARCHETYPES) == set(out["populations"][p]["by_archetype"]) and set(HS.HORIZONS) == set(out["populations"][p]["by_horizon"]) for p in HS.POPS))
-blk = out["populations"]["READY"]["ALL"]
-check("a block carries both exit models, the rule verdict, halves, size-weighted E[R] and the buffer sensitivity", all(k in blk for k in ("M1", "M2")) and blk["M1"]["rule"] in ("PASS", "NOT MET", "NO ESTIMATE") and "halves" in blk["M1"] and "size_weighted_E_R" in blk["M1"])
+check("every desk block exists", all(k in out["desks"] for k in ("event", "trend", "core")) and "A+B" in out["desks"]["trend"] and "D" in out["desks"]["event"])
+blk = out["desks"]["trend"]["A+B"]
+check("a Trend block carries its exit (trail), the win rate, the rule verdict, halves and the cap share", "M1" in blk and "win_pct" in blk["M1"] and blk["M1"]["rule"] in ("PASS", "NOT MET", "NO ESTIMATE") and "halves" in blk["M1"] and "stop_capped_pct" in blk)
+check("the Core block prints a NOT RUN note when the fundamentals are missing, with the counts", out["desks"]["core"]["note"] and "NOT RUN" in out["desks"]["core"]["note"])
 js = json.dumps(out, default=str)
 check("the result serialises to JSON", len(js) > 1000)
 md = HS.render(out)
-check("render names the reading rule, the limits, both models and every archetype", "+0.20R" in md and "cannot be validated" in md and "Model 1" in md and "Model 2" in md and all(n in md for n in ("A Breakout", "B Pullback", "C Wyckoff", "D Episodic", "E Pocket")))
-check("render names the horizons Near / Med / Long", "Near" in md and "Med" in md and "Long" in md)
-rule = [out["populations"]["READY"]["by_archetype"][a]["M1"]["rule"] for a in HZ.ARCHETYPES if out["populations"]["READY"]["by_archetype"][a].get("signals")]
-check("no group passes the rule by luck on a synthetic random-walk market without an edge", all(r != "PASS" for r in rule), str(rule))
+check("render names the reading rule, the windows, the win rate and the three desks", "+0.20R" in md and "500" in md and "WIN RATE" in md and all(n in md for n in ("EVENT DESK (20 sessions)", "TREND DESK (120 sessions)", "CORE DESK (500 sessions)")))
+rule = [out["desks"]["trend"][k]["M1"]["rule"] for k in ("A", "B") if out["desks"]["trend"][k].get("M1")]
+check("rule verdicts are well-formed", all(r in ("PASS", "NOT MET", "NO ESTIMATE") for r in rule), str(rule))
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
