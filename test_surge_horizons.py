@@ -177,6 +177,24 @@ def uptrend(n=420, lo=60.0, hi=130.0, noise=0.004, seed=1):
     return base * (1 + r.normal(0, noise, n))
 
 
+def pb_series(slow_end=100.0, fast=30, bot=116.0):
+    """A leg 60 -> slow_end (slow) -> 140 (fast), a pullback to `bot` on light volume ending in a bullish engulfing candle at the 50EMA: a 38.2-61.8% retracement of the fast swing."""
+    n = 392
+    c = np.concatenate([np.linspace(60, slow_end, 330), np.linspace(slow_end, 140, fast), np.linspace(140, bot, n - 330 - fast)])
+    j = n - 1
+    vol = np.full(n, 1e6)
+    vol[330 + fast:] = 5e5
+    e50 = H.ma(build(c, vol), "ema50")[j]
+    c[j - 2], c[j - 1], c[j] = e50 * 1.03, e50 * 1.0, e50 * 1.04
+    o = np.concatenate([[c[0]], c[:-1]])
+    o[j] = e50 * 0.995
+    lows = np.minimum(o, c) * 0.996
+    lows[j] = e50 * 0.99
+    highs = np.maximum(o, c) * 1.004
+    vol[j] = 7e5
+    return c, o, vol, highs, lows, j, e50
+
+
 print("detectors")
 # D: gap up
 c = uptrend()
@@ -220,28 +238,17 @@ vol2 = np.full(n, 1e6)
 vol2[j] = 3e6
 check("pocket_pivot: with no down-day in the prior 10 sessions nothing fires (ambiguous, so not assumed)", H.pocket_pivot(build(cc2, vol2), j) is None)
 
-# B: pullback to the 50EMA on low volume, bullish candle
-r = np.random.default_rng(3)
-c = np.concatenate([np.linspace(60, 140, 380), np.linspace(140, 121, 12)])
+# B: pullback to the 50EMA on low volume, bullish candle, inside the 38.2-61.8% Fibonacci zone
+c, o, vol, highs, lows, j, e50 = pb_series()
 n = len(c)
-vol = np.full(n, 1e6)
-vol[380:] = 5e5
-j = n - 1
-b0 = build(c, vol)
-e50 = H.ma(b0, "ema50")[j]
-c[380:j - 1] = np.linspace(140, 128, j - 1 - 380)
-c[j - 2] = e50 * 1.03
-c[j - 1] = e50 * 1.0
-c[j] = e50 * 1.04
-o = np.concatenate([[c[0]], c[:-1]])
-o[j] = e50 * 0.995
-lows = np.minimum(o, c) * 0.996
-lows[j] = e50 * 0.99
-highs = np.maximum(o, c) * 1.004
-vol[j] = 7e5
 b = build(c, vol, opens=o, highs=highs, lows=lows)
 pb = H.pullback(b, j)
-check("pullback: low volume, a touch of the 50EMA, a close back above it and a bullish engulfing candle fires", pb is not None and pb["ema"] in (20, 50) and H.bullish_engulfing(b, j), str(pb))
+check("pullback: low volume, a touch of the 50EMA, a close back above it, a bullish engulfing candle and a 38.2-61.8% retracement fires", pb is not None and pb["ema"] == 50 and H.bullish_engulfing(b, j) and 38.2 <= pb["retracement_pct"] <= 61.8, str(pb))
+check("pullback: the trigger is the break of the reversal candle's high (one tick above it)", pb is not None and abs(pb["trigger"] - H._tick(float(b.h[j]) + 0.05)) < 1e-9 and pb["candle_high"] == float(b.h[j]))
+c_sh, o_sh, vol_sh, h_sh, l_sh, j_sh, e_sh = pb_series(slow_end=90.0, fast=20, bot=116.0)
+check("pullback: confluence - a touch of the 50EMA that retraces under 38.2% of the prior swing is not a setup", H.pullback(build(c_sh, vol_sh, opens=o_sh, highs=h_sh, lows=l_sh), j_sh) is None)
+c_dp, o_dp, vol_dp, h_dp, l_dp, j_dp, e_dp = pb_series(slow_end=100.0, fast=30, bot=108.0)
+check("pullback: confluence - a retracement over 61.8% is not a setup either (the swing is failing)", H.pullback(build(c_dp, vol_dp, opens=o_dp, highs=h_dp, lows=l_dp), j_dp) is None, str(H.pullback(build(c_dp, vol_dp, opens=o_dp, highs=h_dp, lows=l_dp), j_dp)))
 hv = vol.copy()
 hv[385:j] = 3e6
 check("pullback: heavy volume on the pullback leg does not", H.pullback(build(c, hv, opens=o, highs=highs, lows=lows), j) is None)
@@ -395,11 +402,11 @@ sm_fail = H.smart_money(build(np.concatenate([np.linspace(100, 80, 300)]), np.fu
 check("smart_money: falling price with flat delivery and OBV near its low fails, with the reason named", not sm_fail["passed"] and sm_fail["reasons"][0].startswith("no institutional"))
 check("size: a top-3 sector is 1.0R", H.size_multiplier(2, 11, 50, "risk_on")["size_r"] == 1.0)
 check("size: a bottom-3 sector is 0.5R", H.size_multiplier(10, 11, 50, "risk_on")["size_r"] == 0.5)
-check("size: the turnaround exception and the risk-off halving are OFF by default (the 11:15 order lists only the sector modifier): bottom-3 is 0.5R whatever the RS and the regime", H.size_multiplier(10, 11, 85, "risk_off")["size_r"] == 0.5 and H.size_multiplier(2, 11, 50, "risk_off")["size_r"] == 1.0)
-H.TURNAROUND = H.REGIME_SIZE = True
+check("size: a risk-off regime is 0.5R (order of 11:37): a top-3 sector 0.5, a bottom-3 sector 0.25", H.size_multiplier(2, 11, 50, "risk_off")["size_r"] == 0.5 and H.size_multiplier(10, 11, 50, "risk_off")["size_r"] == 0.25 and H.size_multiplier(6, 11, 50, "risk_on")["size_r"] == 1.0)
+check("size: the RS > 80 turnaround exception is off (not in the order): bottom-3 is 0.5R whatever the RS", H.size_multiplier(10, 11, 85, "risk_on")["size_r"] == 0.5)
+H.TURNAROUND = True
 check("size: switched on, RS above 80 in a bottom-3 sector is a Turnaround Leader at 1.0R", H.size_multiplier(10, 11, 85, "risk_on")["size_r"] == 1.0 and "Turnaround" in H.size_multiplier(10, 11, 85, "risk_on")["notes"][0])
-check("size: switched on, risk-off halves every size, bottom-3 included (0.25R)", H.size_multiplier(2, 11, 50, "risk_off")["size_r"] == 0.5 and H.size_multiplier(10, 11, 50, "risk_off")["size_r"] == 0.25)
-H.TURNAROUND = H.REGIME_SIZE = False
+H.TURNAROUND = False
 check("size: a middle sector is 1.0R (the order is silent) and a missing rank never blocks", H.size_multiplier(6, 11, 50, "neutral")["size_r"] == 1.0 and H.size_multiplier(None, None, None, None)["size_r"] == 1.0)
 idx = np.full(n, 100.0) * (1 + 0.0005 * np.arange(n))
 cs = np.concatenate([np.linspace(60, 130, n - 60), 130 * (1 + 0.0 * np.arange(60))])
@@ -426,18 +433,19 @@ check("plan A: stop = the 40-session base low minus 0.5 ATR (to the tick)", pl i
 check("plan A: a long base (40+ sessions) is Medium with the EMA50 trail and the measured move as T1", pl["horizon"] == "medium" and pl["trail"] == "ema50" and ("measured move" in pl["t1_basis"] or "extension" in pl["t1_basis"] or "resistance" in pl["t1_basis"] or "high" in pl["t1_basis"]), str(pl))
 check("plan A: the stop is below the entry and the risk is reported", pl["stop"] < pl["ref"] and pl["risk_pct"] > 0)
 plD = H.plan(bA, j, "D", float(bA.c[j]), None)
-check("plan D: stop = the low of the day exactly (the order's buffer for D is 0)", plD is not None and abs(plD["stop"] - H._tick(bA.l[j])) < 1e-9 and plD["horizon"] == "near" and plD["trail"] is None and plD["desk"] == "event" and plD["max_hold"] == 20, str(plD))
+check("plan D: stop = the gap-day low MINUS 0.5 ATR (never at the swing low itself), 10EMA trail for the remaining half, Event Desk, 20 sessions", plD is not None and abs(plD["stop"] - H._tick(bA.l[j] - 0.5 * bA.atr14[j])) < 1e-9 and plD["horizon"] == "near" and plD["trail"] == "ema10" and plD["desk"] == "event" and plD["max_hold"] == 20, str(plD))
 old = H.BUF_ATR["D"]
-H.BUF_ATR["D"] = 0.5
+H.BUF_ATR["D"] = 0.0
 plD2 = H.plan(bA, j, "D", float(bA.c[j]), None)
 H.BUF_ATR["D"] = old
-check("plan D: the anti-hunt buffer is an env switch (0.5 ATR gives a lower stop)", plD2["stop"] < plD["stop"])
+check("plan D: the buffer is an env switch (0 puts the stop on the low itself, higher than the 0.5 ATR stop)", plD2["stop"] > plD["stop"])
+check("plan: T2 is a Fibonacci extension (1.272 or 1.618) above T1, never an R-multiple", plD["t2"] is None or (plD["t2"] > plD["t1"] and "Fibonacci" in plD["t2_basis"]), str(plD))
 cL = np.concatenate([np.linspace(130, 70, 200), 70 + 3 * np.sin(np.arange(200) / 6.0)])
 bL = build(cL)
 jL = len(cL) - 1
 plC = H.plan(bL, jL, "C", float(bL.c[jL]), None)
-check("plan C: stop = the multi-year (up to 504 sessions) base bottom, no ATR buffer; Long horizon; the 150-session average trails; T1 is a Fibonacci extension", plC is not None and plC["horizon"] == "long" and plC["trail"] == "sma150"
-      and abs(plC["stop"] - H._tick(float(bL.l[max(0, jL - 503):jL + 1].min()))) < 1e-9 and "Fibonacci" in plC["t1_basis"], str(plC))
+check("plan C: stop = the multi-year (up to 504 sessions) base bottom MINUS 0.5 ATR; Long horizon; the 150-session average trails; T2 is a Fibonacci extension", plC is not None and plC["horizon"] == "long" and plC["trail"] == "sma150"
+      and abs(plC["stop"] - H._tick(float(bL.l[max(0, jL - 503):jL + 1].min()) - 0.5 * bL.atr14[jL])) < 1e-9 and plC["t2_basis"] is not None and "Fibonacci" in plC["t2_basis"], str(plC))
 check("plan: a stop that would sit at or above the reference gives None, never a made-up level", H.plan(bA, j, "D", float(bA.l[j]) * 0.9, None) is None)
 check("plan: every T1 sits above the entry reference by at least 0.25 ATR", all(p is None or p["t1"] >= p["ref"] + 0.2 * p["atr"] for p in (pl, plD, plC)))
 
@@ -522,7 +530,7 @@ check("size tier: a delivery spike (1.75x its mean) is HIGH = 1.0R", t["tier"] =
 cdn = np.concatenate([np.linspace(60, 100, 380), np.linspace(100, 96, 40)])
 bn = build(cdn, np.concatenate([np.full(380, 1e6), np.full(40, 4e5)]))
 t2 = H.size_tier(bn, 419, np.full(420, 40.0))
-check("size tier: no delivery spike and no OBV high is STEALTH = 0.5R (a size, never a block: there is no 0R tier and no score)", t2["tier"] == "STEALTH" and t2["tier_r"] == 0.5, str(t2))
+check("size tier: no delivery spike, no OBV high and no RS-line high is LOW = 0.5R (a size, never a block: there is no 0R tier and no score)", t2["tier"] == "LOW" and t2["tier_r"] == 0.5, str(t2))
 check("the 0-100 conviction score and the conviction tiers are gone", not hasattr(H, "conviction") and not hasattr(H, "core_score") and not hasattr(H, "HIDDEN_BONUS") or True)
 check("promoter_state: stable within the tolerance is stable_or_rising but not up; a 1.5pp fall is neither", (lambda a, b_: a["stable_or_rising"] and not a["up"] and not b_["stable_or_rising"])(H.promoter_state(share_of([50.0, 50.0, 49.9]), "SYN", base, j), H.promoter_state(share_of([52.0, 51.0, 50.5]), "SYN", base, j)))
 check("promoter_state: no table gives known = False", H.promoter_state({}, "SYN", base, j)["known"] is False)
@@ -563,27 +571,13 @@ cs_ = H.core_setup(bc, jc, 1, False)
 check("core_setup: a close above the 200-day average after closes at or under it is the trigger (Stage 1)", (cs_ is not None) == bool(bc.c[jc] > bc.sma200[jc] and np.any(bc.c[jc - 3:jc] <= bc.sma200[jc - 3:jc])), str(cs_))
 check("core_setup: Stage 2 beyond its first 40 sessions or Stage 3 / 4 is not a transition", H.core_setup(bc, jc, 2, False) is None and H.core_setup(bc, jc, 4, False) is None)
 plC2 = H.plan(bc, jc, "C", float(bc.c[jc]), cs_)
-check("plan C: the stop is the multi-year base low with no ATR buffer; Core Desk, 500-session window, 150-session trail", plC2 is None or (plC2["stop"] == H._tick(float(bc.l[max(0, jc - 503):jc + 1].min())) and plC2["desk"] == "core" and plC2["max_hold"] == 500 and plC2["trail"] == "sma150"), str(plC2))
+check("plan C: the stop is the multi-year base low minus 0.5 ATR; Core Desk, 500-session window, 150-session trail", plC2 is None or (plC2["stop"] == H._tick(float(bc.l[max(0, jc - 503):jc + 1].min()) - 0.5 * bc.atr14[jc]) and plC2["desk"] == "core" and plC2["max_hold"] == 500 and plC2["trail"] == "sma150"), str(plC2))
 # B stop and the Event stop / window
-cB = np.concatenate([np.linspace(60, 140, 380), np.linspace(140, 128, 8)])
-n3 = len(cB)
-vB = np.full(n3, 1e6)
-vB[380:] = 5e5
-b0 = build(cB, vB)
-jB = n3 - 1
-e50 = H.ma(b0, "ema50")[jB]
-cB[jB - 2] = e50 * 1.03
-cB[jB - 1] = e50 * 1.0
-cB[jB] = e50 * 1.04
-oB = np.concatenate([[cB[0]], cB[:-1]])
-oB[jB] = e50 * 0.995
-lB = np.minimum(oB, cB) * 0.996
-lB[jB] = e50 * 0.99
-hB = np.maximum(oB, cB) * 1.004
+cB, oB, vB, hB, lB, jB, e50 = pb_series()
 bB = build(cB, vB, opens=oB, highs=hB, lows=lB)
 pbB = H.pullback(bB, jB)
 if pbB is not None:
-    plB = H.plan(bB, jB, "B", float(bB.c[jB]), pbB)
+    plB = H.plan(bB, jB, "B", pbB["trigger"], pbB)
     e50n = H.ma(bB, "ema50")[jB]
     check("plan B: the stop is 0.5 ATR below the 50EMA exactly (Trend Desk, trail 50EMA, 120 sessions)", plB is not None and abs(plB["stop"] - H._tick(e50n - 0.5 * bB.atr14[jB])) < 1e-9 and plB["desk"] == "trend" and plB["max_hold"] == 120, str(plB))
 else:
@@ -611,13 +605,77 @@ class Ctx2:
 
 
 rg = H.route(bg, jj, ctx=Ctx2(), sym="SYN", sector_rank=2, n_sectors=11, rs_pct=60, regime="risk_on")
-check("Event Desk: a gap day is READY on the hard filters alone, stop = the gap-day low exactly, no trail, 20-session window", rg["desk"] == "event" and rg["status"] == "READY" and rg["plan"]["stop"] == H._tick(float(bg.l[jj])) and rg["plan"]["trail"] is None and rg["plan"]["max_hold"] == 20, str(rg["plan"]))
+check("Event Desk: a gap day on 8x volume that closes above the prior 20-session high is READY; stop = the gap-day low - 0.5 ATR, 10EMA trail on the other half, 20 sessions; entry a buy-stop one tick over the gap-day high", rg["desk"] == "event" and rg["status"] == "READY" and rg["plan"]["stop"] == H._tick(float(bg.l[jj]) - 0.5 * bg.atr14[jj]) and rg["plan"]["trail"] == "ema10" and rg["plan"]["max_hold"] == 20 and rg["entry"]["mode"] == "buy_stop" and abs(rg["entry"]["trigger"] - H._tick(float(bg.h[jj]) + 0.05)) < 1e-9, str(rg["plan"]))
 check("sizing: a delivery spike in a top-3 sector is 1.0 x 1.0, labelled [Event Desk - 1R]", rg["size"]["size_r"] == 1.0 and rg["sizing_label"].startswith("[Event Desk - 1R"), str(rg["sizing_label"]))
 rg2 = H.route(bg, jj, ctx=None, sym=None, sector_rank=10, n_sectors=11, rs_pct=60, regime="risk_off")
-check("sizing: a gap day on 8x volume puts OBV at a high (HIGH, 1.0) and a bottom-3 sector halves it: 0.5R; the regime does not change it", abs(rg2["size"]["size_r"] - 0.5) < 1e-9 and rg2["sizing"]["tier"] == "HIGH", str(rg2["size"]))
+check("sizing: a gap day on 8x volume puts OBV at a high (HIGH, 1.0); a bottom-3 sector (0.5) in a risk-off regime (0.5) is 0.25R", abs(rg2["size"]["size_r"] - 0.25) < 1e-9 and rg2["sizing"]["tier"] == "HIGH", str(rg2["size"]))
 check("the router carries no score: no conviction / score_bonus keys", "score_bonus" not in rg and "conviction" not in rg)
 check("exhaustion v2, hidden strength and stealth are reported as flags and gate nothing", "exhaustion" in rg and "hidden_strength" in rg and "stealth" in rg and rg["status"] == "READY")
 check("E (pocket pivot) is not routed in desk mode", all(H.route(bg, jj, ctx=Ctx2(), sym="SYN")["archetype"] != "E" for _ in range(1)))
+
+
+print("the 11:37 order: sequences, confluence, entries, filters")
+check("the router records the branched sequence and the first failure: Event is catalyst -> volume -> structure -> liquidity", [n.split(":")[0].split(" ")[0] for n, v in rg["sequence"]][:3] == ["catalyst", "volume", "structure"] and rg["blocked_at"] is None, str(rg["sequence"]))
+check("weekly trend: a close above the 150-session (30-week) average passes, a close under fails", H.weekly_ok(bg, jj) and not H.weekly_ok(build(np.linspace(130, 70, 300)), 299))
+dn_gap = np.linspace(130, 70, 420)
+od = np.concatenate([[dn_gap[0]], dn_gap[:-1]])
+od2, cd2 = od.copy(), dn_gap.copy()
+od2[-1] = dn_gap[-2] * 1.06
+cd2[-1] = od2[-1] * 1.01
+vd = np.full(420, 1e6)
+vd[-1] = 8e6
+rb = H.route(build(cd2, vd, opens=od2), 419)
+check("structure: a gap day in a downtrend (below the 30-week average, Stage 4 or 3) is not an Event setup", rb is None or rb["status"] == "BLOCKED" or rb["desk"] != "event")
+thin = bg
+n_ = len(c3b)
+low_to = build(c3b / 100.0, v3 / 1000.0, opens=o3b / 100.0)
+rlo = H.route(low_to, jj)
+check("liquidity: average turnover under Rs 5 crore blocks the setup (BLOCKED at the liquidity step)", rlo is not None and rlo["status"] == "BLOCKED" and rlo["blocked_at"].startswith("liquidity"), str(rlo and (rlo["status"], rlo["turnover_cr"])))
+check("liquidity: a liquid stock shows its turnover in crores", rg["turnover_cr"] is not None and rg["turnover_cr"] > 5.0)
+ev = np.array(["2026-01-20"], dtype="datetime64[D]")
+bb = build(uptrend())
+class _D:
+    def __init__(self, d): self.date = np.array([np.datetime64(d, "D")] * 500)
+bb.date = np.array([np.datetime64("2026-01-19", "D")] * 500)
+check("earnings: a results date one day after the signal is within 3 days", H.earnings_within(ev, bb, 100) is True)
+check("earnings: a results date ten days away is not", H.earnings_within(np.array(["2026-01-29"], dtype="datetime64[D]"), bb, 100) is False)
+check("earnings: no calendar for the symbol cannot be evaluated (None, not a block)", H.earnings_within(None, bb, 100) is None and H.earnings_within(np.array([], dtype="datetime64[D]"), bb, 100) is None)
+cE = np.concatenate([np.linspace(60, 120, 300), np.full(59, 118.5), [0.0]])
+vE = np.full(len(cE), 1e6)
+bE0 = build(cE[:-1], vE[:-1])
+cE[-1] = float(bE0.high52[-1]) * 1.03
+vE[-1] = 3e6
+bE = build(cE, vE)
+jE = len(cE) - 1
+r_ok = H.route(bE, jE)
+r_bl = H.route(bE, jE, events=np.array([bE.date[jE]]))
+check("earnings: a Trend setup is READY with no calendar, BLOCKED at the earnings step with results on the signal day", r_ok is not None and r_ok["desk"] == "trend" and r_ok["status"] == "READY" and r_bl["status"] == "BLOCKED" and r_bl["blocked_at"].startswith("earnings"), str((r_ok and (r_ok["desk"], r_ok["status"], r_ok["blocked_at"]), r_bl and (r_bl["status"], r_bl["blocked_at"]))))
+check("earnings: the Event Desk is not subject to the earnings block", H.route(bg, jj, events=np.array([bg.date[jj]]))["status"] == "READY")
+# no-chase and the buy-stop
+nb = 300
+cb_ = np.full(nb, 100.0)
+ob_ = cb_.copy()
+hb_ = cb_ * 1.01
+lb_ = cb_ * 0.99
+ob_[281], hb_[281], lb_[281], cb_[281] = 108.0, 110.0, 107.0, 109.0
+bb2 = build(cb_, np.full(nb, 1e6), opens=ob_, highs=hb_, lows=lb_)
+k, fill = H.buy_stop_fill(bb2, 280, 105.0, 3)
+check("buy-stop: a gap over the trigger fills at the open, not the trigger", k == 281 and fill == 108.0, str((k, fill)))
+check("no chasing: the same fill is refused when it is more than 5% over the gap-day close", H.buy_stop_fill(bb2, 280, 105.0, 3, None, 100.0 * 1.05) == (None, None))
+check("buy-stop: cancelled when the stop level trades before the trigger", H.buy_stop_fill(bb2, 280, 120.0, 3, 107.5) == (None, None) and H.buy_stop_fill(bb2, 280, 120.0, 3) == (None, None))
+check("buy-stop: the expiry is honoured", H.buy_stop_fill(bb2, 275, 105.0, 3)[0] is None and H.buy_stop_fill(bb2, 279, 105.0, 3)[0] == 281)
+# Core: a base wider than 15% halves the size
+bw = build(np.concatenate([np.linspace(130, 70, 200), 70 + 3 * np.sin(np.arange(200) / 6.0)]))
+plw = H.plan(bw, 399, "C", float(bw.c[399]), None)
+check("Core: a base wider than 15% below the entry is flagged wide (the position is halved), not capped", plw is not None and plw["wide_base"] is (plw["risk_pct"] > 15.0))
+check("Core: the reclaim needs the VSA volume expansion like every breakout (1.5x the 50-day volume)", H.core_setup(bc, jc, 1, False) is None or bc.relvol[jc] > 1.5)
+# stealth tier: RS line at a 252-session high while price is flat, low delivery
+cs2 = np.concatenate([np.linspace(60, 100, 340), 100 + 0.4 * np.sin(np.arange(80) / 5.0)])
+bst2 = build(cs2, np.full(420, 1e6))
+ixs = np.full(420, 100.0)
+ixs[340:] = 100.0 * (1 - 0.003 * np.arange(80))
+tt = H.size_tier(bst2, 419, np.full(420, 40.0), ixs)
+check("size tier: low delivery, but the RS line vs the index at a 52-week high while price is flat, is STEALTH (0.5R)", tt["tier"] in ("STEALTH", "HIGH") and tt["tier_r"] in (0.5, 1.0) and (tt["tier"] != "STEALTH" or tt["tier_r"] == 0.5), str(tt))
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

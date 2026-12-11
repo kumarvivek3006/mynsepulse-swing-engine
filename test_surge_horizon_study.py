@@ -87,5 +87,33 @@ check("render names the reading rule, the windows, the win rate and the three de
 rule = [out["desks"]["trend"][k]["M1"]["rule"] for k in ("A", "B") if out["desks"]["trend"][k].get("M1")]
 check("rule verdicts are well-formed", all(r in ("PASS", "NOT MET", "NO ESTIMATE") for r in rule), str(rule))
 
+print("Event Desk on a synthetic market with injected gap days")
+data2 = SM.make_market(n_stocks=40, n_days=760, seed=33)
+for sym in list(data2.frames)[:30]:
+    df = data2.frames[sym].copy().reset_index(drop=True)
+    for pos in (350, 480, 560):
+        cp = float(df.at[pos - 1, "close"])
+        f = 1.06 * cp / float(df.at[pos, "open"])
+        df.loc[pos:, ["open", "high", "low", "close"]] = df.loc[pos:, ["open", "high", "low", "close"]].to_numpy() * f
+        o_ = cp * 1.06
+        df.at[pos, "open"], df.at[pos, "close"] = o_, o_ * 1.025
+        df.at[pos, "high"], df.at[pos, "low"] = o_ * 1.025 * 1.01, o_ * 0.995
+        df.at[pos, "volume"] = 8.0 * float(df["volume"].iloc[pos - 50:pos].mean())
+    data2.frames[sym] = df
+ctx2 = SD.SurgeCtx(panels=BT.build_panels(data2), data=data2)
+out2 = {}
+HS.compute(ctx2, out2)
+A2 = HS.collect(ctx2)
+S2 = A2["sig"]
+dm = S2["arch"] == "D"
+check("injected gap days produce Event Desk signals with the buy-stop entry as the primary line and the next open as the second line", dm.sum() > 10 and set(S2["entry"][dm & (S2["var"] == "primary")].tolist()) <= {"buy_stop"} and set(S2["entry"][dm & (S2["var"] == "open")].tolist()) <= {"next_open"}, str((int(dm.sum()), set(S2["var"][dm].tolist()))))
+check("no Event trade lasts longer than 20 sessions (both halves counted)", all(h <= 20 and h2 <= 20 for h, h2 in zip(S2["hold1"][dm], S2["hold2"][dm])))
+check("Event E[R] is Model 2: 50% at T1 and 50% trailed on the 10EMA; the exit kinds are stop / t1+... / trail / time", all(k.startswith("t1+") or k in ("stop", "trail", "time", "open") for k in S2["kind2"][dm].tolist()), str(set(S2["kind2"][dm].tolist())))
+check("every Event trade has T1 above the fill and the stop below it", (S2["risk_pct"][dm] > 0).all() and (S2["rr_t1"][dm] > 0).all())
+ev2 = out2["desks"]["event"]
+check("the Event block carries E[R] (M2), win rate, the next-open sensitivity and the no-pivot sensitivity", "M2" in ev2["D"] and "win_pct" in ev2["D"]["M2"] and ev2["D_next_open"].get("signals", 0) > 0 and "D_no_pivot_requirement" in ev2)
+md2 = HS.render(out2)
+check("the Event section prints WIN RATE and the 10EMA exit", "WIN RATE" in md2.split("## TREND DESK")[0] and "10EMA" in md2.split("## TREND DESK")[0])
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
