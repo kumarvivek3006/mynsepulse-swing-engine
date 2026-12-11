@@ -404,6 +404,23 @@ def _lows(key_rows: list[tuple[str, str]], quotes: dict) -> dict:
     return out
 
 
+def _l12_gate(it: dict, d: dict, pack, note, b, j, day_volume, now: datetime, as_of, mode: str):
+    """Layer 12 completion (surge_l12.py) for one fire the monitor is about to record. off: nothing. shadow: compute and LOG only (returns None, so nothing changes).
+    on: returns the verdict; a verdict that is not `triggered` stops the insert (NOT TRIGGERED, reason logged). An error inside Layer 12 under `on` is NOT TRIGGERED too (loud, never a pass)."""
+    if mode == "off":
+        return None
+    import surge_l12 as L12
+    import surge_v3 as V3
+    try:
+        v = L12.fire_verdict(it, d, pack, note, b, j, day_volume, now, as_of, now.astimezone(IST).date())
+    except Exception as exc:                                                            # noqa: BLE001
+        log.exception("layer 12 verdict for %s/%s failed", it["symbol"], it["horizon"])
+        v = {"triggered": False, "reasons": ["l12_error"], "error": f"{type(exc).__name__}: {exc}"[:120]}
+    V3.emit("L12", {"mode": mode, "symbol": it["symbol"], "horizon": it["horizon"], "leg": d.get("leg"), "entry": d.get("entry"), "at": now.isoformat(), "triggered": v["triggered"], "reasons": v["reasons"],
+                    "volume": v.get("volume"), "validity": v.get("validity"), "levels": v.get("levels"), "live_outcome": "promoted" if (pack is not None and note is None) else "recorded_not_promoted"})
+    return v if mode == "on" else None
+
+
 # ---------------------------------------------------------------------------------------------- one poll
 def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now: datetime, bars_for=None) -> dict:
     """One monitoring poll against the stored report. Returns the summary that is also written to the heartbeat. RAISES when there was something to watch and no quote came back, or the
@@ -438,6 +455,9 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
     bars_for = bars_for or (lambda sym: store.bars_for(sym, as_of))
     cache: dict = {}
     fired, tracked, reverted, problems, touches = [], 0, 0, [], []
+    import surge_v3 as V3
+    l12_mode = V3.resolve("l12")
+    l12_blocked: list[dict] = []
     methods = {"ohlc_low": 0, "daily_low_fallback": 0, "ltp_only": 0}
     qmap = _quote_map(rows, quotes)
     quote_keys = sorted({k for q in qmap.values() for k in q})
@@ -479,6 +499,11 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
             except Exception as exc:                                                    # noqa: BLE001
                 log.exception("levels for %s/%s failed", sym, hn)
                 pack, note = None, f"levels_failed: {type(exc).__name__}"
+        v3 = _l12_gate(it, d, pack, note, b, j, vols.get(sym), now, as_of, l12_mode)
+        if v3 is not None and not v3["triggered"]:                                      # Layer 12 `on`: NOT TRIGGERED, nothing is written, the next poll asks again
+            l12_blocked.append({"symbol": sym, "horizon": hn, "leg": d["leg"], "reasons": v3["reasons"]})
+            problems.append(f"{sym}/{hn}: NOT TRIGGERED ({', '.join(v3['reasons'])})")
+            continue
         ok = pack is not None and note is None
         lv = (pack or {}).get("lv") or {}
         rec = {"symbol": sym, "report_date": as_of, "horizon": hn, "state": "READY", "state_changed_at": now, "eod_state": it["eod_state"], "trigger_kind": it["kind"] if d["leg"] == "pivot_break" else "pullback_reclaim",
@@ -500,7 +525,8 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
     return {"status": "ok", "at": now.isoformat(), "report_as_of": str(as_of), "monitored": len(items), "symbols": len(wanted), "quotes": len(ltp), "missing": (unmatched + no_key)[:20],
             "touch_detection_method": top, "touch_methods": methods, "quote_keys": quote_keys, "ohlc_keys": ohlc_keys, "ohlc_low_present": len(lows), "daily_lows_loaded": len(dlows),
             "legs": {"pivot": len(items), "pullback": sum(1 for i in items if i.get("pullback")), "triggers_watched": len(items) + sum(1 for i in items if i.get("pullback"))},
-            "low_quotes": len(lows), "new_touches": touches[:20], "fired": fired, "tracked": tracked, "reverted": reverted, "problems": problems[:20]}
+            "low_quotes": len(lows), "new_touches": touches[:20], "fired": fired, "tracked": tracked, "reverted": reverted, "problems": problems[:20],
+            **({"l12_blocked": l12_blocked[:20]} if l12_mode == "on" else {})}
 
 
 def run(conn, fetch_quotes, now: datetime | None = None, report: dict | None = None) -> dict:

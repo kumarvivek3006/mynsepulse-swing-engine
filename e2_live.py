@@ -96,6 +96,31 @@ def shadow_scan(conn) -> dict:
     return scan(conn, "postclose")
 
 
+def _l12_event(picks: list, bars_cache: dict, as_of: str):
+    """Layer 12 on the Event Desk path (surge_l12.event_pick_check): valid levels and gap-day volume >= 5x the 20-day average, for the Event gap detectors (episodic_pivot, gap_and_go) that are not shadowed.
+    SURGE_V3_L12 off: nothing runs (None). shadow: every check is LOGGED (`SURGE|V3|L12|`), nothing changes (None). on: returns the blocked rows so the caller drops them from the picks.
+    Per-pick isolation: an error inside the check is logged and, under `on`, blocks that pick (loud, never a pass); under shadow it changes nothing."""
+    import surge_v3 as V3
+    mode = V3.resolve("l12")
+    if mode == "off":
+        return None
+    import surge_l12 as L12
+    blocked_rows, blocked_reasons = [], []
+    for r in picks:
+        if r.get("detector") not in ("episodic_pivot", "gap_and_go") or r.get("shadow"):
+            continue
+        try:
+            v = L12.event_pick_check(r, bars_cache.get(r["symbol"]))
+        except Exception as exc:                                 # noqa: BLE001
+            log.exception("layer 12 event check for %s/%s failed", r.get("symbol"), r.get("detector"))
+            v = {"ok": False, "reasons": ["l12_error"], "error": f"{type(exc).__name__}: {exc}"[:120], "symbol": r.get("symbol"), "detector": r.get("detector")}
+        V3.emit("L12", {"mode": mode, "path": "event_gap", "as_of": as_of, **v})
+        if mode == "on" and not v["ok"]:
+            blocked_rows.append(r)
+            blocked_reasons.append(v["reasons"])
+    return {"blocked_rows": blocked_rows, "blocked_reasons": blocked_reasons} if mode == "on" else None
+
+
 def scan(conn, mode: str = "postclose", data=None, extra: dict | None = None) -> dict:
     """
     One scan of the whole universe: every detector on every symbol, hard gates, scoring, the
@@ -269,6 +294,11 @@ def scan(conn, mode: str = "postclose", data=None, extra: dict | None = None) ->
     if not provisional:
         put(conn, LOG_KEY, flog)
 
+    picks_out = [r for r in rows if r["selected"]]
+    l12_event = _l12_event(picks_out, bars_cache, str(last.date()))
+    if l12_event is not None:                                    # SURGE_V3_L12=on only: an Event pick without valid levels or the 5x gap volume is NOT PUBLISHED
+        picks_out = [r for r in picks_out if r not in l12_event["blocked_rows"]]
+
     lag = (pd.Timestamp.now(tz="Asia/Kolkata").normalize().tz_localize(None) - last.normalize()).days
     out = {"as_of": str(last.date()), "as_of_lag_days": int(lag), "generated_at": pd.Timestamp.now("UTC").isoformat(timespec="seconds"),
            "mode": "shadow", "scan_mode": mode, "scoring": SC.scoring_mode(), "provisional": provisional,
@@ -279,10 +309,12 @@ def scan(conn, mode: str = "postclose", data=None, extra: dict | None = None) ->
            "gated_by_detector": {f"{d_}|{g}": int(n) for (d_, g), n in sorted(gated_det.items())},
            "rank_by_detector": rank_by_det, "selected_scores": sel_scores, "cutoff_score": min(sel_scores) if sel_scores else None,
            "candidates": len(rows), "selected": len(sel), "not_selected_reasons": dict(rej),
-           "picks": [r for r in rows if r["selected"]], "all_candidates": rows[:150],
+           "picks": picks_out, "all_candidates": rows[:150],
            "forward_log": forward_summary(flog) if not provisional else None, "log_resolved_this_run": resolved,
            "shadow_detectors": sorted(SHADOW_DETECTORS), "publish_only": sorted(PUBLISH_DETECTORS),
            "note": "Shadow mode: recorded only. Nothing here is published to signals."}
+    if l12_event is not None:
+        out["v3_l12_event_blocked"] = [{"symbol": r["symbol"], "detector": r["detector"], "reasons": r_} for r, r_ in zip(l12_event["blocked_rows"], l12_event["blocked_reasons"])]
     if extra:
         out.update(extra)
     put(conn, INTRADAY_KEY if provisional else LATEST_KEY, out)
