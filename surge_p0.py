@@ -284,6 +284,8 @@ def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms) -> dict:
         rec["shadow"], rec["size_r"], rec["size_label"] = "hard_zero", 0.0, "hard zero: " + ",".join(r for r, _v in hz)
         rec["conversions"] = []
     rec["hard_zero"] = [r for r, _v in hz]
+    if res is not None and b is not None and j is not None:
+        rec["_in"] = (res, b, j, len((rec.get("quality_fails") or {}).get("soft", [])))      # for the D2 sizing shadow; never logged
     for rule, val in hz:
         _emit("HARDZERO", {"d": d, "h": hn, "s": s, "rule": rule, "value": val, "live_exit": live_exit})
     if rec["shadow"] == "converted" or (live_exit == "surfaced" and rec["conversions"]):

@@ -36,6 +36,7 @@ import surge_range as RG
 import surge_trigger_types as TT
 import surge_layer13 as L13
 import surge_layers_a as LA
+import surge_p0_size as SZ                                                          # D2 shadow (SURGE_P0_SIZINGV2): log lines only
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
 
 log = logging.getLogger("surge.report")
@@ -499,7 +500,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                                **({"excluded": excluded[:MAX_ROWS], "watch_groups": watch_groups} if TT_MODE == "on" else {}),
                                "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejected_by_risk_cap": rejects[:CAP_REJECTS_MAX],
                                "rejection_line": rejection_line(counts)}
-        P0.shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, {r["symbol"] for r in rows}, counts)    # shadow log lines only; never raises, never touches `out`
+        d1_recs = P0.shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, {r["symbol"] for r in rows}, counts)    # shadow log lines only; never raises, never touches `out`
+        SZ.shadow_horizon(ctx, hn, i, as_of, cand, rows, skipped, d1_recs)                              # D2 sizing v2 shadow (SURGE_P0_SIZINGV2): log lines only
     out["summary"] = summary(out)
     return out
 
