@@ -184,6 +184,20 @@ try:
     check("the premarket slots are registered Mon-Fri: Engine 2 (the Event Desk's scan) at 08:00, the position engine at 08:15", "hour='8', minute='0'" in j_sh.get("engine2_premarket", "") and "mon-fri" in j_sh.get("engine2_premarket", "") and "hour='8', minute='15'" in j_sh.get("premarket", "") and "mon-fri" in j_sh.get("premarket", ""), str((j_sh.get("premarket"), j_sh.get("engine2_premarket"))))
     check("the 18:30 postclose and the hourly intraday slots are registered", "hour='18', minute='30'" in j_sh.get("postclose", "") and "intraday" in j_sh and "engine2_postclose" in j_sh and "engine2_intraday" in j_sh)
     check("the Engine 2 event desk publishes through the same jobs (premarket / intraday / postclose scans) and the report boot job exists", {"engine2_premarket", "engine2_intraday", "engine2_postclose"} <= set(jobs_by_master["shadow_all"]) and "surge_report_boot" in jobs_by_master["shadow_all"])
+    code = f"""
+import os, sys
+sys.path.insert(0, {ROOT!r})
+os.environ.setdefault("DATABASE_URL", "postgresql://x:y@localhost:1/z")
+from apscheduler.schedulers.background import BackgroundScheduler
+BackgroundScheduler.start = lambda self, *a, **k: None
+import scheduler as SC
+SC._kill_switch_active = lambda *a, **k: False
+print(sorted(j.id for j in SC.start().get_jobs()))
+"""
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith("SURGE_")}
+    ids_off = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=base_env).stdout.strip()
+    ids_on = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**base_env, "SURGE_P0_PERSIST": "on"}).stdout.strip()
+    check("surge_shadow_rows persistence adds exactly two jobs (5-minute flush, daily 03:40 cleanup) and only when SURGE_P0_PERSIST=on; with it off the job list is the unchanged one", ids_off.startswith("[") and ids_off == str(jobs_by_master["off_all"]) and set(eval(ids_on)) - set(eval(ids_off)) == {"surge_shadow_flush", "surge_shadow_cleanup"} and set(eval(ids_off)) <= set(eval(ids_on)), ids_on[:300])
     # the callables run their code paths with the master in shadow
     setenv("shadow")
     calls = {}
@@ -230,6 +244,10 @@ recs = MB.collect(lctx, [cal[-1 - k] for k in (60, 90, 120)])
 a = MB.analyze(recs)
 check("the pipeline runs end to end: rows, fills, every component table, no exception", a["rows"] == len(recs) > 0 and a["filled"] > 0 and {"l12_volume_lookahead", "l12_validity", "l11", "l10", "taxonomy_paired", "confluence", "confluence_rho"} <= set(a))
 check("every record carries the component readings (Layer 10, Layer 11, tags, confluence count, volume, age) and the simulated R", all({"l10", "l11", "tags", "n_agree", "relvol20_signal", "setup_age", "r"} <= set(r) for r in recs))
+tv = a["t1_variants"]
+check("the three T1 variants run on the same rows (no floor, floor 1.5/3R, floor + Fibonacci stand-in) and each reports tagged / actionable / rejected / simulated counts", set(tv) == {"no_floor", "floor1.5_ceil3", "floor1.5_ceil3_fib"} and all(v["rows"] == a["rows"] for v in tv.values()) and all("t1v" in r for r in recs))
+check("a floor can only reject or push T1 out, never add setups: no_floor actionable >= floor actionable, and the stand-in recovers some of what the literal rule rejects", tv["no_floor"]["actionable"] >= tv["floor1.5_ceil3"]["actionable"] and tv["floor1.5_ceil3_fib"]["actionable"] >= tv["floor1.5_ceil3"]["actionable"] and tv["no_floor"]["rejected_no_structural_target"] == 0)
+check("under a floor no simulated T1 pays under 1R (the walk worked on every row)", tv["floor1.5_ceil3"]["rr_t1_under_1"] == 0 and tv["floor1.5_ceil3_fib"]["rr_t1_under_1"] == 0, str(tv))
 check("n < 100 is INCONCLUSIVE in every cell, never a pass", MB.stat([0.5] * 99)["verdict"] == "inconclusive" and MB.stat(list(np.random.default_rng(1).normal(0.5, 0.2, 200)))["verdict"] == "positive" and MB.stat(list(np.random.default_rng(1).normal(-0.5, 0.2, 200)))["verdict"] == "negative" and MB.stat(list(np.random.default_rng(1).normal(0.0, 1.0, 200)))["verdict"] == "no edge shown")
 check("all cells on this small sample are inconclusive (the rule does its job)", a["baseline"]["verdict"] == "inconclusive" and all(v["verdict"] == "inconclusive" for t in (a["l11"], a["l10"], a["confluence"]) for v in t.values()))
 check("the OBV check runs and decides on |rho| < 0.5", MB.obv_correlation(lctx, stride=60)["decision"] is not None)

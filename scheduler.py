@@ -702,6 +702,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("Verification reconciliation not scheduled (live scheduler unaffected)")
 
+    try:                                              # Surge shadow rows (SURGE_P0_PERSIST=on only): flush + 90-day cleanup; isolated like the others
+        import surge_shadow_store
+        surge_shadow_store.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("surge_shadow_rows not scheduled (live scheduler unaffected)")
+
     try:                                              # Surge intraday trigger monitor; isolated: a failure here must never stop the live scheduler
         import surge_triggers
         if surge_triggers.MODE == "on":

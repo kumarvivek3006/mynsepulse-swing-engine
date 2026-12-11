@@ -37,6 +37,39 @@ TRAIL = {"near": "ema10", "medium": "ema50", "long": "sma150"}
 TRAIL_TEXT = {"near": "exit at the next open after a close below the 10EMA", "medium": "exit at the next open after a close below the 50EMA (about the 10-week average)",
               "long": "exit at the next open after a close below the 30-week average (150 sessions); ignore daily noise"}
 DESKS_ON = os.environ.get("SURGE_HZ_DESKS", "1") == "1"                     # owner, 11 Dec 11:11 IST: three desks (Event / Trend / Core) with their own holding periods
+
+
+class T1Policy:
+    """How T1 is chosen from the structural resistances (owner's ruling of 12 Dec 03:51 IST). Constructor args, so the real-data mini-backtest can run each variant:
+      floor_r      T1 = the nearest structural resistance paying at least this many R from the entry; a nearer one is walked past to the next resistance above it. 0 = NO FLOOR (the 11 Dec rule: the nearest, whatever it pays)
+      ceiling_r    no structural resistance at or under this many R = the setup is NOT ACTIONABLE, reason "no_structural_target" (setup validity, not a hard block)
+      fib_fallback False = the literal ruling (only structure counts; a stock with no resistance above is not actionable); True = a Fibonacci extension inside [floor, ceiling] R may stand in, said so
+    """
+
+    def __init__(self, floor_r: float = 1.5, ceiling_r: float = 3.0, fib_fallback: bool = False):
+        if floor_r < 0 or (floor_r > 0 and ceiling_r <= floor_r):
+            raise ValueError("T1Policy needs 0 <= floor_r < ceiling_r")
+        self.floor_r, self.ceiling_r, self.fib_fallback = float(floor_r), float(ceiling_r), bool(fib_fallback)
+
+    def label(self) -> str:
+        return "no_floor" if self.floor_r <= 0 else f"floor{self.floor_r:g}_ceil{self.ceiling_r:g}" + ("_fib" if self.fib_fallback else "")
+
+
+NO_FLOOR = T1Policy(0.0, 0.0)
+
+
+def _policy_from_env() -> T1Policy:
+    raw = os.environ.get("SURGE_V3_T1_FLOOR", "1.5:3.0").strip().lower()          # "off" | "<floor>:<ceiling>" | "<floor>:<ceiling>:fib"
+    if raw in ("off", "0", ""):
+        return NO_FLOOR
+    try:
+        p = raw.split(":")
+        return T1Policy(float(p[0]), float(p[1]) if len(p) > 1 else 3.0, len(p) > 2 and p[2] == "fib")
+    except (ValueError, IndexError):
+        return T1Policy()                                                          # an unreadable value falls back to the ruling, never to silence
+
+
+T1_POLICY = _policy_from_env()
 DESK_OF = {"D": "event", "A": "trend", "B": "trend", "E": "trend", "C": "core"}   # owner, 11 Dec 17:02 IST: all five archetypes route into the three desks; E (pocket pivot) rides the Trend Desk (my assignment: the order does not say which)
 DESK = {"event": {"label": "Event Desk", "weeks": "1-8 weeks", "max_hold": int(_f("SURGE_HZ_EVENT_HOLD", "20")), "trail": "ema10", "horizon": "near",
                   "trail_text": "exit 50% at T1 (the first structural resistance), trail the other 50% on the 10EMA (exit at the next open after a close below it)"},
@@ -319,7 +352,27 @@ def core_setup(b, j: int, stg: int | None, early: bool) -> dict | None:
     return {"trigger": "reclaim of the 200-day average", "sma200": float(s200[j]), "stage": stg, "early_stage2": bool(early), "relvol": float(b.relvol[j])}
 
 
-def plan(b, j: int, arch: str, ref: float, info: dict | None = None) -> dict | None:
+
+def pick_t1(ref: float, stop: float, pool: list, fib: list, gap: float, pol: T1Policy) -> tuple[tuple | None, str | None]:
+    """(t1 as (price, basis) or None, rejection reason or None). `pool` = structural resistances ascending, `fib` = Fibonacci extensions (price, label). Pure, so the walk is testable on a hand-built ladder."""
+    if pol.floor_r <= 0:                                                    # NO FLOOR: the 11 Dec rule, unchanged
+        t1 = pool[0] if pool else None
+        if t1 is None:
+            t1 = next((f for f in fib if f[0] > ref + gap), None)
+            if t1 is not None:
+                t1 = (t1[0], t1[1] + " (no structural resistance above)")
+        return t1, None
+    d = ref - stop                                                          # FLOOR: nearest structural resistance paying >= floor_r; none within ceiling_r = not actionable
+    lo, hi = ref + pol.floor_r * d, ref + pol.ceiling_r * d
+    t1 = next((r for r in pool if r[0] >= lo), None)
+    if t1 is not None and t1[0] > hi:
+        t1 = None
+    if t1 is None and pol.fib_fallback:
+        t1 = next(((f[0], f[1] + f" (no structural resistance within {pol.floor_r:g}-{pol.ceiling_r:g}R)") for f in fib if lo <= f[0] <= hi), None)
+    return (t1, None) if t1 is not None else (None, "no_structural_target")
+
+
+def plan(b, j: int, arch: str, ref: float, info: dict | None = None, t1_policy: T1Policy | None = None) -> dict | None:
     """The structural levels for one stock-day under one archetype's rules (the router passes the detector's `info`; the study's control rows pass None and get the same construction from the bars alone).
     ref = the price the entry is estimated at (the close for a next-open entry, the buy-stop for a pending breakout). None when no valid stop below ref or no ATR exists."""
     info = info or {}
@@ -393,13 +446,12 @@ def plan(b, j: int, arch: str, ref: float, info: dict | None = None) -> dict | N
         horizon = DESK[desk]["horizon"]
     # T1 = the nearest structural resistance (a confirmed swing high, the 52-week high) or the volume point of control: no R-multiples (order of 11 Dec 11:37 IST). With no structure above (a stock at its highs) the
     # first Fibonacci extension above is used and said so. T2 = the Fibonacci extension (1.272, else 1.618) above T1. The measured move is information only.
-    t1 = near_res
-    if t1 is None:
-        t1 = next((f for f in fib if f[0] > ref + gap), None)
-        if t1 is not None:
-            t1 = (t1[0], t1[1] + " (no structural resistance above)")
+    pol = T1_POLICY if t1_policy is None else t1_policy
+    raw_t1 = None if near_res is None else _tick(near_res[0])
+    t1, reject = pick_t1(ref, stop, pool, fib, gap, pol)
+    floored_t1 = _tick(t1[0]) if (t1 is not None and pol.floor_r > 0) else None
     t2 = next((f for f in fib if t1 is not None and f[0] > t1[0] + gap), None)
-    if t1 is None and desk not in ("trend", "core"):
+    if t1 is None and reject is None and desk not in ("trend", "core"):
         return None
     t1p, t1b = (_tick(t1[0]), t1[1]) if t1 is not None else (None, "none: this desk exits on the trail alone")
     wide = bool(arch == "C" and 100.0 * (ref - stop) / ref > CORE_MAX_RISK_PCT)
@@ -408,7 +460,8 @@ def plan(b, j: int, arch: str, ref: float, info: dict | None = None) -> dict | N
             "next_resistance": None if near_res is None else _tick(near_res[0]), "next_resistance_basis": None if near_res is None else near_res[1],
             "measured_move": None if mm is None else _tick(mm), "trail": DESK[desk]["trail"] if desk else TRAIL[horizon], "trail_text": DESK[desk]["trail_text"] if desk else TRAIL_TEXT[horizon],
             "desk": desk, "desk_label": DESK[desk]["label"] if desk else None, "max_hold": DESK[desk]["max_hold"] if desk else None, "stop_capped": stop_capped, "wide_base": wide, "atr": atr, "pivot": pivot, "base_low": base_low,
-            "risk_pct": 100.0 * (ref - stop) / ref, "rr_t1": (t1p - ref) / (ref - stop) if t1p is not None else None}
+            "risk_pct": 100.0 * (ref - stop) / ref, "rr_t1": (t1p - ref) / (ref - stop) if t1p is not None else None,
+            "actionable": reject is None, "t1_structural_raw": raw_t1, "t1_structural_floored": floored_t1, "t1_rejection_reason": reject, "t1_policy": pol.label()}
 
 
 # ---------------------------------------------------------------------------------------------- Phase 1 taxonomy layer (new)
@@ -441,9 +494,9 @@ def _detections(b, j: int, stg=None, early: bool = False, rs_pct=None) -> dict:
     return out
 
 
-def variant_levels(b, j: int, tag: str, ref: float, info: dict | None = None) -> dict | None:
+def variant_levels(b, j: int, tag: str, ref: float, info: dict | None = None, t1_policy: T1Policy | None = None) -> dict | None:
     """The tag's own stop / T1 / T2 for entry reference `ref`: archived `plan` for the archetype; a Spring's stop is its own low - BUF_ATR[C] x ATR. None when no valid stop or no T1."""
-    pl = plan(b, j, ARCH_OF[tag], ref, info)
+    pl = plan(b, j, ARCH_OF[tag], ref, info, t1_policy)
     if pl is None:
         return None
     if tag == "wyckoff_spring":
@@ -457,7 +510,7 @@ def variant_levels(b, j: int, tag: str, ref: float, info: dict | None = None) ->
     return pl
 
 
-def assess(b, j: int, horizon: str, risk_cap: dict | None = None, stg=None, early: bool = False, rs_pct=None) -> dict:
+def assess(b, j: int, horizon: str, risk_cap: dict | None = None, stg=None, early: bool = False, rs_pct=None, t1_policy: T1Policy | None = None) -> dict:
     """{primary, tags[{tag, arch, ref, levels, risk_ok}], n_tags}: every setup tag present on bar j with its own levels, the primary by precedence. `risk_cap` {horizon: max risk %}: a variant
     over the horizon's cap is flagged (risk_ok False), not dropped. Detector or level errors are the caller's to guard; a tag whose levels do not exist is kept with levels None."""
     if b is None or j is None or j < 60 or not _ok(b.atr14[j]):
@@ -470,10 +523,10 @@ def assess(b, j: int, horizon: str, risk_cap: dict | None = None, stg=None, earl
         if t not in det:
             continue
         info, ref = det[t]
-        lv = variant_levels(b, j, t, ref, info)
-        slim = None if lv is None else {k: lv[k] for k in ("stop", "t1", "t2", "stop_basis", "t1_basis", "t2_basis", "risk_pct", "rr_t1", "stop_capped", "desk", "max_hold") if k in lv}
+        lv = variant_levels(b, j, t, ref, info, t1_policy)
+        slim = None if lv is None else {k: lv[k] for k in ("stop", "t1", "t2", "stop_basis", "t1_basis", "t2_basis", "risk_pct", "rr_t1", "stop_capped", "desk", "max_hold", "actionable", "t1_structural_raw", "t1_structural_floored", "t1_rejection_reason", "t1_policy") if k in lv}
         cap = None if risk_cap is None else risk_cap.get(horizon)
-        tags.append({"tag": t, "arch": ARCH_OF[t], "ref": round(float(ref), 2), "levels": slim, "risk_ok": None if slim is None or cap is None else bool(slim["risk_pct"] <= cap)})
+        tags.append({"tag": t, "arch": ARCH_OF[t], "ref": round(float(ref), 2), "levels": slim, "actionable": None if slim is None else bool(slim.get("actionable", True)), "risk_ok": None if slim is None or cap is None else bool(slim["risk_pct"] <= cap)})
     return {"primary": tags[0]["tag"] if tags else None, "tags": tags, "n_tags": len(tags)}
 
 

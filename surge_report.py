@@ -39,6 +39,7 @@ import surge_layers_a as LA
 import surge_p0_size as SZ                                                          # D2 shadow (SURGE_P0_SIZINGV2): log lines only
 import surge_v3 as V3
 import surge_v3_hooks as V3H
+import surge_shadow_store  # noqa: F401  (installs the capture handler only when SURGE_P0_PERSIST=on)
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
 
 log = logging.getLogger("surge.report")
@@ -663,6 +664,12 @@ def run(conn=None, trigger: str = "manual") -> dict:
     try:
         log_markdown(render(out))
     finally:
+        try:                                                                           # shadow rows (SURGE_P0_PERSIST=on): written AFTER the report is stored, add-only, never able to fail it
+            import surge_shadow_store as SSS
+            if SSS.ON:
+                log.info("%sshadow rows %s", LOG_PREFIX, SSS.flush(conn, source="surge_report"))
+        except Exception:                                                              # noqa: BLE001
+            log.exception("surge_shadow_rows flush failed (the report is unaffected)")
         if own:
             conn.close()
     return out

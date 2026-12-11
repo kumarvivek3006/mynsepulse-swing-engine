@@ -45,7 +45,7 @@ def readings(res: dict, row: dict | None = None, l10: dict | None = None, l11: d
     if tax is None:
         out["structure"] = "unknown"
     else:
-        ok = [t for t in tax.get("tags", []) if t.get("levels") is not None and t.get("risk_ok") is not False]
+        ok = [t for t in tax.get("tags", []) if t.get("levels") is not None and t.get("actionable") is not False and t.get("risk_ok") is not False]
         out["structure"] = "agree" if ok else "neutral"
     out["volume"] = "unknown" if vol_ratio20 is None else ("agree" if vol_ratio20 >= VOL_X else "neutral")
     cp = None if l11 is None else (l11.get("parts") or {}).get("candle")

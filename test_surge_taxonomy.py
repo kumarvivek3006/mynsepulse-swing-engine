@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ["SURGE_V3_T1_FLOOR"] = "off"          # sections A-F test the 11 Dec no-floor rule; section G tests the T1 floor through the constructor arg
 import e2_features as F
 import surge_taxonomy as T
 from e2_core import ema
@@ -137,6 +138,62 @@ check("too little history or no ATR: no tags, nothing raised", T.assess(bA, 30, 
 short = mk(*(np.asarray(x) for x in (c[:j] * 0.999, c[:j] * 1.01, c[:j] * 0.99, c[:j], v[:j])))
 check("no lookahead: the tags at bar j-1 are the same on the truncated series and the full one", [t["tag"] for t in T.assess(short, j - 1, "near", CAP)["tags"]] == [t["tag"] for t in T.assess(bA, j - 1, "near", CAP)["tags"]])
 check("the constants are the owner's 11 Dec values: gap 4%, 5x, breakout 1.5x, A buffer 1.5 ATR, others 0.5, trend stop cap 15%", T.GAP_PCT == 4.0 and T.GAP_VOL_X == 5.0 and T.READY_VOL == 1.5 and T.BUF_ATR == {"A": 1.5, "B": 0.5, "C": 0.5, "D": 0.5, "E": 0.5} and T.A_MAX_STOP_PCT == 15.0)
+
+print("G. T1 floor (owner's ruling of 12 Dec): nearest structural resistance paying >= 1.5R, walk past nearer ones, none within 3R = not actionable")
+nf = T.assess(bA, j, "near", CAP, t1_policy=T.NO_FLOOR)["tags"]
+nf_b = next(t for t in nf if t["tag"] == "breakout")["levels"]
+check("NO FLOOR (the kept variant) reproduces the 11 Dec rule exactly: the nearest resistance, rr_t1 < 1", nf_b["rr_t1"] < 1.0 and nf_b["actionable"] is True and nf_b["t1_policy"] == "no_floor", str(nf_b))
+ref0 = next(t for t in nf if t["tag"] == "breakout")["ref"]
+atr0 = float(bA.atr14[j])
+pool0 = T.resistances(bA, j, ref0, atr0)
+check("the fixture has structural resistance above the entry (the premise of the walk)", len(pool0) >= 1, str(pool0))
+for pol in (T.T1Policy(1.5, 3.0), T.T1Policy(1.5, 3.0, True), T.T1Policy(1.5, 100.0)):
+    lvp = next(t for t in T.assess(bA, j, "near", CAP, t1_policy=pol)["tags"] if t["tag"] == "breakout")["levels"]
+    d = ref0 - lvp["stop"]
+    if lvp["actionable"]:
+        check(f"{pol.label()}: an actionable T1 pays at least 1.5R and at most the ceiling, is a structural level{' or the labelled Fibonacci stand-in' if pol.fib_fallback else ''}", 1.5 - 1e-6 <= (lvp["t1"] - ref0) / d <= pol.ceiling_r + 1e-6 and lvp["t1_structural_floored"] == lvp["t1"], str(lvp))
+    else:
+        check(f"{pol.label()}: a rejected setup is flagged not actionable with the reason, T1 None, and the raw nearest resistance still logged", lvp["t1"] is None and lvp["actionable"] is False and lvp["t1_rejection_reason"] == "no_structural_target" and lvp["t1_structural_floored"] is None, str(lvp))
+    check(f"{pol.label()}: raw / floored / reason are logged on every row, and the policy is named", {"t1_structural_raw", "t1_structural_floored", "t1_rejection_reason", "t1_policy"} <= set(lvp) and lvp["t1_policy"] == pol.label())
+
+jE = len(bE.c) - 1
+e_nf = next(t for t in T.assess(bE, jE, "near", CAP, t1_policy=T.NO_FLOOR)["tags"] if t["tag"] == "pocket_pivot")["levels"]
+e_fl = next(t for t in T.assess(bE, jE, "near", CAP, t1_policy=T.T1Policy(1.5, 3.0))["tags"] if t["tag"] == "pocket_pivot")["levels"]
+check("on real bars the walk happens: the nearest resistance pays 0.4R (no floor), the floored T1 is the next one up and pays >= 1.5R, both logged", e_nf["rr_t1"] < 1.0 and e_fl["actionable"] and e_fl["rr_t1"] >= 1.5 and e_fl["t1_structural_raw"] == e_nf["t1"] and e_fl["t1_structural_floored"] == e_fl["t1"] > e_fl["t1_structural_raw"], str((e_nf, e_fl)))
+check("the stop does not move with the floor (only T1 and what hangs on it)", e_nf["stop"] == e_fl["stop"] and e_nf["risk_pct"] == e_fl["risk_pct"])
+ev = next(t for t in T.assess(bG, len(bG.c) - 1, "near", CAP, t1_policy=T.T1Policy(1.5, 3.0))["tags"] if t["tag"] == "event_gap")
+check("FINDING: a gap to new highs has no structural resistance above, so the literal ruling makes the Event gap not actionable; the Fibonacci stand-in variant keeps it", ev["actionable"] is False and next(t for t in T.assess(bG, len(bG.c) - 1, "near", CAP, t1_policy=T.T1Policy(1.5, 3.0, True))["tags"] if t["tag"] == "event_gap")["actionable"] is True)
+check("the confluence structure reading ignores a non-actionable tag (neutral, not agree)", __import__("surge_confluence").readings({}, None, None, None, {"tags": [ev]}, None)["structure"] == "neutral")
+
+# a hand-built ladder: entry 100, stop 90 (R = 10): resistances at 1.0R, 2.0R, 5.0R etc.
+P = T.T1Policy(1.5, 3.0)
+for name, pool, want in (("a nearer resistance under the floor is walked past to the next", [(110.0, "swing high"), (120.0, "swing high"), (150.0, "52-week high")], (120.0, None)),
+                         ("the nearest already past the floor is taken as it is", [(116.0, "swing high"), (150.0, "52-week high")], (116.0, None)),
+                         ("exactly 1.5R counts (the floor is inclusive)", [(115.0, "swing high")], (115.0, None)),
+                         ("exactly 3R counts (the ceiling is inclusive)", [(130.0, "swing high")], (130.0, None)),
+                         ("only a level beyond the 3R ceiling: not actionable, no_structural_target", [(105.0, "swing high"), (131.0, "52-week high")], (None, "no_structural_target")),
+                         ("only levels under the floor: not actionable", [(105.0, "swing high"), (112.0, "POC")], (None, "no_structural_target")),
+                         ("no resistance at all (a stock at its highs), literal ruling: not actionable", [], (None, "no_structural_target"))):
+    t1, why = T.pick_t1(100.0, 90.0, pool, [(127.2, "1.272 Fibonacci extension"), (161.8, "1.618 Fibonacci extension")], 0.5, P)
+    check(f"ladder: {name}", (None if t1 is None else t1[0]) == want[0] and why == want[1], str((t1, why)))
+t1, why = T.pick_t1(100.0, 90.0, [], [(127.2, "1.272 Fibonacci extension"), (161.8, "1.618 Fibonacci extension")], 0.5, T.T1Policy(1.5, 3.0, True))
+check("with the Fibonacci stand-in allowed, a stock at its highs gets the extension inside 1.5-3R, said so", t1 is not None and t1[0] == 127.2 and "no structural resistance" in t1[1] and why is None, str((t1, why)))
+t1, why = T.pick_t1(100.0, 90.0, [(105.0, "swing high")], [(161.8, "1.618 Fibonacci extension")], 0.5, T.T1Policy(1.5, 3.0, True))
+check("the stand-in does not reach past the ceiling either", t1 is None and why == "no_structural_target", str((t1, why)))
+t1, why = T.pick_t1(100.0, 90.0, [(105.0, "swing high")], [], 0.5, T.NO_FLOOR)
+check("NO FLOOR picks the nearest resistance whatever it pays (0.5R here), never rejects", t1[0] == 105.0 and why is None)
+for bad in ((1.5, 1.5), (2.0, 1.5), (-1.0, 3.0)):
+    try:
+        T.T1Policy(*bad)
+        ok = False
+    except ValueError:
+        ok = True
+    check(f"T1Policy{bad} is refused (needs 0 <= floor < ceiling)", ok)
+import importlib
+for raw, want in (("off", "no_floor"), ("1.5:3.0", "floor1.5_ceil3"), ("2:4:fib", "floor2_ceil4_fib"), ("garbage", "floor1.5_ceil3")):
+    os.environ["SURGE_V3_T1_FLOOR"] = raw
+    check(f"the switch '{raw}' reads as {want} (an unreadable value falls back to the ruling, never to silence)", T._policy_from_env().label() == want, T._policy_from_env().label())
+os.environ["SURGE_V3_T1_FLOOR"] = "off"
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

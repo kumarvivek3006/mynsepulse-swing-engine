@@ -87,6 +87,17 @@ def _score(breakdown: dict, name: str):
     return x.get("score")
 
 
+T1_VARIANTS = {"no_floor": TX.NO_FLOOR, "floor1.5_ceil3": TX.T1Policy(1.5, 3.0), "floor1.5_ceil3_fib": TX.T1Policy(1.5, 3.0, True)}
+
+
+def _sim_variant(b, sg, policy, cost, v):
+    """Simulate the signal with a taxonomy variant's own stop / T1 / T2 (same fill, same exit policy)."""
+    sg2 = copy.copy(sg)
+    sg2.levels_fn = (lambda entry, _v=v: ({"stop": _v["stop"], "t1": _v["t1"], "t2": _v["t2"] if _v.get("t2") else _v["t1"], "time_stop_sessions": 40} if _v["stop"] < entry < _v["t1"]
+                                          else (None, "variant_levels_invalid")))
+    return H.simulate(b, sg2, policy, cost)
+
+
 def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> list[dict]:
     """One record per surfaced row (ready + watchlist, every horizon) on each report day. Switches are read as they are (the caller leaves SURGE_V3_PHASE1 off: these are the live rows)."""
     import surge_report as R
@@ -118,16 +129,25 @@ def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> lis
                 tax = TX.assess(b, j, hn, R.RISK_CAP, rs_pct=_score(row.get("layer_breakdown"), "rs"))
                 rec.update(tags=[t["tag"] for t in tax["tags"]], primary_tag=tax["primary"], n_tags=tax["n_tags"])
                 rec["r_variant"] = None
-                if tax["tags"] and tax["tags"][0]["levels"] is not None and not tr.skipped:
+                if tax["tags"] and tax["tags"][0]["levels"] is not None and tax["tags"][0].get("actionable") is not False and not tr.skipped:
                     v = tax["tags"][0]["levels"]
-                    sg2 = copy.copy(sg)
-                    sg2.levels_fn = (lambda entry, _v=v: ({"stop": _v["stop"], "t1": _v["t1"], "t2": _v["t2"] if _v.get("t2") else _v["t1"], "time_stop_sessions": 40} if _v["stop"] < entry < _v["t1"]
-                                                          else (None, "variant_levels_invalid")))
-                    t2_ = H.simulate(b, sg2, policy, cost)
+                    t2_ = _sim_variant(b, sg, policy, cost, v)
                     rec["r_variant"] = None if t2_.skipped else float(t2_.r)
                     rec["variant_skipped"] = t2_.skipped
                     rec["variant_risk_pct"] = float(v["risk_pct"])
                     rec["variant_rr_t1"] = None if v.get("rr_t1") is None else float(v["rr_t1"])
+                # --- the three T1 variants (owner, 12 Dec): no floor / floor 1.5R with 3R ceiling, structural only / the same with a Fibonacci stand-in. Same row, same fill, same exits; only T1 differs.
+                rec["t1v"] = {}
+                for pname, pol in T1_VARIANTS.items():
+                    tx = TX.assess(b, j, hn, R.RISK_CAP, rs_pct=_score(row.get("layer_breakdown"), "rs"), t1_policy=pol)
+                    t0 = tx["tags"][0] if tx["tags"] else None
+                    lv0 = None if t0 is None else t0["levels"]
+                    ent = {"tag": None if t0 is None else t0["tag"], "has_levels": lv0 is not None, "actionable": None if lv0 is None else bool(lv0.get("actionable", True)),
+                           "rr_t1": None if lv0 is None or lv0.get("rr_t1") is None else float(lv0["rr_t1"]), "reason": None if lv0 is None else lv0.get("t1_rejection_reason"), "r": None}
+                    if lv0 is not None and ent["actionable"] and not tr.skipped:
+                        t3 = _sim_variant(b, sg, policy, cost, lv0)
+                        ent["r"] = None if t3.skipped else float(t3.r)
+                    rec["t1v"][pname] = ent
                 # --- confluence from the row's own layer scores and the components above
                 res = {n: LayerResult(n, score=_score(row.get("layer_breakdown"), n)) for n in ("regime", "sector", "rs")}
                 vr = float(b.relvol20[j]) if np.isfinite(b.relvol20[j]) else None
@@ -190,6 +210,17 @@ def analyze(recs: list[dict]) -> dict:
                               "by_tag": {t: stat([r["r_variant"] - r["r"] for r in paired if r["primary_tag"] == t]) for t in sorted({r["primary_tag"] for r in paired})},
                               "variant_risk_over_cap": sum(1 for r in recs if r.get("variant_risk_pct") is not None and r["variant_risk_pct"] > {"near": 6, "medium": 7, "long": 8}[r["horizon"]]),
                               "variant_rr_t1_under_1": sum(1 for r in paired if r.get("variant_rr_t1") is not None and r["variant_rr_t1"] < 1.0)}
+    # T1 variants: per variant, how many rows have an actionable setup, the R of those fills, and the paired difference to Layer 13 on the SAME rows (n < 100 stays inconclusive)
+    t1v = {}
+    for pname in T1_VARIANTS:
+        rows_ = [r for r in filled if r.get("t1v", {}).get(pname, {}).get("r") is not None]
+        ents = [r["t1v"][pname] for r in recs if r.get("t1v")]
+        t1v[pname] = {"rows": len(ents), "with_tag": sum(1 for e in ents if e["tag"]), "actionable": sum(1 for e in ents if e["actionable"]),
+                      "rejected_no_structural_target": sum(1 for e in ents if e["reason"] == "no_structural_target"),
+                      "n_simulated": len(rows_), "variant_r": stat([r["t1v"][pname]["r"] for r in rows_]), "l13_r_same_rows": stat([r["r"] for r in rows_]),
+                      "delta_r": stat([r["t1v"][pname]["r"] - r["r"] for r in rows_], blocks=[r["day"] for r in rows_]),
+                      "rr_t1_under_1": sum(1 for e in ents if e["rr_t1"] is not None and e["rr_t1"] < 1.0)}
+    out["t1_variants"] = t1v
     out["confluence"] = _tab(_split(recs, lambda r: None if r.get("n_agree") is None else ("0-2 agree" if r["n_agree"] <= 2 else "3-4 agree" if r["n_agree"] <= 4 else "5+ agree")))
     cf = [r["conf"] if r.get("conf") is not None else np.nan for r in filled]
     rs = [r["rs"] if r.get("rs") is not None else np.nan for r in filled]
@@ -250,6 +281,10 @@ def report(a: dict, obv: dict | None = None) -> str:
              f"variant risk over the cap {t['variant_risk_over_cap']}; variant T1 under 1R {t['variant_rr_t1_under_1']}")
     for k, v in t["by_tag"].items():
         L.append(f"  {k}: {fmt(v)}")
+    L.append("T1 variants (taxonomy primary tag, same fills, same exits; only T1 differs):")
+    for pn, v in a["t1_variants"].items():
+        L.append(f"  {pn}: rows {v['rows']}, tagged {v['with_tag']}, actionable {v['actionable']}, rejected no_structural_target {v['rejected_no_structural_target']}, T1 under 1R {v['rr_t1_under_1']}; "
+                 f"simulated n {v['n_simulated']}: variant {fmt(v['variant_r'])}; Layer 13 same rows {fmt(v['l13_r_same_rows'])}; delta {fmt(v['delta_r'])}")
     sect(f"Confluence by count of agreeing components (rho {a['confluence_rho']})", a["confluence"])
     if obv:
         L.append(f"Layer 10 OBV agreement vs Layer 6 OBV part: n {obv['n']}, rho {obv['rho']}: {obv['decision']}")
