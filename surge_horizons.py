@@ -3,6 +3,10 @@ surge_horizons.py — THE THREE DESKS (owner's final order of 11 Dec 2026 11:37 
 Pure functions of one symbol's daily bars (e2_features.Bars) plus a few optional series. No I/O, no score, no change to layers 1-13, the funnel, arming or the live exhaustion gate: a SECOND, separate set of rules,
 off in the live report (nothing live reads it) and measured by surge_horizon_study.py.
 
+RESEARCH ENGINE (owner's hybrid, 11 Dec 13:50 IST): before any desk sees a stock it must pass three hard gates: QUALITY (the 14-layer funnel's own quality gate: promoter holding, pledge, ASM / GSM, median turnover, 3-year
+           cash flow for the long horizon; plus low debt: debt / equity at or under 1, not applied to banks and finance companies), LIQUIDITY (turnover above Rs 5 crore) and TREND (the close above the 200-day average).
+           A stock that fails is `GATED`: it gets no desk and no size, and `ungated_status` keeps what the desk alone would have said (the study measures both). The 0-100 score stays out. Trend B also needs RS above 80.
+           (The detectors run first only to save work: the result is identical to gating first.)
 SEQUENCE   branched, never a flat funnel.  EVENT: catalyst -> volume -> structure.  TREND: macro -> sector (both size only) -> weekly trend -> daily setup -> volume.  CORE: fundamentals (8 quarters) -> promoter ->
            weekly trend -> daily accumulation. Every desk also needs turnover above Rs 5 crore (50-session mean of close x volume); Trend and Core are blocked when a results date is within 3 days (only where
            events_calendar has rows for the symbol). The router records each step and the first failure (`sequence`, `blocked_at`).
@@ -24,6 +28,7 @@ Archetype E (pocket pivot) is on no desk and is not routed. Every number is a ha
 from __future__ import annotations
 
 import os
+import re
 
 import numpy as np
 
@@ -67,6 +72,10 @@ D_REQUIRE_PIVOT = os.environ.get("SURGE_HZ_D_REQUIRE_PIVOT", "1") == "1"        
 NOCHASE_PCT = _f("SURGE_HZ_NOCHASE_PCT", "5")                                        # Event: no entry if the fill is more than this % above the gap-day close ("do NOT buy if it gaps up another 5%")
 D_EXPIRY = int(_f("SURGE_HZ_D_EXPIRY", "2"))                                         # sessions the Event buy-stop (daily proxy for the 15-minute high) stays live
 B_EXPIRY = int(_f("SURGE_HZ_B_EXPIRY", "5"))                                         # sessions the Trend pullback buy-stop (the reversal candle's high) stays live
+RS_MIN_PCT = _f("SURGE_HZ_RS_MIN", "80")                                             # owner, 11 Dec 13:50 IST: the Trend pullback needs relative strength above this percentile
+MAX_DEBT_EQUITY = _f("SURGE_HZ_MAX_DE", "1.0")                                       # Research Engine quality gate: "low debt" = debt / equity at or under this (the order gives no number)
+DE_EXEMPT = os.environ.get("SURGE_HZ_DE_EXEMPT", "bank|financ|nbfc|insurance|lending")   # sectors whose debt / equity is structurally high (a bank's deposits): the debt test is not applied there; "" = apply to all
+GATES_ON = os.environ.get("SURGE_HZ_GATES", "1") == "1"                              # the Research Engine (quality, liquidity, trend) in front of the desks
 CORE_MAX_RISK_PCT = _f("SURGE_HZ_CORE_MAX_RISK_PCT", "15")                           # Core: a base wider than this halves the position (it is not a cap)
 CORE_RECLAIM_VOL = _f("SURGE_HZ_CORE_RECLAIM_VOL", "1.5")                            # Core: the 200-day reclaim is a breakout of a pivot, so it needs the VSA volume expansion too (0 = off)
 TREND_TRAIL_ONLY = True                                                           # Trend and Core exit on the trail alone (no target exit)
@@ -771,8 +780,52 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str |
 
 
 # ---------------------------------------------------------------------------------------------- the router
+def research_gates(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, horizon: str = "near") -> dict:
+    """THE RESEARCH ENGINE (owner's hybrid of 11 Dec 13:50 IST): hard prerequisites every stock must pass before any desk sees it.
+    QUALITY  the 14-layer funnel's own quality gate (surge_layers_a.layer_quality: promoter holding not down 2 points over two quarters, pledge not above 25%, no ASM / GSM listing in 7 days, median 20-day turnover at
+             least Rs 5 crore, and for the long horizon a non-negative 3-year operating cash flow) AND low debt (debt / equity at or under MAX_DEBT_EQUITY; not applied to banks and finance companies). A check whose
+             data does not exist passes and is named in `missing` (a data gap), exactly as in the funnel.
+    LIQUIDITY average daily turnover (50 sessions) above Rs 5 crore.
+    TREND    the close above the 200-day average (Stage 2 is the Trend Desk's own step; the Core Desk's trigger IS the 200-day reclaim and the Event Desk accepts a Stage 1 base).
+    Without a context (no symbol / day) only liquidity and trend are evaluated and the quality gate is reported as not evaluated."""
+    steps: list[tuple[str, str]] = []
+    reasons: list[str] = []
+    missing: list[str] = []
+    de = float("nan")
+    if ctx is None or sym is None or i is None:
+        steps.append(("GATE quality: promoter, pledge, surveillance, debt (not evaluated: no context)", "unknown"))
+    else:
+        import surge_layers_a as LA
+        q = LA.layer_quality(ctx, sym, i, "long" if horizon == "long" else "near")
+        missing += list(q.missing)
+        qfails = [] if q.passed else [q.reason]
+        fa = ctx.fund.get(sym) if getattr(ctx, "fund", None) else None
+        row = fa.latest(ctx.day(i)) if fa is not None else None
+        v = row.get("debt_equity") if row is not None else None
+        de = float(v) if (v is not None and np.isfinite(float(v))) else float("nan")
+        sec = str(getattr(ctx.panels, "sector_of", {}).get(sym, "") or "")
+        exempt = bool(DE_EXEMPT) and re.search(DE_EXEMPT, sec, re.I) is not None
+        if not np.isfinite(de):
+            missing.append("debt_equity")
+        elif not exempt and de > MAX_DEBT_EQUITY:
+            qfails.append(f"debt / equity {de:.2f} above {MAX_DEBT_EQUITY:g}")
+        steps.append(("GATE quality: promoter stable, pledge, surveillance, low debt" + (f" (no data for: {', '.join(missing)})" if missing else ""), "fail" if qfails else "pass"))
+        reasons += [f"quality: {x}" for x in qfails]
+    to = turnover(b, j)
+    liq = bool(np.isfinite(to) and to > MIN_TURNOVER)
+    steps.append(("GATE liquidity: turnover above Rs 5 crore", "pass" if liq else "fail"))
+    if not liq:
+        reasons.append("liquidity: turnover below Rs 5 crore")
+    s200 = b.sma200[j]
+    t_ok = bool(_ok(s200) and b.c[j] > s200)
+    steps.append(("GATE trend: above the 200-day average", "pass" if t_ok else "fail"))
+    if not t_ok:
+        reasons.append("trend: not above the 200-day average")
+    return {"passed": not reasons, "steps": steps, "fails": reasons, "missing": missing, "debt_equity": de, "turnover_cr": None if not np.isfinite(to) else round(to / 1e7, 2)}
+
+
 def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_pct=None, sector_rank=None, n_sectors=None, regime=None, index_close=None, stage_info=None, events=None) -> dict | None:
-    """The router (owner's architecture of 11 Dec 11:37 IST: branched sequences, confluence, structural stops and targets). One archetype per stock-day (precedence D, C, A, B); the others that held are in `also`.
+    """The router (owner's architecture of 11 Dec 11:37 IST, with the 13:50 IST Research Engine gates in front: see research_gates). One archetype per stock-day (precedence D, C, A, B); the others that held are in `also`.
     A flat funnel is not run: each desk evaluates its own ordered steps (`sequence`, first failure = `blocked_at`):
     EVENT (D)  catalyst (the gap) -> volume (> 5x) -> structure (above the 30-week average, a pivot break) -> liquidity.   Entry: a buy-stop over the gap day's high, no chasing; stop = gap-day low - 0.5 ATR;
                exit 50% at T1 (the first structural resistance), the other 50% trailed on the 10EMA.
@@ -819,23 +872,28 @@ def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_
     to = turnover(b, j)
     liq = bool(np.isfinite(to) and to > MIN_TURNOVER)
     earn = earnings_within(events, b, j) if desk in ("trend", "core") else None
+    gctx = ctx if (ctx is not None and hasattr(ctx, "panels") and sym is not None and i is not None) else None
+    gates = research_gates(b, j, gctx, sym, i, "long" if desk == "core" else "near") if GATES_ON else None
+    rs_ok = bool(rs_pct is not None and np.isfinite(rs_pct) and rs_pct > RS_MIN_PCT)
     core = None
     steps: list[tuple[str, str]] = []
     if desk == "event":
         steps = [("catalyst: gap above 4% (news / earnings cannot be tested on daily bars)", "pass"), ("volume above 5x the 50-day average", "pass"), ("structure: above the 30-week average", "pass" if wk else "fail"),
-                 ("structure: a pivot break (close above the prior 20-session high)", "pass" if (info["pivot_break"] or not D_REQUIRE_PIVOT) else "fail"), ("liquidity: turnover above Rs 5 crore", "pass" if liq else "fail")]
+                 ("structure: a pivot break (close above the prior 20-session high)", "pass" if (info["pivot_break"] or not D_REQUIRE_PIVOT) else "fail")]
         if pl is None:
             steps.append(("structure: a target above the entry", "fail"))
     elif desk == "trend":
         steps = [("macro: regime (sizes only)", "size"), ("sector (sizes only)", "size"), ("weekly trend: above the 30-week average", "pass" if wk else "fail"),
                  ("daily setup: " + ("pivot break" if arch == "A" else "50EMA touch inside the 38.2-61.8% Fibonacci zone + reversal candle"), "pass"),
-                 ("volume: " + ("above 1.5x" if arch == "A" else "light pullback"), "pass"), ("liquidity: turnover above Rs 5 crore", "pass" if liq else "fail"),
-                 ("earnings not within 3 days", "unknown" if earn is None else ("fail" if earn else "pass"))]
+                 ("volume: " + ("above 1.5x" if arch == "A" else "light pullback"), "pass")]
+        if arch == "B":
+            steps.append((f"relative strength above the {RS_MIN_PCT:g}th percentile", "pass" if rs_ok else "fail"))
+        steps.append(("earnings not within 3 days", "unknown" if earn is None else ("fail" if earn else "pass")))
         if pl is None:
             steps.append(("a valid stop below the entry", "fail"))
     elif desk == "core":
         core = core_gates(b, j, sym, getattr(ctx, "share", None), getattr(ctx, "fund", None), index_close)
-        steps = list(core["steps"]) + [("liquidity: turnover above Rs 5 crore", "pass" if liq else "fail"), ("earnings not within 3 days", "unknown" if earn is None else ("fail" if earn else "pass"))]
+        steps = list(core["steps"]) + [("earnings not within 3 days", "unknown" if earn is None else ("fail" if earn else "pass"))]
         if pl is None:
             steps.append(("a multi-year base to stop under", "fail"))
     fail = [n for n, v in steps if v == "fail"]
@@ -847,9 +905,15 @@ def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_
     else:
         status = "BLOCKED" if fail else "READY"
         why = fail
-    nopiv = bool(desk == "event" and not info["pivot_break"] and wk and liq and pl is not None and fail == ["structure: a pivot break (close above the prior 20-session high)"])
+    gate_fail = bool(gates is not None and not gates["passed"])
+    ungated_status = status
+    if gate_fail:
+        status = "GATED"                                                            # the Research Engine said no: the stock never reaches the desk (ungated_status keeps what the desk alone would have said)
+        why = gates["fails"]
+    nopiv = bool(desk == "event" and not info["pivot_break"] and wk and pl is not None and not gate_fail and fail == ["structure: a pivot break (close above the prior 20-session high)"])
     wide = bool(pl and pl.get("wide_base"))
     final = tier["tier_r"] * sz["size_r"] * (0.5 if wide else 1.0) if status == "READY" else 0.0
+    steps = (list(gates["steps"]) if gates is not None else []) + steps
     hz = pl["horizon"] if pl else None
     label = None
     if pl is not None and status == "READY":
@@ -862,6 +926,7 @@ def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_
     return {"archetype": arch, "archetype_name": NAMES[arch], "also": [a for a in ARCHETYPES if a in found and a != arch], "info": info, "plan": pl, "stage": stg, "early_stage2": early,
             "horizon": hz, "horizon_label": HLABEL[hz] if hz else None, "entry_mode": entry_mode, "entry": ent,
             "desk": desk, "desk_label": DESK[desk]["label"] if desk else None, "core": core, "sizing": tier, "exhaustion": ex, "status": status, "status_reason": why, "sequence": steps,
+            "gates": gates, "ungated_status": ungated_status, "rs_ok": rs_ok,
             "blocked_at": next((n for n, v in steps if v in ("fail", "gap")), None), "d_nopivot": nopiv, "weekly_ok": wk, "turnover_cr": None if not np.isfinite(to) else round(to / 1e7, 2), "earnings_within_3d": earn,
             "hidden_strength": hs, "stealth": st, "sector_regime": sz,
             "size": {"size_r": final, "tier_r": tier["tier_r"], "sector_regime_r": sz["size_r"], "wide_base_half": wide, "notes": sz["notes"]}, "sizing_label": label}

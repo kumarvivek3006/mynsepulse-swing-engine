@@ -51,7 +51,7 @@ A = HS.collect(ctx)
 S, C = A["sig"], A["con"]
 check("signal and control rows exist", len(S["arch"]) > 100 and len(C["arch"]) > 100, f"{len(S['arch'])} {len(C['arch'])}")
 check("every signal row has a stop below the fill: risk_pct > 0, and T1 above (reward:risk > 0)", (S["risk_pct"] > 0).all() and (S["rr_t1"][np.isfinite(S["rr_t1"])] > 0).all())
-check("every traded signal row is READY (Core rows that fail a gate or lack data are counted, not traded)", set(S["pop"].tolist()) <= {"READY"})
+check("every traded signal row is READY (or UNGATED: stopped by the Research Engine, traded only for the no-gates line); Core rows that fail a gate or lack data are counted, not traded", set(S["pop"].tolist()) <= {"READY", "UNGATED", "NOPIV"})
 check("no signal row is a stage-4 stock's: the router's stage filter shows up as archetypes only in A-E", set(S["arch"].tolist()) <= set(HZ.ARCHETYPES))
 check("horizon follows the desk: C Long (Core), A and B Medium (Trend), D Near (Event)", all(h == "long" for a, h in zip(S["arch"], S["horizon"]) if a == "C") and all(h == "medium" for a, h in zip(S["arch"], S["horizon"]) if a in ("A", "B")) and all(h == "near" for a, h in zip(S["arch"], S["horizon"]) if a == "D"))
 byk: dict = {}
@@ -114,6 +114,41 @@ ev2 = out2["desks"]["event"]
 check("the Event block carries E[R] (M2), win rate, the next-open sensitivity and the no-pivot sensitivity", "M2" in ev2["D"] and "win_pct" in ev2["D"]["M2"] and ev2["D_next_open"].get("signals", 0) > 0 and "D_no_pivot_requirement" in ev2)
 md2 = HS.render(out2)
 check("the Event section prints WIN RATE and the 10EMA exit", "WIN RATE" in md2.split("## TREND DESK")[0] and "10EMA" in md2.split("## TREND DESK")[0])
+
+print("the Research Engine in front of the desks")
+import datetime as _dt
+import surge_core as SC
+qd = [_dt.date(2021, 3, 31) + _dt.timedelta(days=91 * k) for k in range(14)]
+
+
+def fund_all(ctx0, de):
+    return {s_: SC.AsOf([(d_, {"revenue": 100.0 + 10 * k, "pat": 10.0 + k, "debt_equity": de, "operating_cashflow": 5.0}) for k, d_ in enumerate(qd)]) for s_ in ctx0.panels.close.columns}
+
+
+def share_all(ctx0, prom):
+    return {s_: SC.AsOf([(d_, {"promoter_pct": prom[min(k, len(prom) - 1)], "promoter_pledge_pct": 0.0, "fii_pct": 5.0, "dii_pct": 5.0}) for k, d_ in enumerate(qd)]) for s_ in ctx0.panels.close.columns}
+
+
+base_ctx = SD.SurgeCtx(panels=BT.build_panels(data), data=data)
+import re as _re
+import surge_horizons as HZ_
+exempt_syms = {k for k, v in base_ctx.panels.sector_of.items() if _re.search(HZ_.DE_EXEMPT, str(v), _re.I)}
+ctx_hi = SD.SurgeCtx(panels=base_ctx.panels, data=data, fund=fund_all(base_ctx, 2.5), share=share_all(base_ctx, [50.0] * 14))
+A_hi = HS.collect(ctx_hi)
+pops_hi = set(A_hi["sig"]["pop"].tolist())
+check("debt / equity 2.5 stops every setup at the quality gate (GATED) except finance companies (the debt test is not applied to them), and the reason names the debt", all(sy in exempt_syms for sy, pp in zip(A_hi["sig"]["sym"], A_hi["sig"]["pop"]) if pp == "READY") and A_hi["diag"]["gated_rows"] > 0 and any("debt" in k for d_ in A_hi["diag"]["gated"].values() for k in d_), str(A_hi["diag"]["gated"]))
+check("the debt distribution is reported", A_hi["diag"]["debt"]["known"] > 0 and A_hi["diag"]["debt"]["over_limit"] == A_hi["diag"]["debt"]["known"] and A_hi["diag"]["debt"]["quantiles_p10_p50_p90_p99"][1] == 2.5)
+check("the gated setups are still traded for the no-gates line (UNGATED) and carry gate = 0; READY rows carry gate = 1", (A_hi["sig"]["gate"][A_hi["sig"]["pop"] == "UNGATED"] == 0).all() and len(A_hi["sig"]["pop"]) > 0)
+ctx_ok = SD.SurgeCtx(panels=base_ctx.panels, data=data, fund=fund_all(base_ctx, 0.4), share=share_all(base_ctx, [50.0] * 14))
+A_ok = HS.collect(ctx_ok)
+check("debt / equity 0.4 and a steady promoter pass the quality gate: no debt or promoter gating", not any(("debt" in k or "promoter" in k) for d_ in A_ok["diag"]["gated"].values() for k in d_), str(A_ok["diag"]["gated"]))
+ctx_pr = SD.SurgeCtx(panels=base_ctx.panels, data=data, fund=fund_all(base_ctx, 0.4), share=share_all(base_ctx, [60.0] * 4 + [58.0] * 4 + [54.0] * 6))
+A_pr = HS.collect(ctx_pr)
+check("a promoter holding that fell 4 points over two quarters is stopped by the quality gate", A_pr["diag"]["gated_rows"] > A_ok["diag"]["gated_rows"] and any("promoter" in k for d_ in A_pr["diag"]["gated"].values() for k in d_), str(A_pr["diag"]["gated"]))
+tB = A_ok["sig"]
+check("Trend B trades carry RS above 80 (the order's trigger)", all(r > 80.0 for r, a_ in zip(tB["rs"], tB["arch"]) if a_ == "B"))
+out_hi = HS.study(A_hi, np.datetime64("2022-06-01"))
+check("the study prints a with-gates and a no-gates line, and the no-gates line has more signals than the gated line when the quality gate bites", out_hi["desks"]["trend"]["A+B_no_gates"].get("signals", 0) > out_hi["desks"]["trend"]["A+B"].get("signals", 0))
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

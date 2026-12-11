@@ -1,5 +1,6 @@
 """
-surge_horizon_study.py — the three-desks study (owner's order of 11 Dec 2026 11:37 IST). MEASUREMENT ONLY: nothing live is read or changed.
+surge_horizon_study.py — the three-desks study (owner's orders of 11 Dec 2026, 11:37 IST and the 13:50 IST hybrid: the Research Engine gates in front of the desks). MEASUREMENT ONLY: nothing live is read or changed.
+Every desk is reported WITH the Research Engine (the gated line, against gated controls) and WITHOUT it (the 11:37 build, against all controls), so the effect of the gates is visible.
 
 For every (symbol, signal day) the router (surge_horizons.route) decides whether D (Event Desk), A or B (Trend Desk) or C (Core Desk) fired and which steps of that desk's sequence pass. A READY row is traded on the daily
 bars by its desk's rules, each on its own holding window: Event 20 sessions (buy-stop over the gap day's high with no chasing, stop = gap-day low - 0.5 ATR, 50% out at T1 and 50% trailed on the 10EMA), Trend 120 (A at the
@@ -12,6 +13,7 @@ promoter history is missing (a flagged data gap) or fewer than 30 gate-passing t
 from __future__ import annotations
 
 import json
+import re
 import logging
 import os
 import time
@@ -35,7 +37,7 @@ DESKS = ("event", "trend", "core", "none")
 CORE_MIN_TRADES = int(os.environ.get("SURGE_HZSTUDY_CORE_MIN", "30"))                  # fewer mature, filter-passing Core trades than this: no E[R] is printed
 nan = float("nan")
 NUM = ("ret1", "ret2", "ret3", "t1_pct", "R1", "R2", "R3", "Rb1", "Rb2", "risk_pct", "riskb_pct", "rr_t1", "hold1", "hold2", "hold3", "open1", "open2", "open3", "t1hit", "stop1", "size", "runway", "fprem", "rs",
-       "hidden", "stealth", "mature", "first", "exh", "capped", "rr_plan")
+       "hidden", "stealth", "mature", "first", "exh", "capped", "rr_plan", "gate")
 
 
 def _stage_ok(arch: str, stg, early: bool) -> bool:
@@ -108,9 +110,10 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
     sig: list[dict] = []
     con: list[dict] = []
     diag = {"rows_seen": 0, "routed": 0, "unfilled": 0, "levels_invalid": 0, "no_plan": 0, "delivery_known_symbols": 0, "by_arch_routed": {a: 0 for a in HZ.ARCHETYPES}, "also": {},
-            "core": {"routed": 0, "data_gap": 0, "hard_filter_failed": 0, "passed": 0, "blocked": 0, "gap_reasons": {}, "fail_reasons": {}}, "stop_capped_signals": 0,
-            "blocked": {"event": {}, "trend": {}, "core": {}}, "earnings_calendar_symbols": 0, "earnings_blocked_rows": 0, "turnover_blocked_rows": 0}
+            "core": {"routed": 0, "gated": 0, "gated_would_have_passed": 0, "data_gap": 0, "hard_filter_failed": 0, "passed": 0, "blocked": 0, "gap_reasons": {}, "fail_reasons": {}}, "stop_capped_signals": 0,
+            "blocked": {"event": {}, "trend": {}, "core": {}}, "gated": {"event": {}, "trend": {}, "core": {}}, "gated_rows": 0, "debt": {"known": 0, "unknown": 0, "over_limit": 0, "exempt_or_ok": 0}, "gate_missing": {}, "earnings_calendar_symbols": 0, "earnings_blocked_rows": 0, "turnover_blocked_rows": 0}
     ev_all = getattr(ctx.data, "events", None) or {}
+    de_vals: list[float] = []
     for si, s in enumerate(syms):
         b = ctx.bars(s)
         mk = _market(ctx.data, b)
@@ -138,7 +141,23 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
                     diag["also"][f"{arch}+{a}"] = diag["also"].get(f"{arch}+{a}", 0) + 1
                 desk = rt["desk"] or "none"
                 exh = bool(rt["exhaustion"]["blocked"])
-                pop = {"READY": "READY", "DATA_GAP": "GAP", "WATCHLIST": "FAIL", "BLOCKED": "BLK"}[rt["status"]]
+                pop = {"READY": "READY", "DATA_GAP": "GAP", "WATCHLIST": "FAIL", "BLOCKED": "BLK", "GATED": "GATED"}[rt["status"]]
+                gt = rt["gates"]
+                if gt is not None:
+                    dd = gt["debt_equity"]
+                    diag["debt"]["known" if np.isfinite(dd) else "unknown"] += 1
+                    if np.isfinite(dd) and len(de_vals) < 20000:
+                        de_vals.append(float(dd))
+                    diag["debt"]["over_limit"] += 1 if (np.isfinite(dd) and dd > HZ.MAX_DEBT_EQUITY) else 0
+                    for m_ in gt["missing"]:
+                        diag["gate_missing"][m_] = diag["gate_missing"].get(m_, 0) + 1
+                if pop == "GATED":
+                    diag["gated_rows"] += 1
+                    for rr_ in rt["status_reason"]:
+                        k_ = re.sub(r"[0-9]+(\.[0-9]+)?", "N", rr_)
+                        dgd = diag["gated"].get(rt["desk"] or "none", {})
+                        dgd[k_] = dgd.get(k_, 0) + 1
+                    pop = "UNGATED" if rt["ungated_status"] == "READY" else "GATEFAIL"      # UNGATED: the desk alone would have signalled; traded only for the no-gates line
                 if pop == "BLK" and rt["d_nopivot"]:
                     pop = "NOPIV"                                                    # a gap day that only lacks the pivot break: traded for the sensitivity line, never a signal
                 if rt["turnover_cr"] is not None and rt["turnover_cr"] * 1e7 <= HZ.MIN_TURNOVER:
@@ -148,7 +167,11 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
                 if desk == "core":
                     dc = diag["core"]
                     dc["routed"] += 1
-                    dc[{"READY": "passed", "GAP": "data_gap", "FAIL": "hard_filter_failed", "BLK": "blocked"}[pop]] += 1
+                    if pop in ("UNGATED", "GATEFAIL"):
+                        dc["gated"] += 1
+                        dc["gated_would_have_passed"] += 1 if pop == "UNGATED" else 0
+                    else:
+                        dc[{"READY": "passed", "GAP": "data_gap", "FAIL": "hard_filter_failed", "BLK": "blocked"}[pop]] += 1
                     for rr_ in (rt["core"]["data_gap"] if pop == "GAP" else (rt["core"]["fails"] if pop == "FAIL" else [])):
                         dc["gap_reasons" if pop == "GAP" else "fail_reasons"][rr_] = dc["gap_reasons" if pop == "GAP" else "fail_reasons"].get(rr_, 0) + 1
                 if pop in ("BLK", "NOPIV", "FAIL", "GAP") and desk in diag["blocked"]:
@@ -160,7 +183,7 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
                 last[key] = i
                 if pl is None:
                     diag["no_plan"] += 1
-                elif pop in ("GAP", "FAIL", "BLK"):
+                elif pop in ("GAP", "FAIL", "BLK", "GATEFAIL"):
                     pass                                                            # not evaluated / failed a gate / blocked: no trade is simulated
                 else:
                     en = rt["entry"]
@@ -178,11 +201,12 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
                             diag["stop_capped_signals"] += 1
                         row = _row(s, i, cal, arch, pl_v, r, None, {"pop": pop, "first": 1.0 if first else 0.0, "size": rt["size"]["size_r"],
                                                                     "hidden": 1.0 if rt["hidden_strength"] else 0.0, "stealth": 1.0 if rt["stealth"]["stealth"] else 0.0, "rs": rsv, "exh": 1.0 if exh else 0.0,
-                                                                    "dv_known": 1.0 if dv is not None else 0.0, "entry": mode})
+                                                                    "dv_known": 1.0 if dv is not None else 0.0, "entry": mode, "gate": 1.0 if pop != "UNGATED" else 0.0})
                         row["var"] = var
                         sig.append(row)
             if (i - start_bar) % ctrl_step == 0 and stg[0] is not None and HZ.weekly_ok(b, j) and HZ.turnover(b, j) > HZ.MIN_TURNOVER:      # the control passes the same common filters (weekly trend, liquidity)
                 c_ = float(b.c[j])
+                cg = 1.0 if HZ.research_gates(b, j, ctx, s, i, "near")["passed"] else 0.0                                   # and carries whether it passes the Research Engine (the gated line compares against gated controls)
                 for arch in ("A", "B", "C", "D"):
                     if not _stage_ok(arch, stg[0], stg[1]):
                         continue
@@ -192,9 +216,11 @@ def collect(ctx, step: int = STEP, start_bar: int = START_BAR, ctrl_step: int = 
                     k, fill, r = _trade(b, j, pl, "next_open")
                     if k is None:
                         continue
-                    con.append(_row(s, i, cal, arch, pl, r, None, {"pop": "CONTROL", "first": 1.0, "size": 1.0, "hidden": nan, "rs": rsv, "dv_known": nan, "stealth": nan, "exh": nan, "entry": "next_open"}))
+                    con.append(_row(s, i, cal, arch, pl, r, None, {"pop": "CONTROL", "first": 1.0, "size": 1.0, "hidden": nan, "rs": rsv, "dv_known": nan, "stealth": nan, "exh": nan, "entry": "next_open", "gate": cg}))
         if prog and si % 50 == 0:
             prog(f"{si}/{len(syms)} symbols, {len(sig)} signal rows, {len(con)} control rows")
+    if de_vals:
+        diag["debt"]["quantiles_p10_p50_p90_p99"] = [round(float(x), 2) for x in np.percentile(de_vals, [10, 50, 90, 99])]
     return {"sig": _arr(sig), "con": _arr(con), "diag": diag, "n_syms": len(syms), "days": days, "cal": cal}
 
 
@@ -302,34 +328,50 @@ def ranking_check(S, ms, mid, rk="R1") -> dict:
 
 
 def study(A: dict, mid) -> dict:
-    """Per desk, each on its own holding period. EVENT (D): 50% out at T1, 50% trailed on the 10EMA, 20-session window; the primary entry is the daily proxy of the order's buy-stop (over the gap day's high, no chasing),
-    the second line is the next open, and a third line drops the pivot-break requirement. TREND (A, B): trail on the 50EMA, 120-session window. CORE (C): the sequence of gates, trail on the 150-session average,
-    500-session window: printed only when at least CORE_MIN_TRADES gate-passing trades are mature; fewer than 8 quarters of fundamentals is flagged as a data gap and the test is not run."""
+    """Per desk, each on its own holding period, each WITH the Research Engine in front (the owner's hybrid of 13:50 IST: quality, liquidity and trend gates; the control is gated the same way) and, as a second line,
+    WITHOUT it (the 11:37 build: every setup that passes the desk's own steps; the control is every control row). EVENT (D): 50% out at T1, 50% trailed on the 10EMA, 20 sessions; the entry is a buy-stop over the gap
+    day's high with no chasing (a third line enters at the next open, a fourth drops the pivot-break requirement). TREND (A, B): trail on the 50EMA, 120 sessions; B also needs RS above 80. CORE (C): the sequence of
+    gates, trail on the 150-session average, 500 sessions: printed only when at least CORE_MIN_TRADES gate-passing trades are mature; fewer than 8 quarters of fundamentals is flagged as a data gap and the test is not run."""
     S, C = A["sig"], A["con"]
     out = {"split_date": str(mid), "desks": {}}
     pop, prim = S["pop"], S["var"] == "primary"
-    ev_m = (S["arch"] == "D") & (pop == "READY") & prim
-    cD = C["arch"] == "D"
-    out["desks"]["event"] = {"D": group_block(S, C, ev_m, cD, mid, (2,)), "D_exhaustion_flagged": group_block(S, C, ev_m & (S["exh"] == 1.0), cD, mid, (2,)),
-                             "D_not_flagged": group_block(S, C, ev_m & (S["exh"] == 0.0), cD, mid, (2,)),
-                             "D_next_open": group_block(S, C, (S["arch"] == "D") & (pop == "READY") & (S["var"] == "open"), cD, mid, (2,)),
-                             "D_no_pivot_requirement": group_block(S, C, (S["arch"] == "D") & np.isin(pop, ["READY", "NOPIV"]) & prim, cD, mid, (2,)),
-                             "ranking": ranking_check(S, ev_m, mid, "R2")}
+    gated_s = np.isin(pop, ["READY"])                       # passed the Research Engine and the desk
+    open_s = np.isin(pop, ["READY", "UNGATED"])             # the desk alone
+    cg = C["gate"] == 1.0
+    call = np.ones(len(C["arch"]), bool)
+
+    def g(am, models, ungated=False, extra=None):
+        ms = (S["arch"] == am[0]) if isinstance(am, str) else np.isin(S["arch"], list(am))
+        mc = (C["arch"] == am[0]) if isinstance(am, str) else np.isin(C["arch"], list(am))
+        m = ms & (open_s if ungated else gated_s) & prim
+        if extra is not None:
+            m = m & extra
+        return group_block(S, C, m, mc & (call if ungated else cg), mid, models)
+
+    ev = {"D": g("D", (2,)), "D_exhaustion_flagged": g("D", (2,), extra=(S["exh"] == 1.0)), "D_not_flagged": g("D", (2,), extra=(S["exh"] == 0.0)), "D_no_gates": g("D", (2,), ungated=True)}
+    m_open = (S["arch"] == "D") & gated_s & (S["var"] == "open")
+    ev["D_next_open"] = group_block(S, C, m_open, (C["arch"] == "D") & cg, mid, (2,))
+    ev["D_no_pivot_requirement"] = group_block(S, C, (S["arch"] == "D") & np.isin(pop, ["READY", "NOPIV"]) & prim, (C["arch"] == "D") & cg, mid, (2,))
+    ev["ranking"] = ranking_check(S, (S["arch"] == "D") & gated_s & prim, mid, "R2")
+    out["desks"]["event"] = ev
     tr = {}
     for a in ("A", "B"):
-        tr[a] = group_block(S, C, (S["arch"] == a) & (pop == "READY"), C["arch"] == a, mid, (1,))
-        tr[a + "_exhaustion_flagged"] = group_block(S, C, (S["arch"] == a) & (pop == "READY") & (S["exh"] == 1.0), C["arch"] == a, mid, (1,))
-    tm = np.isin(S["arch"], ["A", "B"]) & (pop == "READY")
-    tr["A+B"] = group_block(S, C, tm, np.isin(C["arch"], ["A", "B"]), mid, (1,))
-    tr["ranking"] = ranking_check(S, tm, mid, "R1")
+        tr[a] = g(a, (1,))
+        tr[a + "_no_gates"] = g(a, (1,), ungated=True)
+        tr[a + "_exhaustion_flagged"] = g(a, (1,), extra=(S["exh"] == 1.0))
+    tr["A+B"] = g(("A", "B"), (1,))
+    tr["A+B_no_gates"] = g(("A", "B"), (1,), ungated=True)
+    tr["ranking"] = ranking_check(S, np.isin(S["arch"], ["A", "B"]) & gated_s & prim, mid, "R1")
     out["desks"]["trend"] = tr
-    cm = (S["arch"] == "C")
     dc = A["diag"]["core"]
-    core = {"counts": {"READY": dc["passed"], "GAP": dc["data_gap"], "FAIL": dc["hard_filter_failed"], "BLOCKED": dc["blocked"]}, "routed_rows": dc, "ready": group_block(S, C, cm & (pop == "READY"), C["arch"] == "C", mid, (1,)), "note": None}
-    if core["ready"].get("mature", 0) < CORE_MIN_TRADES or dc["data_gap"] > 0.5 * max(dc["routed"], 1):
-        core["ready"] = {k: v for k, v in core["ready"].items() if k in ("signals", "mature", "symbols")}
-        core["note"] = (f"NOT RUN: {dc['data_gap']} of {dc['routed']} Core setups (200-day reclaim on 1.5x volume, Stage 1 to 2) lack 8 quarters of fundamentals or a promoter history: a DATA GAP, flagged. {dc['passed']} passed every gate, "
-                        f"of which {core['ready'].get('mature', 0)} have the 500-session runway; at least {CORE_MIN_TRADES} are needed to print an E[R].")
+    ready = g("C", (1,))
+    core = {"counts": {"READY": dc["passed"], "GAP": dc["data_gap"], "FAIL": dc["hard_filter_failed"], "BLOCKED": dc["blocked"], "GATED": dc["gated"], "GATED_but_desk_ok": dc["gated_would_have_passed"]}, "routed_rows": dc, "ready": ready,
+            "no_gates": g("C", (1,), ungated=True), "note": None}
+    after_gates = dc["passed"] + dc["data_gap"] + dc["hard_filter_failed"] + dc["blocked"]
+    if ready.get("mature", 0) < CORE_MIN_TRADES or dc["data_gap"] > 0.5 * max(after_gates, 1):
+        core["ready"] = {k: v for k, v in ready.items() if k in ("signals", "mature", "symbols")}
+        core["note"] = (f"NOT RUN: of {after_gates} Core setups (200-day reclaim on 1.5x volume) that passed the Research Engine, {dc['data_gap']} lack 8 quarters of fundamentals or a promoter history (a DATA GAP, flagged); "
+                        f"{dc['passed']} passed every gate, of which {ready.get('mature', 0)} have the 500-session runway; at least {CORE_MIN_TRADES} are needed to print an E[R].")
     out["desks"]["core"] = core
     return out
 
@@ -399,11 +441,14 @@ def render(d: dict) -> str:
          f"Router diagnostics: {json.dumps(d['diag'], default=str)}",
          "Reading rule (fixed before the run): E[R] minus the control's above +0.20R with both halves positive. Each desk is measured on its own holding window: Event 20 sessions, Trend 120, Core 500; a trade ends at its stop, "
          "its target, its trail, or the last close of the window. E[R] is on MATURE trades only (the whole window of data after entry). A signal = the first row of a streak (10-session cooldown). "
-         "Every setup passes turnover above Rs 5 crore and the weekly trend (close above the 30-week average, the 150-session average standing in); the control passes the same two filters.", ""]
+         "Every setup passes the RESEARCH ENGINE first (owner's hybrid, 13:50 IST): the 14-layer quality gate (promoter holding, pledge, ASM / GSM, median turnover; plus debt / equity at or under " + f"{HZ.MAX_DEBT_EQUITY:g}" + " except banks and finance companies), turnover above Rs 5 crore, "
+         "the close above the 200-day average; and the weekly trend (close above the 30-week average, the 150-session average standing in). The control passes the same weekly-trend and liquidity filters, and the gated line is compared with gated controls only. "
+         "Trend B also needs RS above the 80th percentile.", f"Research Engine: {d['diag']['gated_rows']:,} routed setups were stopped by it; reasons by desk {json.dumps(d['diag']['gated'])}; debt / equity known on {d['diag']['debt']['known']:,} routed rows, unknown on {d['diag']['debt']['unknown']:,}, over the limit on {d['diag']['debt']['over_limit']:,}; data missing in the quality gate {json.dumps(d['diag']['gate_missing'])}", ""]
     ds = d["desks"]
     L += ["## EVENT DESK (20 sessions): D gap > 4% on > 5x volume, closing above the prior 20-session high; buy-stop over the gap day's high (daily proxy of the 15-minute high), no entry more than 5% over the gap-day close; stop = gap-day low - 0.5 ATR; 50% out at T1 (structural resistance), 50% trailed on the 10EMA"]
     lab = "50% at T1 + 50% on the 10EMA trail"
-    L += ["  All D signals (primary entry):"] + _g(ds["event"]["D"], lab, "M2")
+    L += ["  All D signals (primary entry, WITH the Research Engine):"] + _g(ds["event"]["D"], lab, "M2")
+    L += ["  WITHOUT the Research Engine (the 11:37 build; control ungated):"] + _g(ds["event"]["D_no_gates"], lab, "M2")
     L += ["  of which exhaustion v2 would have flagged (a flag only):"] + _g(ds["event"]["D_exhaustion_flagged"], lab, "M2")
     L += ["  of which not flagged:"] + _g(ds["event"]["D_not_flagged"], lab, "M2")
     L += ["  Sensitivity, same exits, entry at the NEXT OPEN (the 11:15 entry; still no chase above +5%):"] + _g(ds["event"]["D_next_open"], lab, "M2")
@@ -411,17 +456,18 @@ def render(d: dict) -> str:
     L += _rk(ds["event"]["ranking"])
     L += ["", "## TREND DESK (120 sessions): A base breakout (close above the 52-week high on > 1.5x volume; stop = base low - 0.5 ATR, max 8%; buy next open) and B pullback to the 50EMA inside the 38.2-61.8% Fibonacci zone on a reversal candle "
           "(buy-stop at the break of the candle's high; stop = 50EMA - 0.5 ATR); exit: trail on the 50EMA only; no entry with results within 3 days (where a results calendar exists)"]
-    for k, t in (("A+B", "A and B together"), ("A", "A Base breakout"), ("B", "B Pullback to the 50EMA"), ("A_exhaustion_flagged", "A, of which exhaustion v2 would have flagged"), ("B_exhaustion_flagged", "B, of which exhaustion v2 would have flagged")):
+    for k, t in (("A+B", "A and B together (WITH the Research Engine)"), ("A+B_no_gates", "A and B together WITHOUT the Research Engine"), ("A", "A Base breakout"), ("A_no_gates", "A without the Research Engine"), ("B", "B Pullback to the 50EMA (with RS > 80)"), ("B_no_gates", "B without the Research Engine"), ("A_exhaustion_flagged", "A, of which exhaustion v2 would have flagged"), ("B_exhaustion_flagged", "B, of which exhaustion v2 would have flagged")):
         L += [f"  {t}:"] + _g(ds["trend"][k], "Trail on the 50EMA")
     L += _rk(ds["trend"]["ranking"])
     c = ds["core"]
     L += ["", "## CORE DESK (500 sessions): C Wyckoff. Sequence: fundamentals (8 quarters, revenue and profit growth > 20%) -> promoter stable / rising -> above the 30-week average -> OBV rising while price is flat; trigger the 200-day reclaim on > 1.5x volume; "
           "stop = the multi-year base - 0.5 ATR (a base wider than 15% halves the size); exit: trail on the 150-session average only",
-          f"  Counts (all routed rows): passed every gate {c['counts']['READY']}, data gap {c['counts']['GAP']}, failed a gate {c['counts']['FAIL']}, blocked (liquidity / earnings) {c['counts']['BLOCKED']}; {json.dumps(c['routed_rows'])}"]
+          f"  Counts (all routed rows): passed every gate {c['counts']['READY']}, data gap {c['counts']['GAP']}, failed a gate {c['counts']['FAIL']}, blocked (earnings) {c['counts']['BLOCKED']}, stopped by the Research Engine {c['counts']['GATED']} (of which {c['counts']['GATED_but_desk_ok']} would have passed the desk alone); {json.dumps(c['routed_rows'])}"]
     if c.get("note"):
         L.append("  " + c["note"])
     else:
-        L += ["  Gate-passing C signals:"] + _g(c["ready"], "Trail on the 150-session average")
+        L += ["  Gate-passing C signals (WITH the Research Engine):"] + _g(c["ready"], "Trail on the 150-session average")
+        L += ["  WITHOUT the Research Engine:"] + _g(c["no_gates"], "Trail on the 150-session average")
     L += ["", "Limits: the history is about 2.3 years, so a 500-session Core measurement has almost no runway and Trend (120 sessions) only about 1.6 years of signals; the order's 15-minute-high trigger and the earnings / news catalyst for D cannot be tested on daily bars "
           "(the entry is a daily-bar proxy, a later and dearer one); the weekly 30MA is the 150-session average; the results-date filter works only where events_calendar has rows for the symbol; the design was written after the owner saw this data, "
           "so the second half (from the split date) is the only fair reading; where the order was silent the defaults are in the surge_horizons.py docstring."]
