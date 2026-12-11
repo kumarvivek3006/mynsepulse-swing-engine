@@ -780,13 +780,14 @@ def simulate_trade(b, k0: int, fill: float, stop: float, t1: float, trail: str |
 
 
 # ---------------------------------------------------------------------------------------------- the router
-def research_gates(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, horizon: str = "near") -> dict:
+def research_gates(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, horizon: str = "near", desk: str | None = None) -> dict:
     """THE RESEARCH ENGINE (owner's hybrid of 11 Dec 13:50 IST): hard prerequisites every stock must pass before any desk sees it.
     QUALITY  the 14-layer funnel's own quality gate (surge_layers_a.layer_quality: promoter holding not down 2 points over two quarters, pledge not above 25%, no ASM / GSM listing in 7 days, median 20-day turnover at
              least Rs 5 crore, and for the long horizon a non-negative 3-year operating cash flow) AND low debt (debt / equity at or under MAX_DEBT_EQUITY; not applied to banks and finance companies). A check whose
              data does not exist passes and is named in `missing` (a data gap), exactly as in the funnel.
     LIQUIDITY average daily turnover (50 sessions) above Rs 5 crore.
-    TREND    the close above the 200-day average (Stage 2 is the Trend Desk's own step; the Core Desk's trigger IS the 200-day reclaim and the Event Desk accepts a Stage 1 base).
+    TREND    the close above the 200-day average for the Trend and Core Desks (Stage 2 is the Trend Desk's own step; the Core Desk's trigger IS the 200-day reclaim). NOT applied to the Event Desk (owner's call of
+             11 Dec 13:58 IST: episodic pivots often come from a beaten-down stock gapping up on a turnaround report). The Event Desk keeps its other steps (Stage 1 / 2, above the 30-week average).
     Without a context (no symbol / day) only liquidity and trend are evaluated and the quality gate is reported as not evaluated."""
     steps: list[tuple[str, str]] = []
     reasons: list[str] = []
@@ -817,10 +818,13 @@ def research_gates(b, j: int, ctx=None, sym: str | None = None, i: int | None = 
     if not liq:
         reasons.append("liquidity: turnover below Rs 5 crore")
     s200 = b.sma200[j]
-    t_ok = bool(_ok(s200) and b.c[j] > s200)
-    steps.append(("GATE trend: above the 200-day average", "pass" if t_ok else "fail"))
-    if not t_ok:
-        reasons.append("trend: not above the 200-day average")
+    if desk == "event":
+        steps.append(("GATE trend: not applied to the Event Desk (a beaten-down stock can gap up on a turnaround)", "pass"))
+    else:
+        t_ok = bool(_ok(s200) and b.c[j] > s200)
+        steps.append(("GATE trend: above the 200-day average", "pass" if t_ok else "fail"))
+        if not t_ok:
+            reasons.append("trend: not above the 200-day average")
     return {"passed": not reasons, "steps": steps, "fails": reasons, "missing": missing, "debt_equity": de, "turnover_cr": None if not np.isfinite(to) else round(to / 1e7, 2)}
 
 
@@ -873,7 +877,7 @@ def route(b, j: int, ctx=None, sym: str | None = None, i: int | None = None, rs_
     liq = bool(np.isfinite(to) and to > MIN_TURNOVER)
     earn = earnings_within(events, b, j) if desk in ("trend", "core") else None
     gctx = ctx if (ctx is not None and hasattr(ctx, "panels") and sym is not None and i is not None) else None
-    gates = research_gates(b, j, gctx, sym, i, "long" if desk == "core" else "near") if GATES_ON else None
+    gates = research_gates(b, j, gctx, sym, i, "long" if desk == "core" else "near", desk) if GATES_ON else None
     rs_ok = bool(rs_pct is not None and np.isfinite(rs_pct) and rs_pct > RS_MIN_PCT)
     core = None
     steps: list[tuple[str, str]] = []

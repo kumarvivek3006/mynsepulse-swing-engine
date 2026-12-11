@@ -692,5 +692,20 @@ rna = H.route(bPB, pbj, rs_pct=None)
 check("Trend B: relative strength above 80 is READY (buy-stop at the reversal candle's high, stop = 50EMA - 0.5 ATR)", r90 is not None and r90["archetype"] == "B" and r90["status"] == "READY" and r90["entry_mode"] == "buy_stop", str(r90 and (r90["status"], r90["blocked_at"])))
 check("Trend B: RS at or under 80, or unknown, is BLOCKED at the RS step", r50["status"] == "BLOCKED" and r50["blocked_at"].startswith("relative strength") and rna["status"] == "BLOCKED")
 
+print("the 200-day gate is not applied to the Event Desk (owner's call of 11 Dec 13:58 IST)")
+n0, lvl, fl = 240, 88, 130
+ce = np.concatenate([np.linspace(200, lvl, n0), np.full(fl, lvl) + 0.3 * np.sin(np.arange(fl) / 4.0), [0.0]])
+je = len(ce) - 1
+oe = np.concatenate([[ce[0]], ce[:-1]])
+oe[je] = ce[je - 1] * 1.045
+ce[je] = oe[je] * 1.005
+ve = np.full(len(ce), 1e6)
+ve[je] = 8e6
+be = build(ce, ve, opens=oe)
+check("fixture: the gap day closes under the 200-day average but over the 30-week average", be.c[je] < be.sma200[je] and be.c[je] > be.sma150[je])
+re_ = H.route(be, je, stage_info=(1, False))
+check("Event Desk: a gap day closing under the 200-day average is NOT gated (the turnaround gap-up); the sequence says the trend gate is not applied", re_["desk"] == "event" and re_["status"] == "READY" and "not applied to the Event Desk" in re_["sequence"][2][0], str(re_["sequence"][:3]))
+check("research_gates: the same bar is stopped by the trend gate for any other desk (Trend, Core) and when no desk is given", not H.research_gates(be, je, desk="trend")["passed"] and not H.research_gates(be, je, desk="core")["passed"] and not H.research_gates(be, je)["passed"] and H.research_gates(be, je, desk="event")["passed"])
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
