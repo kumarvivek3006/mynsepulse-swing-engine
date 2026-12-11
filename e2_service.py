@@ -278,36 +278,6 @@ def _surge_armstudy_if_idle() -> dict:
     return _spawn("surge_armstudy", "boot")
 
 
-def _surge_ststudy_if_idle() -> dict:
-    """Boot job: the 11 Dec forward-returns-by-status study (READY / LATE / WATCHING / WATCHLIST / EXCLUDED against a control, with R-multiples). Loads the full history; measurement only, changes no
-    threshold, state, trigger or level. Set SURGE_STSTUDY_BOOT=1 for one boot, then back to 0."""
-    if os.environ.get("SURGE_STSTUDY_BOOT", "0") != "1":
-        return {"skipped": "SURGE_STSTUDY_BOOT is not 1"}
-    if _running_here():
-        return {"skipped": "a validation run is in progress"}
-    return _spawn("surge_status", "boot")
-
-
-def _surge_hzstudy_if_idle() -> dict:
-    """Boot job: the 11 Dec 5-archetype / 3-horizon study (router A-E, structural stops and targets, conviction sizing, both exit models, against a per-archetype control). Loads the full history; measurement
-    only, changes no threshold, state, trigger, level or card. Set SURGE_HZSTUDY_BOOT=1 for one boot, then back to 0."""
-    if os.environ.get("SURGE_HZSTUDY_BOOT", "0") != "1":
-        return {"skipped": "SURGE_HZSTUDY_BOOT is not 1"}
-    if _running_here():
-        return {"skipped": "a validation run is in progress"}
-    return _spawn("surge_horizon", "boot")
-
-
-def _surge_fustudy_if_idle() -> dict:
-    """Boot job: the 10/11 Dec follow-up measurements (APPROACHING 6-of-8 state vs WATCHING; pivot-fire hold study). Loads the full history; measurement only, changes no threshold, state or trigger.
-    Set SURGE_FUSTUDY_BOOT=1 for one boot, then back to 0."""
-    if os.environ.get("SURGE_FUSTUDY_BOOT", "0") != "1":
-        return {"skipped": "SURGE_FUSTUDY_BOOT is not 1"}
-    if _running_here():
-        return {"skipped": "a validation run is in progress"}
-    return _spawn("surge_followup", "boot")
-
-
 def _surge_report_if_idle(trigger: str = "boot") -> dict:
     """Surge Opportunities production report (owner's order of 6 Dec 11:51 IST): layers 1-9 on the stored end-of-day data. Reads stored tables only, no Upstox token, writes one
     engine_settings row. Boot run and the 19:30 IST daily run both land here; switch off with SURGE_REPORT_BOOT=0 / SURGE_REPORT_DAILY=0."""
@@ -617,12 +587,6 @@ def schedule(scheduler, guarded, ist) -> None:
                           args=["surge_study", _surge_study_if_idle], id="surge_study_boot", replace_existing=True)
         scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=52), timezone=ist),
                           args=["surge_armstudy", _surge_armstudy_if_idle], id="surge_armstudy_boot", replace_existing=True)
-        scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=14), timezone=ist),
-                          args=["surge_followup", _surge_fustudy_if_idle], id="surge_followup_boot", replace_existing=True)
-        scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=17), timezone=ist),
-                          args=["surge_status", _surge_ststudy_if_idle], id="surge_status_boot", replace_existing=True)
-        scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=19), timezone=ist),
-                          args=["surge_horizon", _surge_hzstudy_if_idle], id="surge_horizon_boot", replace_existing=True)
         scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=8), timezone=ist),
                           args=["surge_report", lambda: _surge_report_if_idle("boot")], id="surge_report_boot", replace_existing=True)
         scheduler.add_job(guarded, CronTrigger(hour=19, minute=30, timezone=ist),
@@ -1248,15 +1212,6 @@ if __name__ == "__main__":                                    # the child proces
     elif kind == "surge_armstudy":
         import surge_arming_study
         print(json.dumps({k: v for k, v in surge_arming_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
-    elif kind == "surge_status":
-        import surge_status_study
-        print(json.dumps({k: v for k, v in surge_status_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
-    elif kind == "surge_horizon":
-        import surge_horizon_study
-        print(json.dumps({k: v for k, v in surge_horizon_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
-    elif kind == "surge_followup":
-        import surge_followup_study
-        print(json.dumps({k: v for k, v in surge_followup_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
     elif kind == "surge_study":
         import surge_study
         print(json.dumps({k: v for k, v in surge_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
