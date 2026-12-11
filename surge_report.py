@@ -37,6 +37,8 @@ import surge_trigger_types as TT
 import surge_layer13 as L13
 import surge_layers_a as LA
 import surge_p0_size as SZ                                                          # D2 shadow (SURGE_P0_SIZINGV2): log lines only
+import surge_v3 as V3
+import surge_v3_hooks as V3H
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
 
 log = logging.getLogger("surge.report")
@@ -60,6 +62,24 @@ LAYER_FNS = {"regime": LA.layer_regime, "sector": LA.layer_sector, "fundamental"
              "accumulation": LA.layer_accumulation, "smart_money": LA.layer_smart_money, "stage": LA.layer_stage, "technical": layer_technical_gated}
 BUILT = list(LAYER_FNS)
 SCORERS = [n for n in BUILT if n != "quality"]
+
+
+def apply_v3_modes() -> dict:
+    """Phase 1 (SURGE_V3_PHASE1): register Layers 10 / 11 in the funnel ONLY when their component resolves to `on` (shadow and off leave the nine live layers exactly as they were). Called at import and
+    at the start of every compute(), so a switch flipped between runs (tests, the shadow-vs-live diff) takes effect. Returns the component modes."""
+    global BUILT, SCORERS
+    m = V3H.modes()
+    for name, comp, mod, fn in (("price_action", "l10", "surge_l10", "layer_price_action"), ("entry_refinement", "l11", "surge_l11", "layer_entry_refinement")):
+        if m[comp] == "on":
+            LAYER_FNS[name] = getattr(__import__(mod), fn)
+        else:
+            LAYER_FNS.pop(name, None)
+    BUILT = list(LAYER_FNS)
+    SCORERS = [n for n in BUILT if n != "quality"]
+    return m
+
+
+apply_v3_modes()
 
 READY_VOL = float(os.environ.get("SURGE_READY_VOL", "1.5"))
 READY_LOOK = int(os.environ.get("SURGE_READY_LOOK", "5"))
@@ -284,7 +304,7 @@ def breakdown(res: dict[str, S.LayerResult], score: float, cov: float, l13_mode:
     out = {}
     for n in S.LAYERS:
         r = res.get(n)
-        if n in ("price_action", "entry_refinement"):
+        if n in ("price_action", "entry_refinement") and (r is None or r.score is None):
             out[n] = {"status": "not_built", "score": None}
         elif n == "risk_trail" and (L13_MODE if l13_mode is None else l13_mode) == "on":
             out[n] = {"status": "built", "note": "structural stop, resistance targets, R-ladder trail; not backtested"}
@@ -330,16 +350,19 @@ def exhaustion_counts(rows: list, skipped: list) -> dict:
 
 # ---------------------------------------------------------------------------------------------- the report
 def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
+    v3m = apply_v3_modes()                                                              # Phase 1 component modes (all off = 79e24f4)
+    v3_any = V3H.any_active(v3m)
     P = ctx.panels
     i = len(P.cal) - 1
     as_of = ctx.day(i)
     fill = next_session(as_of, is_holiday)
     syms = list(P.close.columns)
     l13_on = L13_MODE == "on"
+    n_act = len(BUILT) + 1 + (1 if l13_on else 0)
     out = {"as_of": str(as_of), "universe": len(syms), "layers_active": len(BUILT) + 1 + (1 if l13_on else 0), "layers_total": len(S.LAYERS), "layers_built": BUILT + (["risk_trail"] if l13_on else []) + ["conviction"],
-           "layers_not_built": ["price_action", "entry_refinement", "entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE, "arm_mode": ARM_MODE, "exh_mode": EXH_MODE, "tt_mode": TT_MODE,
-           "coverage_banner": ("Initial scan: 11 of 14 layers active. Stop, targets and trail come from layer 13 (structural, not yet backtested); entry uses simplified Phase 1 logic. Refines as layers 10-12 ship." if l13_on
-                               else "Initial scan: 10 of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship."),
+           "layers_not_built": [n for n in ("price_action", "entry_refinement") if n not in LAYER_FNS] + ["entry_timing"] + ([] if l13_on else ["risk_trail"]), "l13_mode": L13_MODE, "arm_mode": ARM_MODE, "exh_mode": EXH_MODE, "tt_mode": TT_MODE,
+           "coverage_banner": (f"Initial scan: {n_act} of 14 layers active. Stop, targets and trail come from layer 13 (structural, not yet backtested); entry uses simplified Phase 1 logic. Refines as layers 10-12 ship." if l13_on
+                               else f"Initial scan: {n_act} of 14 layers active. Entry/stop/target use simplified Phase 1 logic. Refines as layers 10-13 ship."),
            "phase1_rules": {"ready": f"close above prior 52w high on volume > {READY_VOL}x the 50d average within the last {READY_LOOK} sessions, still above that level",
                             "watchlist": f"within {NEAR_HIGH_PCT}% of the 52w high, or RS at a {RS_HIGH_WINDOW // 21}-month high",
                             "stop": f"closer of the lowest low of the last {SWING_LOOK} bars and entry - N x ATR14 (N by horizon)", "stop_atr": STOP_ATR,
@@ -386,6 +409,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 continue
             cand[s] = (res, score, cov, st, b, j)
         tiers = S.assign_tiers({s: v[1] for s, v in cand.items()})
+        if v3_any:                                                                       # Phase 1 shadow: what Layers 10 / 11 would do to conviction and tiers (log only)
+            try:
+                V3H.shadow_conviction(cand, ctx, i, hn, tiers, v3m)
+            except Exception:                                                            # noqa: BLE001
+                log.exception("SURGE|V3|ERROR|shadow_conviction %s", hn)
         l9 = l9_impact(cand, tiers, hn)
         rows, nact, no_lv, rejects = [], 0, 0, []
         for s, (res, score, cov, st, b, j) in cand.items():
@@ -458,6 +486,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
             P0.note(led, s, "surfaced", row=rows[-1])
+            if v3_any:                                                                   # Phase 1: per-row components (log only in shadow; additive v3_* fields under `on`)
+                try:
+                    V3H.annotate(rows[-1], res, ctx, i, hn, b, j, entry, st, bool(res["stage"].detail.get("early_stage2")), (res["rs"].detail.get("parts") or {}).get("universe"), v3m)
+                except Exception:                                                        # noqa: BLE001
+                    log.exception("SURGE|V3|ERROR|annotate %s/%s", s, hn)
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
         band_counts = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows if r["status"] == "watchlist")      # every un-broken row that survived the risk cap, before any exclusion
