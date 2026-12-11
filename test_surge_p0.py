@@ -15,6 +15,7 @@ from collections import Counter
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ["SURGE_V3_PHASE1"] = "shadow"            # the master decides the default: these suites test the shadow
 import e2_backtest as BT
 import e2_synthmarket as SM
 import surge_core as S
@@ -103,7 +104,12 @@ check("stage paths: Stage 2 passes; Stage 1 graduates on near / medium and passe
       [P0.stage_path("long", s, ok) for s in (1, 2, 3, 4)] == ["pass", "pass", "no_setup_3", "no_setup_4"] and P0.stage_path("near", None, ok) is None)
 check("would_tier follows the percentile cut (top 10% A, to 30% B, to 50% C, else none)", P0.would_tier(99, list(range(1, 100))) == "A" and P0.would_tier(75, list(range(1, 100))) == "B" and
       P0.would_tier(60, list(range(1, 100))) == "C" and P0.would_tier(5, list(range(1, 100))) is None and P0.would_tier(None, [1]) is None)
-check("the default switch is shadow and an invalid value falls back to off", P0.MODE == "shadow")
+import surge_v3 as V3
+check("with SURGE_V3_PHASE1=shadow the D1 switch defaults to shadow; with the master unset it is off; its own switch overrides the master",
+      P0.MODE == "shadow" and V3.log_only(V3.resolve("hardzero", {})) == "off" and V3.log_only(V3.resolve("hardzero", {"SURGE_V3_PHASE1": "shadow"})) == "shadow"
+      and V3.log_only(V3.resolve("hardzero", {"SURGE_V3_PHASE1": "shadow", "SURGE_P0_HARDZERO": "off"})) == "off" and V3.log_only(V3.resolve("hardzero", {"SURGE_V3_PHASE1": "off", "SURGE_P0_HARDZERO": "shadow"})) == "shadow")
+check("an invalid value is off, never on (master and sub-switch)", V3.resolve("hardzero", {"SURGE_V3_PHASE1": "yes"}) == "off" and V3.resolve("hardzero", {"SURGE_V3_PHASE1": "on", "SURGE_P0_HARDZERO": "maybe"}) == "off")
+check("D1 has no live effect: master on runs it as shadow", V3.log_only(V3.resolve("hardzero", {"SURGE_V3_PHASE1": "on"})) == "shadow")
 
 print("off and shadow leave the live report byte-identical")
 for tt in ("on", "off"):

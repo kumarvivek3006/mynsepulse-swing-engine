@@ -35,10 +35,9 @@ import numpy as np
 import surge_core as S
 
 log = logging.getLogger("surge.p0.size")
-MODE = os.environ.get("SURGE_P0_SIZINGV2", "shadow").strip().lower()
-if MODE not in ("off", "shadow"):
-    log.error("SURGE_P0_SIZINGV2=%r is not off|shadow; using off", MODE)
-    MODE = "off"
+import surge_v3 as V3
+
+MODE = V3.log_only(V3.resolve("sizingv2"))               # off | shadow. Follows SURGE_V3_PHASE1 unless SURGE_P0_SIZINGV2 is set; D2 has no live effect, so `on` runs as shadow
 
 QUARTERS_FULL = int(os.environ.get("SURGE_P0_QUARTERS", "8"))
 FLOOR_R = float(os.environ.get("SURGE_P0_FLOOR_R", "0.25"))

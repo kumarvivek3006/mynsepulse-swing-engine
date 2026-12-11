@@ -31,10 +31,9 @@ import numpy as np
 import surge_core as S
 
 log = logging.getLogger("surge.p0")
-MODE = os.environ.get("SURGE_P0_HARDZERO", "shadow").strip().lower()
-if MODE not in ("off", "shadow"):
-    log.error("SURGE_P0_HARDZERO=%r is not off|shadow; using off", MODE)
-    MODE = "off"
+import surge_v3 as V3
+
+MODE = V3.log_only(V3.resolve("hardzero"))               # off | shadow. Follows SURGE_V3_PHASE1 unless SURGE_P0_HARDZERO is set; D1 has no live effect, so `on` runs as shadow
 
 FLOOR_R = float(os.environ.get("SURGE_P0_FLOOR_R", "0.25"))                       # D1: converted rows take this size; D2 computes the product and applies the floor once
 CORE_PROVISIONAL_R = (0.25, 0.5)                                                  # both computed for Stage 1 graduates (D1 v5, section 3); D2 chooses

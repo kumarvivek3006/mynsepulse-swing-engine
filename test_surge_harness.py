@@ -53,7 +53,8 @@ def sig(b, stop=95.0, t1=110.0, t2=120.0, entry_stop=None, expiry=5, hz="near", 
 
 
 Z = H.FlatCost(cost_rt=0.0, slip=0.0)               # no cost, no slippage: event arithmetic is exact
-S13 = H.SurgeL13Policy()
+S13 = H.SurgeL13Policy.variant("C")                  # T2 sells half: the event tests below were written around T2
+S13A = H.SurgeL13Policy()                            # the primary: 50% at T1, 50% on the trail
 
 
 # ================================================================ (a) reproduces e2_manage on a fixed sample
@@ -277,6 +278,26 @@ b = mk([(100, 101, 99, 100), (100, 101, 99, 100), (93, 94, 92, 93)])
 tr = H.simulate(b, sig(b), S13, H.FlatCost())
 check("slippage in the prices: buy at open x 1.001, sell at the fill x 0.999", close(tr.entry, 100.1) and close(tr.exits[0][1], 93.0 * 0.999), str((tr.entry, tr.exits)))
 
+
+
+# the owner's partial variants and time-stop extension (12 Dec)
+print("== partial variants and the 1.5x / 2.0x time-stop extension")
+b = mk([(100, 101, 99, 100), (100, 111, 99.5, 110), (110, 111, 100, 105)])
+tr = H.simulate(b, sig(b, t1=110.0, t2=120.0), S13A, Z)
+check("PRIMARY (A): half is sold at T1, the other half stays on the trail", [(e[3], e[1], e[2]) for e in tr.exits][0] == ("T1", 110.0, 0.5) and not any(e[3] == "T2" for e in tr.exits), str(tr.exits))
+check("primary policy is variant A and its partials are (T1, 0.5)", H.SurgeL13Policy().partials == (("t1", 0.5),) and H.SurgeL13Policy.variant("A").partials == H.SurgeL13Policy().partials)
+b = mk([(100, 101, 99, 100), (100, 121, 99, 120), (119, 119, 100, 100)])
+tr = H.simulate(b, sig(b), H.SurgeL13Policy.variant("B"), Z)
+check("variant B: 50% at T1, 25% at T2, the last 25% on the trail", [(e[3], e[2]) for e in tr.exits][:2] == [("T1", 0.5), ("T2", 0.25)] and abs(sum(e[2] for e in tr.exits) - 1.0) < 1e-9, str(tr.exits))
+tr = H.simulate(b, sig(b), H.SurgeL13Policy.variant("C"), Z)
+check("variant C: nothing at T1, 50% at T2", [(e[3], e[2]) for e in tr.exits][0] == ("T2", 0.5) and not any(e[3] == "T1" for e in tr.exits), str(tr.exits))
+r = {k: H.simulate(b, sig(b), H.SurgeL13Policy.variant(k), Z).r_gross for k in "ABC"}
+check("the three variants give different gross R on the same signal (they are not aliases)", len({round(v, 6) for v in r.values()}) == 3, str(r))
+flat = mk([(100, 101, 99, 100)] + [(106, 107, 105, 106)] * 12)
+t15 = H.simulate(flat, sig(flat, t1=140, t2=150), H.SurgeL13Policy(time_stop={"near": 4}), Z)
+t20 = H.simulate(flat, sig(flat, t1=140, t2=150), H.SurgeL13Policy(time_stop={"near": 4}, max_hold_mult=2.0), Z)
+check("time stop: a close above +1R at session 4 extends the hold to 1.5 x 4 = 6 sessions (primary)", t15.reason == "max_hold" and t15.bars == 7, str((t15.reason, t15.bars)))
+check("time stop sensitivity 2.0: the same trade holds 2.0 x 4 = 8 sessions", t20.reason == "max_hold" and t20.bars == 9, str((t20.reason, t20.bars)))
 
 # ================================================================ Surge rows end to end (synthetic report)
 print("== Surge report rows through the harness")

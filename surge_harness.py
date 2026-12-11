@@ -11,9 +11,10 @@ Design: the fill, gap, circuit, halt, results-date and costs-in-prices rules are
                   the per-horizon time stop. Pre-registered readings of the card text, stated here and in the report that uses them (each a constructor argument):
                     * a rung arms on the bar whose HIGH reaches entry + r x R and takes effect from the NEXT bar (as the engine's break-even does);
                     * the stop only ratchets up ("never below" every earlier stage);
-                    * T1 is a level, not a sale; "at T2 sell half" -> partials = (("t2", 0.5),). A T1 variant is partials = (("t1", 0.5), ("t2", 0.25));
-                    * time stop: at session `time_stop_sessions`, if the close is under entry + TIME_STOP_R x R the position leaves at the next open; above that it stays, to max_hold
-                      (default 2 x time_stop_sessions). The card says "below +1R / stay above +2R"; between 1R and 2R it says nothing and this reading holds the trade.
+                    * partials (owner's order of 12 Dec): PRIMARY variant A = 50% at T1, 50% on the trail (the 7 Dec and 11 Dec handovers, literally); B = 50% T1 / 25% T2 / 25% trail;
+                      C = 50% at T2, 50% trail. The live card text says "at T2 sell half", which is variant C and contradicts the handover: a UI correction item, not a code change;
+                    * time stop: at session `time_stop_sessions`, if the close is under entry + TIME_STOP_R x R the position leaves at the next open; above that it stays, to max_hold =
+                      1.5 x time_stop_sessions (primary, the 7 Dec handover's "1.5x extension above +1R"); 2.0 x is the sensitivity (max_hold_mult=2.0).
 Costs: a CostModel adds price slippage per side and the charges.
   FlatCost         COST_RT 0.30% round trip + 0.10% slippage per side (the engine's; used for the equivalence proof)
   IndianDelivery   itemised: STT 0.1% each side, DP charge Rs 15.34 per sell DAY, GST 18% on (brokerage + exchange + DP), slippage 0.10% per side and 0.20% when the 20-session median turnover is under
@@ -223,8 +224,16 @@ class SurgeL13Policy:
     """The Surge card: Layer 13's stop and absolute T1 / T2, the R-ladder and the horizon time stop (readings in the module docstring)."""
     name = "surge_l13"
 
-    def __init__(self, partials=(("t2", 0.5),), time_stop_r: float = 1.0, max_hold_mult: float = 2.0, time_stop=None):
-        self.partials = tuple(partials)
+    VARIANTS = {"A": (("t1", 0.5),),                          # PRIMARY (owner, 12 Dec; the 7 Dec and 11 Dec handovers): 50% at T1, 50% on the trail
+                "B": (("t1", 0.5), ("t2", 0.25)),             # 50% at T1, 25% at T2, 25% on the trail
+                "C": (("t2", 0.5),)}                          # 50% at T2, 50% on the trail (what the live card text says: "at T2 sell half")
+
+    @classmethod
+    def variant(cls, name: str, **kw):
+        return cls(partials=cls.VARIANTS[name], **kw)
+
+    def __init__(self, partials=None, time_stop_r: float = 1.0, max_hold_mult: float = 1.5, time_stop=None):
+        self.partials = tuple(self.VARIANTS["A"] if partials is None else partials)
         self.time_stop_r, self.max_hold_mult = time_stop_r, max_hold_mult
         self.ts_by_horizon = dict(time_stop or TIME_STOP_DEFAULT)
 

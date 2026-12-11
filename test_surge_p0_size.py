@@ -15,6 +15,7 @@ from datetime import date, timedelta
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+os.environ["SURGE_V3_PHASE1"] = "shadow"            # the master decides the default: these suites test the shadow
 import e2_backtest as BT
 import e2_synthmarket as SM
 import surge_core as S
@@ -132,7 +133,8 @@ c1 = SZ.combine(0.5, 0.75, 0.75, 1.0)
 check("the product is floored at 0.25R (floor_binding), capped at 1.0R, and never multiplies the tier score", c1["raw"] == 0.2812 and c1["size"] == 0.2812 and not c1["floor_binding"] and
       SZ.combine(0.25, 0.5, 0.5, 0.5)["size"] == 0.25 and SZ.combine(0.25, 0.5, 0.5, 0.5)["floor_binding"] is True and SZ.combine(1, 1, 1, 1)["size"] == 1.0 and
       SZ.combine(1, 1, 1, 1, range_mult=0.25)["size"] == 0.25 and SZ.combine(1, 1, 1, 1, range_mult=0.25)["floor_binding"] is False)
-check("the default switch is shadow", SZ.MODE == "shadow")
+import surge_v3 as V3
+check("with SURGE_V3_PHASE1=shadow the D2 switch defaults to shadow; master unset -> off", SZ.MODE == "shadow" and V3.log_only(V3.resolve("sizingv2", {})) == "off")
 
 print("the live report is byte-identical (D2 off / shadow x D1 off / shadow)")
 ctx, P = market()
