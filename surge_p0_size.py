@@ -6,16 +6,16 @@ SHADOW ONLY. Computes, beside every live-surfaced row and every D1-converted sha
 
     size_v2 = min(1.0R, max(0.25R, 1.0R x Quality_conf x Sector_mult x Regime_mult x Integrity_conf x Portfolio_mult))
 
-  Quality_conf   fundamentals / quality only. Start 1.0, halve once for thin history (fewer than 8 published quarters) and once for each failed check (promoter drop, pledge above 25%, negative 3-year
-                 cash flow on long, the decline penalty); floor 0.25; no quarterly results at all = 0.25. (1.0 / 0.5 / 0.25. Thin history with one failed check = 0.25, my reading of the D2 buckets.)
+  Quality_conf   fundamentals / quality only; a LOOKUP TABLE (owner's ruling 12 Dec): full data (8+ quarters) all pass 1.0, one check fails 0.5, 2+ fail 0.25; thin data (under 8 quarters) all pass 0.5,
+                 1+ fail 0.25. The checks are promoter drop, pledge above 25%, negative 3-year cash flow on long, the decline penalty. No quarterly results = thin data. Bucket reported, not a product.
   Sector_mult    0.5 + 0.5 x the sector's 3-month RS rank score / 100 (continuous 0.5-1.0); a stock whose universe RS percentile is above 80 takes 1.0 (full override, owner's decision 2).
   Regime_mult    linear ramp of the 0-100 regime score, 0.5 at 25 or below, 1.0 at 75 or above (primary); the same ramp to 60 is logged as a sensitivity variant (owner's decision 3).
-  Integrity_conf price, corporate-action and delivery data only (1.0 / 0.5 / 0.25 for 0 / 1 / 2+ flags). Fundamentals thinness never touches it.
+  Integrity_conf price, corporate-action and delivery data only (1.0 / 0.5 / 0.25 for 0 / 1 / 2+ flags; a one-day move over 20% in the last 20 bars is the suspected-jump flag). Fundamentals thinness never touches it.
   Portfolio_mult 1.0 until D3 (logged `not_wired (D3)`).
 
 Four sizes are logged for every row: `size_v2` (primary), `size_v2_range` (primary x the live range multiplier, floor applied once; owner's decision 1: log both, do not pick), `size_v2_r60` (regime ramp
 25 / 60) and `size_v2_q1` (Quality_conf forced to 1.0: does quality do any sizing work or is it a uniform halving; owner's decision 4). `live_equiv` = size_multiple x range_size_multiplier x
-regime_size_mult is MY construction of a comparator (the live engine never multiplies its three numbers); rows live sizes at 0.0 (Tier C, exhaustion-excluded) are not comparable and say so.
+regime_size_mult is a CONSTRUCTED comparator (`live_equiv_constructed: true` on every line, note "product of three live numbers; live never multiplies them"; never cite it as what live would have done); rows live sizes at 0.0 (Tier C, exhaustion-excluded) are not comparable and say so (`live_equiv_not_comparable`).
 
     SURGE|SIZE|{json}           one line per row per horizon per day (every factor and its reason, the raw product, floor_binding, the four sizes, the live comparators)
     SURGE|P0|SIZESUMMARY|{json} per horizon: the distribution of each factor and of the final sizes, how often the floor binds, constant factors named
@@ -48,10 +48,11 @@ REGIME_HI = float(os.environ.get("SURGE_P0_REGIME_HI", "75"))
 REGIME_HI_ALT = float(os.environ.get("SURGE_P0_REGIME_HI_ALT", "60"))
 RS_OVERRIDE = float(os.environ.get("SURGE_P0_RS_OVERRIDE", "80"))
 NEUTRAL = 0.75                                                                      # an unknown sector / regime input sizes at the middle of the 0.5-1.0 range, and is flagged
-JUMP_PCT = float(os.environ.get("SURGE_P0_JUMP_PCT", "35"))                         # a one-day close move beyond this in the last 20 bars = a suspected unadjusted jump (no raw close to confirm)
+JUMP_PCT = float(os.environ.get("SURGE_P0_JUMP_PCT", "20"))                         # a one-day close move beyond this in the last 20 bars = a suspected unadjusted jump (no raw close to confirm); owner's ruling: 20% per the D1 spec
 FLAG_WINDOW = 20
 LOG_PREFIX = S.LOG_PREFIX
 SIZE_KEYS = ("size_v2", "size_v2_range", "size_v2_r60", "size_v2_q1")
+LIVE_EQUIV_NOTE = "product of three live numbers; live never multiplies them"          # owner's ruling 2: on every report line; never cited as "what live would have done"
 
 
 def enabled() -> bool:
@@ -67,11 +68,21 @@ def ramp(x, lo: float, hi: float):
 
 
 def quality_conf(quarters: int | None, failed: int, no_results: bool = False) -> tuple[float, dict]:
-    """Quality_conf and its separate reasons. `quarters` = published quarters as of the day; `failed` = failed quality checks (soft ones) plus the decline penalty."""
-    if no_results or quarters is None or quarters <= 0:
-        return 0.25, {"thin": None, "failed": failed, "no_quarterly_results": True}
-    thin = quarters < QUARTERS_FULL
-    return float(max(0.25, 0.5 ** (failed + (1 if thin else 0)))), {"thin": bool(thin), "quarters": int(quarters), "failed": int(failed), "no_quarterly_results": False}
+    """Quality_conf is a LOOKUP TABLE (owner's ruling 1, 12 Dec), not a cascade; the bucket is reported, never a product:
+         full data (8+ published quarters), all checks pass      1.0   full_pass
+         full data, 1 check fails                                0.5   full_1fail
+         full data, 2+ checks fail                               0.25  full_2plus_fail
+         thin data (under 8 quarters), all checks pass           0.5   thin_pass
+         thin data, 1+ check fails                               0.25  thin_fail
+       `failed` = failed quality checks (promoter drop, pledge, negative 3-year cash flow on long) plus the decline penalty. No quarterly results at all is thin data (0 quarters),
+       flagged `no_quarterly_results`. Never below 0.25, never above 1.0."""
+    q = 0 if (no_results or quarters is None) else max(0, int(quarters))
+    thin = q < QUARTERS_FULL
+    if thin:
+        conf, bucket = (0.5, "thin_pass") if failed <= 0 else (0.25, "thin_fail")
+    else:
+        conf, bucket = (1.0, "full_pass") if failed <= 0 else (0.5, "full_1fail") if failed == 1 else (0.25, "full_2plus_fail")
+    return conf, {"bucket": bucket, "thin": bool(thin), "quarters": q, "failed": int(failed), "no_quarterly_results": bool(no_results or quarters is None or q == 0)}
 
 
 def sector_mult(rank_score, rs_universe) -> tuple[float, dict]:
@@ -166,7 +177,8 @@ def _size_row(ctx, hn, i, day, d, s, res, b, j, live: dict, range_mult, quality_
            "size_v2": prim["size"], "size_v2_range": rng["size"], "size_v2_r60": r60["size"], "size_v2_q1": q1["size"],
            "floor_binding_variants": {"range": rng["floor_binding"], "r60": r60["floor_binding"], "q1": q1["floor_binding"]},
            "live": {"size_multiple": live.get("size_multiple"), "range_size_multiplier": live.get("range_size_multiplier"), "regime_size_mult": live.get("regime_size_mult")},
-           "live_equiv": lv, "live_equiv_note": None if lv is not None else "not comparable: live size 0.0 (Tier C or exhaustion-excluded) or not surfaced"}
+           "live_equiv": lv, "live_equiv_constructed": True, "live_equiv_note": LIVE_EQUIV_NOTE,
+           "live_equiv_not_comparable": None if lv is not None else "live size 0.0 (Tier C or exhaustion-excluded) or not surfaced"}
     return rec
 
 
@@ -220,7 +232,7 @@ def _summary(hn, d, recs) -> dict:
             "sector_mult_buckets": dict(Counter(round(r["sector_mult"] * 4) / 4 for r in recs)), "regime_mult_buckets": dict(Counter(round(r["regime_mult"] * 4) / 4 for r in recs)),
             "rs_override": sum(1 for r in recs if r["sector_reason"].get("rs_override")), "floor_binding": sum(1 for r in recs if r["floor_binding"]),
             "size_v2": {k: v for k, v in sorted(Counter(round(r["size_v2"], 2) for r in recs).items())}, "constant_factors": const,
-            "quality_reasons": dict(Counter(("no_results" if r["quality_reason"].get("no_quarterly_results") else "thin" if r["quality_reason"].get("thin") else "full") + (f"+{r['quality_reason']['failed']}failed" if r["quality_reason"].get("failed") else "") for r in recs)),
+            "quality_buckets": dict(Counter(r["quality_reason"]["bucket"] for r in recs)), "no_quarterly_results_rows": sum(1 for r in recs if r["quality_reason"]["no_quarterly_results"]),
             "integrity_flags": dict(Counter(x for r in recs for x in r["integrity_flags"])), "live_equiv_comparable": sum(1 for r in recs if r["live_equiv"] is not None),
             "mean_size_v2": round(float(np.mean([r["size_v2"] for r in recs])), 4) if n else None,
-            "mean_live_equiv": round(float(np.mean([r["live_equiv"] for r in recs if r["live_equiv"] is not None])), 4) if any(r["live_equiv"] is not None for r in recs) else None}
+            "live_equiv_constructed": True, "live_equiv_note": LIVE_EQUIV_NOTE, "mean_live_equiv": round(float(np.mean([r["live_equiv"] for r in recs if r["live_equiv"] is not None])), 4) if any(r["live_equiv"] is not None for r in recs) else None}
