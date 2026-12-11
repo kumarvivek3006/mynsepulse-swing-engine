@@ -36,6 +36,7 @@ import surge_range as RG
 import surge_trigger_types as TT
 import surge_layer13 as L13
 import surge_layers_a as LA
+import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
 
 log = logging.getLogger("surge.report")
 KEY = "surge_report"
@@ -351,29 +352,36 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         c = Counter()
         gate_reasons = Counter()
         cand = {}
+        led = P0.new_ledger(hn)                                                        # None unless SURGE_P0_HARDZERO=shadow; every P0.note below is then a no-op
         for si, s in enumerate(syms):
             b, j = ctx.bars(s), ctx.bi(s, i)
             if b is None or j is None or j < 250:
                 c["no_history"] += 1
+                P0.note(led, s, "no_history", b=b, j=j)
                 continue
             if b.date[j] != np.datetime64(as_of, "D"):
                 c["no_bar_on_as_of_day"] += 1
+                P0.note(led, s, "no_bar_on_as_of_day", b=b, j=j)
                 continue
             res, gate = S.run_funnel(LAYER_FNS, ctx, s, i, hn)
             if gate:
                 c["failed_quality"] += 1
                 gate_reasons[gate.split(";")[0][:70]] += 1
+                P0.note(led, s, "failed_quality", res=res, b=b, j=j)
                 continue
             score, cov, missing = S.conviction(res, hn, "additive")
             if score is None or cov < S.MIN_COVERAGE:
                 c["thin_coverage"] += 1
+                P0.note(led, s, "thin_coverage", res=res, score=score, cov=cov, b=b, j=j)
                 continue
             st = res["stage"].detail.get("stage")
             if st is None:
                 c["stage_unknown"] += 1
+                P0.note(led, s, "stage_unknown", res=res, score=score, cov=cov, b=b, j=j)
                 continue
             if st not in STAGE_OK[hn]:
                 c["failed_stage"] += 1
+                P0.note(led, s, "failed_stage", res=res, score=score, cov=cov, st=st, b=b, j=j)
                 continue
             cand[s] = (res, score, cov, st, b, j)
         tiers = S.assign_tiers({s: v[1] for s, v in cand.items()})
@@ -383,11 +391,13 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             tier, mult = tiers[s]
             if tier is None:
                 c["below_tier_cut"] += 1
+                P0.note(led, s, "below_tier_cut")
                 continue
             rs_hist = P.rs_pct[s].to_numpy(float)[max(0, i - RS_HIGH_WINDOW):i + 1] if s in P.rs_pct.columns else None
             trig = classify(b, j, rs_hist)
             if trig["status"] == "not_actionable":
                 nact += 1
+                P0.note(led, s, "not_actionable")
                 continue
             arm = AR.assess(b, j, trig, rs_hist, res["sector"].detail.get("rank"), (res["regime"].detail or {}).get("state")) if ARM_MODE == "on" else None
             armed = arm is not None and arm["setup_state"] == "armed"
@@ -403,6 +413,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             lv, lvi = levels_for(b, j, entry, hn, trig)
             if lv is None:
                 no_lv += 1
+                P0.note(led, s, "levels_unavailable")
                 continue
             if lvi["fallback"]:
                 c["l13_fallback"] += 1
@@ -411,6 +422,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                                 "stop_basis": lv["stop_basis"], "stop_atr": lv["stop_atr"], "atr14": lv["atr14"], "entry_price": lv["entry_price"], "score": _r(score, 1), "tier": tier,
                                 "would_pass_at": [h2 for h2 in S.HORIZONS if h2 != hn and (lv2 := levels_for(b, j, entry, h2, trig)[0]) is not None and lv2["risk_pct"] <= RISK_CAP[h2] and
                                                   st in STAGE_OK[h2]]})
+                P0.note(led, s, "risk_pct_exceeds_cap")
                 continue
             dis, capped = days_in_stage(b, j, st)
             sec = res["sector"].detail
@@ -444,6 +456,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
+            P0.note(led, s, "surfaced", row=rows[-1])
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
         band_counts = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows if r["status"] == "watchlist")      # every un-broken row that survived the risk cap, before any exclusion
@@ -486,6 +499,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                                **({"excluded": excluded[:MAX_ROWS], "watch_groups": watch_groups} if TT_MODE == "on" else {}),
                                "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejected_by_risk_cap": rejects[:CAP_REJECTS_MAX],
                                "rejection_line": rejection_line(counts)}
+        P0.shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, {r["symbol"] for r in rows}, counts)    # shadow log lines only; never raises, never touches `out`
     out["summary"] = summary(out)
     return out
 
