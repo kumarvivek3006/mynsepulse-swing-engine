@@ -311,7 +311,15 @@ def _shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, final_syms, counts) -> 
     d = str(as_of)
     recs: list[dict] = []
     for s, it in led.items.items():
-        recs.append(_one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms))
+        try:
+            recs.append(_one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms))
+        except Exception:                                                          # noqa: BLE001 - one bad symbol must not cost the horizon its other ~500 lines
+            log.exception("%sP0|ERROR shadow record failed for %s %s", LOG_PREFIX, hn, s)
+            live_exit = it["code"] if it["code"] != "surfaced" else ("surfaced" if s in final_syms else "exhausted")
+            rec = {"d": d, "h": hn, "s": s, "live_exit": live_exit, "stage_value": None, "stage_path": None, "hard_zero": [], "conversions": [], "shadow": "error", "size_r": None,
+                   "size_label": None, "validity": None}
+            _emit("DISMISS", {"d": d, "h": hn, "s": s, "live_exit": live_exit, "shadow": "error", "stage_value": None, "stage_path": None, "mechanisms": [], "hard_zero": [], "size_r": None})
+            recs.append(rec)
     _emit("P0|SUMMARY", _summary(SR, hn, d, recs, counts))
     return recs
 

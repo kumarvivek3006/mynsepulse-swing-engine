@@ -241,5 +241,27 @@ check(f"{pick}: in shadow it converts (Quality_conf + surveillance_discount, 0.2
 sq = next(x for x in parse(cap.lines, "P0|SUMMARY") if x["h"] == "near")
 check("the quality conversion is reported apart from the headline restored set, and the accounting still completes", sq["quality_converted_valid"] >= 1 and sq["complete"])
 
+print("one failing symbol costs only that symbol")
+real_pipe = P0._pipeline
+target = next(x["s"] for x in d0 if x["h"] == "near" and x["live_exit"] == "below_tier_cut" and x["shadow"] == "converted")
+
+
+def flaky(SR, ctx_, P_, s, *a, **k):
+    if s == target:
+        raise ValueError("planted")
+    return real_pipe(SR, ctx_, P_, s, *a, **k)
+
+
+P0._pipeline = flaky
+capf = Cap()
+base_off = json.dumps(run(base_ctx, "off"), default=str)
+got = json.dumps(run(base_ctx, "shadow", capf), default=str)
+P0._pipeline = real_pipe
+df_ = parse(capf.lines, "DISMISS")
+sf = next(x for x in parse(capf.lines, "P0|SUMMARY") if x["h"] == "near")
+check("the failing symbol is logged as shadow=error, the other symbols keep their lines, the accounting still completes", any(x["s"] == target and x["h"] == "near" and x["shadow"] == "error" for x in df_) and
+      sf["complete"] and len([x for x in df_ if x["h"] == "near"]) + len([x for x in parse(capf.lines, "SURFACED") if x["h"] == "near"]) == 70)
+check("and the live report is still byte-identical", got == base_off)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
