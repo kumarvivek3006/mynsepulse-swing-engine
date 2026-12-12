@@ -4,7 +4,7 @@ One file, always the current state. Created 12 Dec 2026 (owner's order of 18:37 
 
 **Update discipline (owner's rule, binding):** every push updates the relevant section in the same commit: change log, component status, switch inventory, decisions log. No code change without a handover update. If a change is not documented here, it did not happen. Entries are appended, never rewritten; a wrong entry is corrected by a new dated entry that names it.
 
-Last updated: 12 Dec 2026, ~19:25 IST (Item 9b built locally, not pushed)
+Last updated: 12 Dec 2026, ~19:30 IST (Item 9b and D1-live built locally, not pushed)
 
 ---
 
@@ -25,8 +25,8 @@ Last updated: 12 Dec 2026, ~19:25 IST (Item 9b built locally, not pushed)
 | Data window | `ohlcv_daily`: 406,119 rows, 2023-08-29 to 2026-12-11, 816 sessions, 533 symbols. 8-year extension pending (needs an Upstox token; section 8). |
 | What is running | Scheduler: scan jobs, 19:00 data quality, **19:20 adjustment check**, **19:30 surge report**, **15-minute surge trigger monitor 09:00-15:45 Mon-Fri**, **history extension (once at start, then Mon-Fri 20:00 IST until complete)**, weekly universe and holiday syncs. Shadow row store NOT running (`SURGE_P0_PERSIST=off`). |
 | First real evidence for Phase 1 `on` | A surge report ran on real data in on-mode at 12 Dec 18:57 IST (start-up run of deploy 3ba951dc): `layers_active` 13, `DQ|LIVE|on quarantined=CONCORDBIO,HEGAM,TECHM,VEDL phantom_rows=17063`, `SURGE|LEVELS|` rows 47, locked_from_fire 7, reconstructed 4, pre_entry 36, written 47, no ERROR. Stored LATE rows show original entries (NYKAA entry 374.75 vs last close 376.5, source intraday_fire; ETERNAL 402.35 = 9 Dec close, late_original; PRIVISCL 3,856.80 vs 3,883.30). Not a trading-day test: the trigger monitor under L12 has not yet run in market hours (Mon 14 Dec from 09:15). |
-| Local, not pushed | Branch `wip/phase1-v3`, commits after f44bfde: handover corrections (d58a702) and **Item 9b** (this commit): `surge_trades.py`, hooks in `surge_triggers.py` / `scheduler.py` / `surge_routes.py`, `test_surge_trades.py`. `SURGE_V3_TRADES` defaults OFF and does not follow the master, so a push changes nothing live until the owner sets it. |
-| Pending owner approvals | RLS on `swing.surge_state` (after Monday's clean report), D1-live diff, confluence weight, **9b: the push and the `SURGE_V3_TRADES` switch (shadow first)**, three 9b readings (section 13, R-39 to R-41). |
+| Local, not pushed | Branch `wip/phase1-v3`, commits after f44bfde: handover corrections (d58a702) **Item 9b** (82cf9b3) and **D1-live** (this commit: `surge_d1_live.py`, edits in `surge_report.py`, `test_surge_d1_live.py`): `surge_trades.py`, hooks in `surge_triggers.py` / `scheduler.py` / `surge_routes.py`, `test_surge_trades.py`. `SURGE_V3_TRADES` and `SURGE_P0_D1_LIVE` default OFF and do not follow the master, so a push changes nothing live until the owner sets them (byte-identical report with every switch off, golden hash unchanged). |
+| Pending owner approvals | RLS on `swing.surge_state` (after Monday's clean report), **D1-live: the diff (report of 12 Dec) and any live switch**, six D1-live readings (R-42 to R-47), confluence weight, **9b: the push and the `SURGE_V3_TRADES` switch (shadow first)**, three 9b readings (section 13, R-39 to R-41). |
 | Held / scheduled | Mon 14 Dec 10:00 monitor check (auto-off of Phase 1 if it blocks all signals), 20:20 report and extension check, Tue 15 Dec 08:00 day-1 report. Week 1 and Week 2 scheduled prompts and Gate 1/2/3 are held. |
 
 ---
@@ -116,7 +116,7 @@ Counts are the last full regression, at adab329 (12 Dec), on a throwaway UTF-8 P
 | Data integrity: adjustment check, flags, quarantine, live read, history extension | BUILT; extension needs a token | `data_integrity.py` | data_integrity 30, live 25 |
 | Levels history and LATE original levels (Item 9a) | BUILT, live | `surge_levels.py`, `surge_report.breakout_day` | levels 31 |
 | Report / live / study | BUILT | `surge_report.py`, `surge_live.py`, `surge_study.py` | report 73, live 14, study 24 |
-| D1 hard-zero list and conversions | PARTIAL: built, shadow only (log lines), no live consumer | `surge_p0.py` | p0 62 |
+| D1 hard-zero list and conversions | PARTIAL: built, shadow only (log lines); the live conversions are the separate D1-live row below | `surge_p0.py` | p0 62 |
 | D2 sizing v2 | PARTIAL: built, shadow only | `surge_p0_size.py` | p0_size 47 |
 | Shadow row store | BUILT, switched off | `surge_shadow_store.py` | 22 |
 | Position engine harness | BUILT, separate | `e2_manage.py`, `e2_swingcheck.py` | exits 33, swingcheck 30 |
@@ -126,7 +126,7 @@ Counts are the last full regression, at adab329 (12 Dec), on a throwaway UTF-8 P
 | Volume target extension (3R to 5R, etc.) | **BUILT locally**, `TARGET_EXTENSION` off by default | `surge_trades.advance` | in trades 73 |
 | UI for trades (MY BOOK, badges, trail-history line) | **NOT BUILT** (Lovable; design doc revision pending the owner's word on credits) | n/a | n/a |
 | ACTIVE as a state of `surge_state` | **NOT BUILT** (lifecycle state machine is Phase 4): ACTIVE lives in `surge_trades.state` | n/a | n/a |
-| D1-live conversions in the live path | **NOT BUILT** | n/a | n/a |
+| D1-live conversions in the live path (below_tier_cut, not_actionable, Stage 1 near/medium, RSI leg to warning) | **BUILT locally 12 Dec, not pushed, all switches off by default**; no live switch without the owner (diff reported first) | `surge_d1_live.py`, `surge_report.compute` | d1_live 38 |
 | Confluence wiring into conviction | **NOT BUILT** (`CONFLUENCE_WEIGHT` does not exist yet) | n/a | n/a |
 | D3 portfolio layer | **NOT BUILT** (determination drafted, undecided) | n/a | n/a |
 | D4 execution fixes (slippage cap, limit buffer, stale cancel) | **NOT BUILT** (volume check and validity windows exist in L12) | n/a | n/a |
@@ -160,6 +160,9 @@ Values: `off | shadow | on`. An unset sub-switch follows the master; an invalid 
 | `SURGE_V3_CMP` | comparator lines vs 79e24f4 | auto (on when a component is on) | auto | no comparator |
 | `SURGE_V3_T1_FLOOR` | T1 variants in taxonomy: `off`, `1.5:3.0`, `1.5:3.0:fib`, `...:mm` | unset | `1.5:3.0` | `off` = 11 Dec rule |
 | `SURGE_P0_HARDZERO` | D1 (hard zero, conversions) | shadow under master on | master, log only | no D1 code |
+| `SURGE_P0_D1_LIVE` | D1-live master (off or on): turns the four conversions on together. Does NOT follow `SURGE_V3_PHASE1`. Under `on`, the shadow D1/D2 ledger is not kept (it would double count) | **off** (unset) | off | report byte-identical to before |
+| `SURGE_P0_D1_TIER` / `_NOTACT` / `_STAGE` / `_RSI` | per-conversion override of the D1-live master: below_tier_cut kept as Tier C at the 0.25R floor; not_actionable kept as a watchlist row; Stage 1 on near/medium kept as a labelled floor-size row; RSI leg of the exhaustion gate becomes a warning. Unset follows `SURGE_P0_D1_LIVE`; invalid = off with an ERROR | off | follows master | that conversion not applied |
+| `SURGE_P0_D1_WARN_LEGS` | which exhaustion legs may be warnings (comma list from rsi, extension, up_streak, parabolic, climax, divergence); a row is restored only if EVERY failing leg is listed | `rsi` (default) | `rsi` | n/a |
 | `SURGE_P0_SIZINGV2` | D2 sizing v2 | shadow under master on | master, log only | no sizing code |
 | `SURGE_P0_PERSIST` | persists shadow log lines into `swing.surge_shadow_rows` (flush 5 min, cleanup 03:40, 90-day retention) | **off** (set) | off | table and jobs not created or scheduled |
 | `DQ_ADJ_CHECK` / `DQ_ADJ_TIME_IST` | daily adjustment check | on, 19:20 IST | on / 19:20 | no check |
@@ -254,7 +257,7 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | 11 | 11 symbols left the 7 Dec watchlists with no logged reason (AFFLE, BANKBARODA, KOTAKBANK, RBLBANK, LICHSGFIN, VIJAYA, PNB, LALPATHLAB, MEDANTA, JSWSTEEL, INOXINDIA). D5's per-symbol exit log would prevent recurrence. | Low | D5 |
 | 12 | Gap or breakout to new highs has no structural resistance; literal T1 floor makes it not actionable. Real data decides (variant 3 / 4). | Medium | Phase 2 |
 | 13 | Trail ladder is text on the cards; coded card text differs from the 7 Dec spec on three rungs. 9b adds the real ladder (trades, events) but is NOT pushed, and the cards do not show trades yet. | High (product gap) | push 9b (owner), then the UI work |
-| 14 | D1-live conversions (below_tier_cut, not_actionable, failed_stage as modifiers, RSI to warning) not in the live path. Report the diff before any live switch. | Medium | Phase 2 |
+| 14 | D1-live conversions are BUILT locally (12 Dec, `surge_d1_live.py`) but not pushed and not switched on; the owner approves the diff first. Live effect on the list size: see the D1-live diff report (project doc `claude/d1_live_diff_report_12dec_2030.md`). Open: UI tabs, trigger-monitor quote batch, stored report size. | Medium | owner approval |
 | 15 | Confluence not wired into conviction. | Low | after 9b |
 | 16 | Archive tag `archive/11dec-measurement-2f9e48f` exists locally only (GitHub tag push HTTP 403, token permission). | Low | fix token |
 | 17 | Golden-snapshot capability and 7 Dec as-of replay endpoint (P1 list). | Medium | Phase 4 |
@@ -267,6 +270,8 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | 26 | 9b: a split or bonus after the entry freezes the trade (flagged) rather than rescaling it. Automatic rescaling needs the corporate-action ratio and is Phase 3 data work. | Low | Phase 3 |
 | 23 | HEG has no OHLCV bar since 2026-10-01 (768 bars); it is quarantined but absent from the live panel. Cause not investigated. | Low | Phase 3 |
 | 22 | The scheduled prompts for Mon 10:00, Mon 20:20 and Tue 08:00 cite deployment 76195c41 / commit 2c5b677 (stale; live is adab329 / 3bfd70f8). Tuesday report must carry the corrections. | Low | Tue 15 Dec |
+| 27 | D1-live: the 60-row display cap is applied after sorting, converted rows last, so converted rows can be cut by the cap on a busy day (never an existing row). The UI must say "N more not shown". | Low | with the UI tabs |
+| 28 | D1-live: a Stage 1 row (near/medium) is a labelled WATCHLIST row, not a route to the archived Core desk; whether to show Stage 1 at all before D8a is the owner's call (leave `SURGE_P0_D1_STAGE` off to hide them). | Low | owner |
 
 ---
 
@@ -274,6 +279,7 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 
 Seeded from: `claude/three_desks_weighted_study_results_11dec.md`, `d1_hard_zero_determination_11dec.md`, `d2_sizing_v2_determination_11dec.md`, `signal_quality_diagnosis_plan_12dec.md`, `item8_build_complete_report_12dec_1900.md`, `late_rebase_fix_and_item9a_12dec_1900.md`, `ui_edits_built_unpublished_12dec_1930.md`, plus the Phase 1, D3, revert and owner-priors docs.
 
+- 2026-12-12 (local, not pushed) D1-live: `surge_d1_live.py` (switches, helpers) and `surge_report.compute` edits: below_tier_cut, not_actionable and Stage 1 (near/medium) rows kept as labelled floor-size rows (`d1_converted`, `tier_label`, `size_before_floor`, `floor_binding`, `would_be_tier`, `stage_path`), RSI-only exhaustion failure to a warning, converted rows sorted after the rows the report showed before, `counts.d1_live` and log line `SURGE|D1LIVE|SUMMARY|{json}`. All off by default: output byte-identical (golden hash `fa3684fb...` unchanged; 38 new tests, regression suites unchanged). Not switched on; diff reported to the owner.
 - 2026-12-12 (local, ships with the next push) Item 9b: `surge_trades.py` (ACTIVE trades, algorithmic and user, the R-ladder with `TradeLadder(TRAIL_3R, TRAIL_10R, TRAIL_20R, TARGET_EXTENSION)`, event log, daily job 19:40 IST, routes); hooks: one call in `surge_triggers.poll` after `record_fire`, one scheduler job (only when the switch is not off), three routes in `surge_routes.py`; `SURGE_V3_TRADES` default off, not following the master. Tests: `test_surge_trades.py` 73; regression suites unchanged (triggers 101, levels 31, v3_whole 45, report 73, l12 61, trigger_types 89, live 14, v3_cmp 17, shadow_store 22, arming 26); golden hash unchanged.
 - 2026-12-12 (local, d58a702) handover corrections per the owner's 19:11 IST message: phase roadmap remapped (section 14), superseded-documents decision R-35, deploy health of 3ba951dc recorded, data_flags kinds corrected.
 - 2026-12-12 f44bfde: add PROJECT_HANDOVER.md; no code change. Redeployed as 3ba951dc.
@@ -405,6 +411,14 @@ Each entry: date, source, ruling. Append only.
 - R-39 (9b reading, owner to confirm) `swing_or_20ema` = the HIGHER (tighter) of the latest confirmed swing low (3 bars each side, last 30 sessions, below the close) and the 20-day EMA. The alternative reading (the lower of the two) is a one-line change; both are Phase 2 backtest variants.
 - R-40 (9b reading, owner to confirm) The stop only ratchets up, so `30wma` at +20R binds only once the 150-session average passes the stop already set; it does not loosen the trail. 30wma is the 150-session simple average of daily closes (30 weeks of 5 sessions), not a resampled weekly series.
 - R-41 (9b reading, owner to confirm) `SURGE_V3_TRADES` defaults off and does not follow the master, so pushing 9b changes nothing live; shadow is the first step (algorithmic trades only), on adds user marks. `TARGET_EXTENSION` volume confirmation is 1.5x the prior 20-day average volume. A user-close route was added beyond the order (a marked trade would otherwise trail forever).
+
+**D1-live (12 Dec, built locally; readings for the owner to confirm)**
+- R-42 "RSI to warning" means the `rsi` leg only (`SURGE_P0_D1_WARN_LEGS`, default `rsi`). D1 section 1.7 groups RSI_MAX and EXT_MAX as "RSI extension"; adding `extension` is a one-word change. A row is restored only when every failing exhaustion leg is a warned leg.
+- R-43 Stage 1 on near and medium becomes a labelled WATCHLIST row at floor size with `stage_path: graduate` (a shadow tag "stage_graduate_to_core"); it is NOT a Core route (Core is archived). Stage 3 and 4 stay rejected (`failed_stage`). Long horizon: Stage 1 already passes (`STAGE_OK` long is 1 and 2), so nothing to convert there.
+- R-44 A below-cut row becomes Tier C at the 0.25R floor and keeps its classified status (a below-cut READY stays READY); `would_be_tier` is null and `below_cut` true.
+- R-45 The floor is `max(size multiple, 0.25)`; D2 sizing is not wired into the live path.
+- R-46 `SURGE_P0_D1_LIVE` defaults off, does not follow the Phase 1 master, and has per-conversion overrides. With any D1-live switch on the shadow D1/D2 ledger is not kept (no double counting).
+- R-47 Converted rows sort after the rows the report showed before, so the 60-row display cap never displaces an existing row. A Stage 1 graduate is tiered as if it alone joined the live pool, so admitting one never moves another row's tier.
 - R-38 Deploy health: 3ba951dc must be confirmed healthy before Mon 09:15 IST (done 19:15 IST 12 Dec); if unhealthy roll back to 3bfd70f8 and report at once.
 
 **Signal-quality diagnosis (plan, awaiting approval items)**

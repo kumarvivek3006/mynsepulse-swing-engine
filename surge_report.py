@@ -42,6 +42,7 @@ import surge_v3_hooks as V3H
 import surge_levels as LV                                                          # Item 9a: original vs current levels (SURGE_V3_LEVELS; off = 2c5b677)
 import surge_shadow_store  # noqa: F401  (installs the capture handler only when SURGE_P0_PERSIST=on)
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
+import surge_d1_live as D1L                                                         # D1-LIVE conversions (SURGE_P0_D1_LIVE and per-conversion switches; all OFF by default; owner's approval needed to switch)
 
 log = logging.getLogger("surge.report")
 KEY = "surge_report"
@@ -372,6 +373,9 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     v3m = apply_v3_modes()                                                              # Phase 1 component modes (all off = 79e24f4)
     v3_any = V3H.any_active(v3m)
     lv_on = LV.mode() == "on"                                                           # Item 9a: LATE rows keep the breakout-day levels (off = 2c5b677)
+    d1m = D1L.modes()                                                                   # D1-LIVE: which eliminations become modifiers (all False = the report without this module)
+    d1_any = any(d1m.values())
+    d1_legs = D1L.warn_legs() if d1m["rsi"] else ()
     P = ctx.panels
     i = len(P.cal) - 1
     as_of = ctx.day(i)
@@ -396,7 +400,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         c = Counter()
         gate_reasons = Counter()
         cand = {}
-        led = P0.new_ledger(hn)                                                        # None unless SURGE_P0_HARDZERO=shadow; every P0.note below is then a no-op
+        led = None if d1_any else P0.new_ledger(hn)                                    # None unless SURGE_P0_HARDZERO=shadow (and no D1-live conversion on); every P0.note below is then a no-op
+        d1c, d1_stage = Counter(), {}
         for si, s in enumerate(syms):
             b, j = ctx.bars(s), ctx.bi(s, i)
             if b is None or j is None or j < 250:
@@ -426,12 +431,18 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 c["stage_unknown"] += 1
                 P0.note(led, s, "stage_unknown", res=res, score=score, cov=cov, b=b, j=j)
                 continue
-            if st not in STAGE_OK[hn]:
+            if st not in STAGE_OK[hn] and d1m["stage"] and D1L.stage_converts(st, hn):    # D1-LIVE: Stage 1 on near / medium is kept as a labelled floor-size watchlist row (Stage 3 / 4 still rejected)
+                d1_stage[s] = True
+                d1c["stage_admitted"] += 1
+            elif st not in STAGE_OK[hn]:
                 c["failed_stage"] += 1
                 P0.note(led, s, "failed_stage", res=res, score=score, cov=cov, st=st, b=b, j=j)
                 continue
             cand[s] = (res, score, cov, st, b, j)
-        tiers = S.assign_tiers({s: v[1] for s, v in cand.items()})
+        tiers = S.assign_tiers({s: v[1] for s, v in cand.items() if s not in d1_stage})      # D1-LIVE: the tier cuts are percentiles of the pool, so the pool is the live one: a graduate never moves another row's tier
+        pool_ = {s: v[1] for s, v in cand.items() if s not in d1_stage}
+        for s in d1_stage:                                                                  # each graduate is tiered as if it alone joined the live pool
+            tiers[s] = S.assign_tiers({**pool_, s: cand[s][1]})[s]
         if v3_any:                                                                       # Phase 1 shadow: what Layers 10 / 11 would do to conviction and tiers (log only)
             try:
                 V3H.shadow_conviction(cand, ctx, i, hn, tiers, v3m)
@@ -441,20 +452,40 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         rows, nact, no_lv, rejects = [], 0, 0, []
         for s, (res, score, cov, st, b, j) in cand.items():
             tier, mult = tiers[s]
+            conv, mult_before, would_be = [], mult, None
             if tier is None:
-                c["below_tier_cut"] += 1
-                P0.note(led, s, "below_tier_cut")
-                continue
+                if d1m["tier"]:                                                          # D1-LIVE: kept, Tier C, floor size, labelled below the cut
+                    conv.append("below_tier_cut")
+                    tier, mult = "C", 0.0
+                    d1c["below_tier_cut"] += 1
+                else:
+                    c["below_tier_cut"] += 1
+                    P0.note(led, s, "below_tier_cut")
+                    continue
             rs_hist = P.rs_pct[s].to_numpy(float)[max(0, i - RS_HIGH_WINDOW):i + 1] if s in P.rs_pct.columns else None
             trig = classify(b, j, rs_hist)
             if trig["status"] == "not_actionable":
-                nact += 1
-                P0.note(led, s, "not_actionable")
-                continue
+                if d1m["notact"]:                                                        # D1-LIVE: kept as a WATCHLIST row with its distance below the high
+                    conv.append("not_actionable")
+                    trig = D1L.convert_not_actionable(b, j)
+                    d1c["not_actionable"] += 1
+                else:
+                    nact += 1
+                    P0.note(led, s, "not_actionable")
+                    continue
+            if d1_stage.get(s):
+                conv.append("stage_graduate_to_core")
+                d1c["stage_graduate"] += 1
             arm = AR.assess(b, j, trig, rs_hist, res["sector"].detail.get("rank"), (res["regime"].detail or {}).get("state")) if ARM_MODE == "on" else None
             armed = arm is not None and arm["setup_state"] == "armed"
             entry = float(b.c[j]) if trig["status"] == "ready" else arm["arm_order_price"] if armed else float(b.high52[j])
             exh = EX.assess(b, j, hn) if EXH_MODE != "off" else {}
+            warned = None
+            if d1_legs and EXH_MODE == "on":                                             # D1-LIVE: a gate that failed ONLY on the warn legs (default: RSI) passes with a warning
+                exh, was_warned = D1L.exhaustion_warn(exh, d1_legs)
+                if was_warned:
+                    warned = exh["exhaustion_warning_legs"]
+                    d1c["rsi_warning"] += 1
             rng_f = RG.assess(b, j)
             tt, tt_on, exh_fail = None, False, EXH_MODE == "on" and exh.get("exhaustion_pass") is False
             if TT_MODE != "off" and trig["status"] == "watchlist" and not armed:                # ARMED is exempt from the range bands: it keeps its own buy-stop
@@ -506,6 +537,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 tc = f"ARMED: coiling under {_px(pv)}, {arm['arming_criteria_met']}/{arm['arming_criteria_total']} criteria. Place a buy-stop at {_px(lv['entry_price'])} before the open; do not enter at market"
             if TT_MODE == "on" and tt is None and not armed and tt_f.get("size_note"):                  # a READY / LATE row: stays as it is, with the range's size note
                 tc = f"{tc} | {tt_f['size_note']}"
+            lifted = bool(not conv and d1m["tier"] and tier == "C" and mult < D1L.FLOOR_R)
+            if conv or lifted:                                                           # D1-LIVE: converted rows and Tier C rows take the 0.25R floor
+                mult = D1L.floor_size(mult)
+                d1c["tier_c_lifted"] += lifted
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
                          "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, {**lv, "entry_price": float(b.c[j])} if rb is not None else lv), **({"levels_basis": "breakout_day", "breakout_close": _r(rb["entry"])} if rb is not None else {}), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
@@ -513,7 +548,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
-                         "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2)})
+                         "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2),
+                         **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted)})
             P0.note(led, s, "surfaced", row=rows[-1])
             if v3_any:                                                                   # Phase 1: per-row components (log only in shadow; additive v3_* fields under `on`)
                 try:
@@ -537,7 +573,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if skipped:
                 sk = {id(r) for r in skipped}
                 rows = [r for r in rows if id(r) not in sk]
-        rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
+        if d1_any:                                                                       # D1-LIVE: converted rows after every row the live report would have shown (the display cap never pushes one out)
+            rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), bool(r.get("d1_converted")), -r["score"]))
+        else:
+            rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
         skipped.sort(key=lambda r: -r["score"])
         excluded.sort(key=lambda r: -r["score"])
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
@@ -551,6 +590,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                   "range_size_multipliers": dict(TT.SIZE),
                   "size_reduced": sum(1 for r in rows if (r.get("range_size_multiplier") or 1.0) < 1.0), "armed_exempt": sum(1 for r in rows if r.get("range_exempt")),
                   "trigger_type_counts": dict(Counter(r.get("trigger_group") for r in rows if r["status"] == "watchlist" and r.get("trigger_group")))}
+        if d1_any:                                                                       # only present when a D1-live conversion is on, so an off run is the same bytes
+            counts["d1_live"] = {"switches": [k for k, v in d1m.items() if v], "warn_legs": list(d1_legs), **{k: d1c.get(k, 0) for k in ("below_tier_cut", "not_actionable", "stage_admitted", "stage_graduate", "tier_c_lifted", "rsi_warning")},
+                                 "rows_converted": sum(1 for r in rows if r.get("d1_converted")) + sum(1 for r in excluded if r.get("d1_converted"))}
+            log.info("SURGE|D1LIVE|SUMMARY|%s", json.dumps({"h": hn, **counts["d1_live"]}, sort_keys=True, separators=(",", ":")))
         if c["data_quarantined"]:                                                        # only present when something was skipped, so an off / empty run is the same bytes as 79e24f4
             counts["data_quarantined"] = c["data_quarantined"]
         ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
@@ -558,6 +601,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         watch_groups = None
         if TT_MODE == "on":
             watch_all, watch_groups = TT.group_watchlist(watch_all)
+        if d1_any:                                                                       # D1-LIVE: a stable partition: the rows the live report would show first, the converted rows after them (the display cap never pushes one out)
+            watch_all = sorted(watch_all, key=lambda r: bool(r.get("d1_converted")))
         watch = watch_all[:MAX_ROWS]
         covs = [r["coverage_pct"] for r in rows]
         out["horizons"][hn] = {"span": S.HORIZON_SPAN[hn], "counts": counts, "ready": ready, "watchlist": watch, "skipped_exhausted": skipped[:MAX_ROWS],
