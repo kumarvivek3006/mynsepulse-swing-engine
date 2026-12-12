@@ -13,9 +13,9 @@ Last updated: 12 Dec 2026, ~18:45 IST, for the commit that introduced this file 
 | Item | Value |
 |---|---|
 | Engine repo | `kumarvivek3006/mynsepulse-swing-engine`, branch `main`. Railway deploys on push to main. |
-| Live code commit | **adab329** (LATE rows keep their original breakout levels; Item 9a levels history) |
-| Live deploy id (last verified) | **3bfd70f8-c327-48d6-99b8-f4b65566b6d0**, SUCCESS, created 12 Dec 12:50 UTC (18:20 IST). Owner's earlier note "3bfd81b4" was a typo; the right id is 3bfd70f8. |
-| Handover-only push | Pushing this file to main triggers a Railway redeploy of identical code (doc-only commits are not exempt). That deploy's id is recorded in section 10 at the next update; until then 3bfd70f8 is the last verified id. |
+| Live code commit | **adab329** (LATE rows keep their original breakout levels; Item 9a levels history); main head is f44bfde (adds only PROJECT_HANDOVER.md) |
+| Live deploy id | **3ba951dc-ed9b-4e84-b005-3bec70418362** (commit f44bfde, doc-only redeploy of identical code), SUCCESS, created 12 Dec 13:12 UTC (18:42 IST), checked healthy 19:15 IST (scheduler jobs running, no Traceback). Previous: 3bfd70f8-c327-48d6-99b8-f4b65566b6d0 (commit adab329, the code that is running). The owner's earlier note "3bfd81b4" was a typo; the right id is 3bfd70f8. Rollback target if 3ba951dc turns unhealthy: 3bfd70f8. |
+| Handover-only push | f44bfde. Doc-only commits redeploy the scanner with identical code (3ba951dc). |
 | Lovable UI | Project `15df21fb-9be6-4265-b72b-952d27b4a878` (repo `kumarvivek3006/nse-spark`). Commit **96b41c4f** published via `deploy_project` (deployment af477367-3cf5-5c51-93a0-38149e3c70c0, owner's go 12 Dec ~18:37 IST). Completion not independently confirmed: the published site needs a sign-in, and `get_project` reports `is_published: true` with latest commit 96b41c4f. |
 | Phase 1 master | `SURGE_V3_PHASE1=on` (since 12 Dec 17:43 IST push of 2c5b677, deployment 76195c41; owner's order of 17:35 IST) |
 | Set explicitly on the scanner | `SURGE_V3_PHASE1=on`, `DQ_EXTEND_HISTORY=on`, `BACKFILL_YEARS=8`, `SURGE_P0_PERSIST=off`. Everything else unset = code default (section 5). |
@@ -24,7 +24,7 @@ Last updated: 12 Dec 2026, ~18:45 IST, for the commit that introduced this file 
 | Golden hash (master off) | `fa3684fb62252200c52b1b8aa0e891780fc97276cff221c8980244cfc86ab703` (synthetic 70-stock market; check with the report-hash test in `test_surge_v3_whole.py`) |
 | Data window | `ohlcv_daily`: 406,119 rows, 2023-08-29 to 2026-12-11, 816 sessions, 533 symbols. 8-year extension pending (needs an Upstox token; section 8). |
 | What is running | Scheduler: scan jobs, 19:00 data quality, **19:20 adjustment check**, **19:30 surge report**, **15-minute surge trigger monitor 09:00-15:45 Mon-Fri**, **history extension (once at start, then Mon-Fri 20:00 IST until complete)**, weekly universe and holiday syncs. Shadow row store NOT running (`SURGE_P0_PERSIST=off`). |
-| First real evidence for Phase 1 `on` | Mon 14 Dec: trigger monitor from 09:15, report 19:30. Nothing before then has run on real data. |
+| First real evidence for Phase 1 `on` | A surge report ran on real data in on-mode at 12 Dec 18:57 IST (start-up run of deploy 3ba951dc): `layers_active` 13, `DQ|LIVE|on quarantined=CONCORDBIO,HEGAM,TECHM,VEDL phantom_rows=17063`, `SURGE|LEVELS|` rows 47, locked_from_fire 7, reconstructed 4, pre_entry 36, written 47, no ERROR. Stored LATE rows show original entries (NYKAA entry 374.75 vs last close 376.5, source intraday_fire; ETERNAL 402.35 = 9 Dec close, late_original; PRIVISCL 3,856.80 vs 3,883.30). Not a trading-day test: the trigger monitor under L12 has not yet run in market hours (Mon 14 Dec from 09:15). |
 | Pending owner approvals | RLS on `swing.surge_state` (after Monday's clean report), D1-live diff, confluence weight, 9b live behaviour. |
 | Held / scheduled | Mon 14 Dec 10:00 monitor check (auto-off of Phase 1 if it blocks all signals), 20:20 report and extension check, Tue 15 Dec 08:00 day-1 report. Week 1 and Week 2 scheduled prompts and Gate 1/2/3 are held. |
 
@@ -212,9 +212,9 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 
 **Database.** Supabase project `qhykkhcopxjoqjqoslpp`, schema `swing`. Engine role = table owner `postgres` (bypasses RLS). RLS is on for `ohlcv_daily`, `engine_settings`, `ingestion_runs`, `trading_holidays`, `data_flags`, `surge_levels_history`; **off for `swing.surge_state`** (to be enabled, section 8). Key tables: `ohlcv_daily` (adj_* equal raw; `adj_factor` 1.0 on all rows by design, vendor-adjusted history), `delivery_daily`, `corporate_actions`, `trading_holidays` (53 rows after the 12 Dec load), `data_flags`, `surge_state`, `surge_levels_history`, `engine_settings` (key `surge_report`), `ingestion_runs`, `surge_shadow_rows` (not created while persist is off).
 
-**Quality flags** (`swing.data_flags`, 61 rows, 12 Dec): `quarantine` windows, `phantom_delivery_date`, `short_session`, `minor_adjustment`.
-- Quarantine list (symbol, ex-date; window = ex-date minus 90 days to plus 380 days): SIEMENS 2025-04-07, STLTECH 2025-04-24, ABFRL 2025-05-22, TMPV 2025-10-14, VEDL 2026-04-30, HEG 2026-09-07, HEGAM 2026-09-07, CONCORDBIO 2026-11-04 (unadjusted 1:1 bonus), TECHM 2026-11-30 (unadjusted 1:1 bonus). Windows still active on 12 Dec: VEDL, HEG, HEGAM, CONCORDBIO, TECHM. Live: skipped by `surge_report.compute` under `SURGE_V3_DQ` (counted `data_quarantined`). None of the nine was in the 11 Dec stored report, `surge_state` or `swing_signals_current`.
-- Minor, informational: ITC (about -8%), HINDUNILVR (about -5%); 7 unexplained moves over 25%: OFSS, ZEEL, FORCEMOT, RECLTD, INDUSINDBK, IEX, POLICYBZR.
+**Quality flags** (`swing.data_flags`, 61 rows, 12 Dec; kinds `quarantine_pair` 9, `phantom_delivery_date` 39, `short_session` 6, `unexplained_move` 7).
+- Quarantine list (symbol, ex-date; window = ex-date minus 90 days to plus 380 days): SIEMENS 2025-04-07, STLTECH 2025-04-24, ABFRL 2025-05-22, TMPV 2025-10-14, VEDL 2026-04-30, HEG 2026-09-07, HEGAM 2026-09-07, CONCORDBIO 2026-11-04 (unadjusted 1:1 bonus), TECHM 2026-11-30 (unadjusted 1:1 bonus). Windows still active on 12 Dec: VEDL, HEG, HEGAM, CONCORDBIO, TECHM (the live log on 12 Dec listed CONCORDBIO, HEGAM, TECHM, VEDL: HEG has no bar since 2026-10-01, so it is not in the live panel). Live: skipped by `surge_report.compute` under `SURGE_V3_DQ` (counted `data_quarantined`). None of the nine was in the 11 Dec stored report, `surge_state` or `swing_signals_current`.
+- Minor, informational (not flagged): ITC (about -8%), HINDUNILVR (about -5%). `unexplained_move` flags (7, moves over 25% with no matching action): OFSS, ZEEL, FORCEMOT, RECLTD, INDUSINDBK, IEX, POLICYBZR.
 - Short sessions (volume baselines replaced by the neighbouring median in backtests): Muhurat 2023-11-12, 2024-11-01, 2025-10-21, 2026-11-08; special Saturdays 2024-03-02, 2024-05-18. Not excluded: 2024-01-20, Budget days 2025-02-01 and 2026-02-01.
 - **Phantom delivery dates:** `delivery_daily` has rows on 39 NSE-closed dates (400-520 symbols each, about 18,000 rows), exact copies of the preceding date. Flagged, NOT deleted. The Surge context drops them (2 fall in the last 40 days, latest 2026-11-24). `scan.py` (delivery_expanding) and `server.py` (delivery trend card) still read them; owner decision pending (section 8).
 - Holidays: 35 closures added 12 Dec from NSE circulars (source `nse_circular_verified_12dec2026`).
@@ -252,7 +252,8 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | 18 | UI: redesign per design doc, four decisions of 12 Dec (section 13); transient "market closed" flash on first load (polish backlog); `Since breakout` line rarely shows (kept). | Low | Phase 2 UI |
 | 19 | Position-signal card unification with surge cards. | Low | Phase 3 backlog (owner 12 Dec) |
 | 20 | Delivered Lovable site could not be checked signed in; the only evidence of the 96b41c4f publish is `is_published` and the latest commit. | Low | check on first sign-in |
-| 21 | Handover documents of 7 Dec and 11 Dec are not in the project store; the correction text is recorded in section 13 entry R-11. | Low | owner to supply |
+| 21 | The 7 Dec and 11 Dec handover documents are superseded historical artifacts, not needed (owner 12 Dec 19:11); see R-35. If supplied later they go in the project store as reference-only. | Closed | n/a |
+| 23 | HEG has no OHLCV bar since 2026-10-01 (768 bars); it is quarantined but absent from the live panel. Cause not investigated. | Low | Phase 3 |
 | 22 | The scheduled prompts for Mon 10:00, Mon 20:20 and Tue 08:00 cite deployment 76195c41 / commit 2c5b677 (stale; live is adab329 / 3bfd70f8). Tuesday report must carry the corrections. | Low | Tue 15 Dec |
 
 ---
@@ -261,7 +262,8 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 
 Seeded from: `claude/three_desks_weighted_study_results_11dec.md`, `d1_hard_zero_determination_11dec.md`, `d2_sizing_v2_determination_11dec.md`, `signal_quality_diagnosis_plan_12dec.md`, `item8_build_complete_report_12dec_1900.md`, `late_rebase_fix_and_item9a_12dec_1900.md`, `ui_edits_built_unpublished_12dec_1930.md`, plus the Phase 1, D3, revert and owner-priors docs.
 
-- 2026-12-12 (this commit): add PROJECT_HANDOVER.md; no code change.
+- 2026-12-12 (local, ships with the next push): handover corrections per the owner's 19:11 IST message: phase roadmap remapped (section 14), superseded-documents decision R-35, deploy health of 3ba951dc recorded, data_flags kinds corrected.
+- 2026-12-12 f44bfde: add PROJECT_HANDOVER.md; no code change. Redeployed as 3ba951dc.
 - 2026-12-12 UI 96b41c4f (nse-spark): empty READY status, price line with staleness and fallback, ORIGINAL BREAKOUT badge, new row fields parsed; published 12 Dec after the owner's go.
 - 2026-12-12 adab329: LATE rows keep original breakout levels; `surge_levels.py`; Item 9a levels history; `SURGE_V3_LEVELS`. Deployment 3bfd70f8.
 - 2026-12-12 2c5b677: `data_integrity.live_apply` (quarantine and phantom dates), gated history extension, `SURGE_V3_DQ`. `SURGE_V3_PHASE1=on`, `DQ_EXTEND_HISTORY=on`. Deployment 76195c41 (a1e8d22a with the switch off before it).
@@ -285,14 +287,15 @@ Engine (Railway service `64e9c2e6-a6a7-4762-81ef-548a2e2a6fc8`, environment `0e2
 
 | When (IST) | Deploy id | Commit | Purpose | State |
 |---|---|---|---|---|
-| 12 Dec 18:20 | 3bfd70f8-c327-48d6-99b8-f4b65566b6d0 | adab329 | LATE original levels, Item 9a | SUCCESS, live at the time of writing |
+| 12 Dec 18:42 | 3ba951dc-ed9b-4e84-b005-3bec70418362 | f44bfde | handover file only (identical code) | SUCCESS, live; healthy at 19:15 IST |
+| 12 Dec 18:20 | 3bfd70f8-c327-48d6-99b8-f4b65566b6d0 | adab329 | LATE original levels, Item 9a | removed (superseded by 3ba951dc); rollback target |
 | 12 Dec 17:46 | 76195c41 | 2c5b677 | live data flags, history extension; Phase 1 `on` | removed (superseded) |
 | 12 Dec 17:43 | a1e8d22a | 2c5b677 | same code with the switch still off | removed |
 | 12 Dec 17:11 | 5bd4e00d | 8815076 | `BACKFILL_YEARS=8`, switch off | removed |
 | 12 Dec 16:59 | c5daa8b4 | 8815076 | revert of the switch (breach order) | removed |
 | 12 Dec 16:50 | 588c3a79 | 8815076 | switch on without approval (breach, about 8 minutes) | removed |
 | 11 Dec | 7249b28 / 72be16b0 | 79e24f4 | frozen baseline | removed |
-Next entry (to be added): the redeploy caused by the commit that added this file, and any later push.
+Rule (owner, 12 Dec 19:11): the final deploy id of every push is recorded here and in Tuesday's day-1 report; if a deploy is unhealthy, roll back to the previous SUCCESS deployment and report immediately.
 
 UI (Lovable project 15df21fb): 96b41c4f published 12 Dec (deployment af477367-3cf5-5c51-93a0-38149e3c70c0). Earlier: c7dec68 (7 Dec) git only; 990b2ad / 97bb71f #163 live from 7 Dec.
 
@@ -382,6 +385,12 @@ Each entry: date, source, ruling. Append only.
 - R-32 DATA FLAGS: always a section, collapsed when empty ("DATA FLAGS (0)", never hidden), expanded when flagged. Card-level flags (quarantined, missing fundamentals) show as badges on the card and in the section.
 - R-33 Design doc sections (TODAY'S FIRES / EXECUTE / APPROACHING / BUILDING / MISSED / EXCLUDED / DATA FLAGS) per `claude/ui_design_doc_post_9a_12dec_1930.md`, to be revised for the four decisions above.
 
+**Handover and phase decisions (owner, 12 Dec 19:11)**
+- R-35 The 7 Dec and 11 Dec handover documents are superseded historical artifacts with known inaccuracies (the 11 Dec one stated "14-layer funnel deprecated, 0-100 score permanently removed" and "layers 10-12 built", both wrong per the D1 audit and the layer-count reconciliation). Referenced for provenance only; not authoritative. This PROJECT_HANDOVER.md supersedes them. If the owner provides them later, add them to the project store as reference-only and do not restore their claims.
+- R-36 The phase roadmap in section 14 is the owner's mapping (replaces my first mapping).
+- R-37 Pushes allowed until further notice: Phase 1 completion items (D1-live, confluence) and Item 9b when built, each with its handover update in the same commit. Live remains Phase 1 on. No live switch on D1-live or confluence without the owner's approval.
+- R-38 Deploy health: 3ba951dc must be confirmed healthy before Mon 09:15 IST (done 19:15 IST 12 Dec); if unhealthy roll back to 3bfd70f8 and report at once.
+
 **Signal-quality diagnosis (plan, awaiting approval items)**
 - R-34 Study of entry timing, stop attribution, target capture, setup calibration, sequence review and parameter audit with pre-registered comparisons; selection 2022-05 to 2024-06, confirmation 2024-07 onward with a 20-session embargo; "same sign in both halves" proposal rule; D2 logging off for the weekend deploy was my default (not answered). Runs when the CSV exports or an alternative data route are available.
 
@@ -389,14 +398,14 @@ Each entry: date, source, ruling. Append only.
 
 ## 14. Phase roadmap
 
-(The five phase labels are the owner's; the contents are my mapping of the determinations and backlog onto them. Owner to correct.)
+(The five labels and their contents are the owner's, 12 Dec 19:11 IST.)
 
-**Phase 1: live now.** Entry-quality layers 10-12, taxonomy, named confluence (additive), coverage v2 and shadow weighting, data integrity (adjustment check, quarantine, phantom dates), LATE original levels and the levels history (9a), UI truthful-status edits. Evidence starts Mon 14 Dec. Remaining in Phase 1: Item 9b (ACTIVE state, trail ladder variants, trade event log, auto-track + user-mark), RLS on `surge_state`, UI redesign per the design doc and the four decisions.
+**Phase 1: Entry quality and signal generation.** Layers 10, 11, 12 scoring, volume enforcement, confluence scoring (not yet wired to conviction), setup taxonomy tags, D1 conversion code, minimal validation harness. **Status: live, mostly.** D1-live and confluence wiring are the two open items to complete Phase 1.
 
-**Phase 2: test and improve.** D1-live conversions (diff first), D2 and D3 shadow evidence and their must-pass checks, `CONFLUENCE_WEIGHT` 0.1 / 0.2 / 0.3, T1 variants and hand-set parameters (section 6), signal-quality diagnosis, costs-net Event re-run, forward-return study for ARMED, persistence of shadow rows (`SURGE_P0_PERSIST`).
+**Phase 2: Test and improve.** Signal Quality Diagnosis, mini-backtests on real data, ladder rung backtests (swing_or_20ema vs 20ema, 5ema vs 8ema, 30wma vs lock15_8ema), confluence weight tuning (0.1 / 0.2 / 0.3), target extension backtest, Event live switch decision on evidence. **Status: starts after Monday's evidence.**
 
-**Phase 3: data depth.** 8-year history (token and Upstox depth), 2016 backfill, point-in-time fundamentals (8 quarters), events calendar (D6), corporate-action feed and demerger ratios, delivery realignment, unify position and surge card visual language.
+**Phase 3: Data foundation.** PIT fundamentals 8+ quarters, events calendar, 15-minute bars, survivorship-free universe, smart money beyond delivery %, backfill 2018-2023 via `extend_history`. **Status: partial.** Done: holidays, quarantine, phantom dates, adjustment check, RLS plan. Pending: backfill and PIT fundamentals.
 
-**Phase 4: backtester.** Golden snapshot storage and as-of replay endpoint, harness extended to Surge exit variants and itemised costs, replay of D1/D2/D3 over 2022-05 to present with per-year and per-regime reporting.
+**Phase 4: Execution, tracking and operations.** Item 9b dynamic level engine, D4 execution fixes (slippage cap, price-jump quarantine), lifecycle state machine, audit log, kill switch, broker reconciliation, versioning. **Status: in progress.** Item 9a done, 9b next.
 
-**Phase 5: risk.** D3 portfolio layer (heat, sector, cluster, ADV), D4 execution fixes (slippage cap, limit buffer, stale cancel), D5 lifecycle and audit table, D7 VSA defer, D8 Trend review (and D8a Core router decision).
+**Phase 5: Risk management.** Sizing v2 (D2), portfolio caps (D3). **Status: deferred.** Manual sizing continues.
