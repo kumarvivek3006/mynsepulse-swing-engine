@@ -30,6 +30,8 @@ import pandas as pd
 
 import e2_features as F
 import surge_confluence as CF
+import surge_core as SC
+import surge_coverage as CV
 import surge_harness as H
 import surge_l10 as L10
 import surge_l11 as L11
@@ -87,7 +89,11 @@ def _score(breakdown: dict, name: str):
     return x.get("score")
 
 
-T1_VARIANTS = {"no_floor": TX.NO_FLOOR, "floor1.5_ceil3": TX.T1Policy(1.5, 3.0), "floor1.5_ceil3_fib": TX.T1Policy(1.5, 3.0, True)}
+# the four T1 variants of the owner's rulings (12 Dec 03:51 and 12:09 IST): 1 no floor, 2 structure only (walk to the next structural resistance >= 1.5R), 3 Fibonacci stand-in on new highs,
+# 4 measured move on new highs (pivot + 1.0 x base height, the higher of it and the structural pick). T1_SENSITIVITY: the measured move at 1.5x and 2.0x the base height, a diagnostic outside the four.
+T1_VARIANTS = {"no_floor": TX.NO_FLOOR, "floor1.5_ceil3": TX.T1Policy(1.5, 3.0), "floor1.5_ceil3_fib": TX.T1Policy(1.5, 3.0, True), "floor1.5_ceil3_mm": TX.T1Policy(1.5, 3.0, False, True)}
+T1_SENSITIVITY = {"mm_1.5x": TX.T1Policy(1.5, 3.0, False, True, 1.5), "mm_2.0x": TX.T1Policy(1.5, 3.0, False, True, 2.0)}
+T1_ALL = {**T1_VARIANTS, **T1_SENSITIVITY}
 
 
 def _sim_variant(b, sg, policy, cost, v):
@@ -120,10 +126,12 @@ def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> lis
                 tr = H.simulate(b, sg, policy, cost)
                 rec = {"day": str(out["as_of"]), "symbol": row["symbol"], "horizon": hn, "tier": row.get("tier"), "status": row.get("status"), "trigger_type": row.get("trigger_type"),
                        "filled": not tr.skipped, "skipped": tr.skipped, "r": None if tr.skipped else float(tr.r), "r_gross": None if tr.skipped else float(tr.r_gross),
-                       "rs": _score(row.get("layer_breakdown"), "rs"), "score": row.get("score")}
+                       "rs": _score(row.get("layer_breakdown"), "rs"), "score": row.get("score"),
+                       "layers": {n: _score(row.get("layer_breakdown"), n) for n in SC.WEIGHTS}}
                 # --- Layer 10 / 11 on the bars as of the report day
                 a10 = L10.assess(b, j, ix)
                 a11 = L11.assess(b, j, row.get("entry_price"))
+                rec["layers"]["price_action"], rec["layers"]["entry_refinement"] = a10["score"], a11["score"]          # computed from the bars; the report carries them only under `on`
                 rec.update(l10=a10["score"], l11=a11["score"], l10_parts=a10["parts"], l11_parts=a11["parts"], obv_agreement=a10["detail"].get("obv_agreement"))
                 # --- taxonomy: the primary tag's own levels, paired against Layer 13 on the same fill
                 tax = TX.assess(b, j, hn, R.RISK_CAP, rs_pct=_score(row.get("layer_breakdown"), "rs"))
@@ -138,12 +146,12 @@ def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> lis
                     rec["variant_rr_t1"] = None if v.get("rr_t1") is None else float(v["rr_t1"])
                 # --- the three T1 variants (owner, 12 Dec): no floor / floor 1.5R with 3R ceiling, structural only / the same with a Fibonacci stand-in. Same row, same fill, same exits; only T1 differs.
                 rec["t1v"] = {}
-                for pname, pol in T1_VARIANTS.items():
+                for pname, pol in T1_ALL.items():
                     tx = TX.assess(b, j, hn, R.RISK_CAP, rs_pct=_score(row.get("layer_breakdown"), "rs"), t1_policy=pol)
                     t0 = tx["tags"][0] if tx["tags"] else None
                     lv0 = None if t0 is None else t0["levels"]
                     ent = {"tag": None if t0 is None else t0["tag"], "has_levels": lv0 is not None, "actionable": None if lv0 is None else bool(lv0.get("actionable", True)),
-                           "rr_t1": None if lv0 is None or lv0.get("rr_t1") is None else float(lv0["rr_t1"]), "reason": None if lv0 is None else lv0.get("t1_rejection_reason"), "r": None}
+                           "rr_t1": None if lv0 is None or lv0.get("rr_t1") is None else float(lv0["rr_t1"]), "reason": None if lv0 is None else lv0.get("t1_rejection_reason"), "desk": None if lv0 is None else lv0.get("desk"), "r": None}
                     if lv0 is not None and ent["actionable"] and not tr.skipped:
                         t3 = _sim_variant(b, sg, policy, cost, lv0)
                         ent["r"] = None if t3.skipped else float(t3.r)
@@ -210,17 +218,48 @@ def analyze(recs: list[dict]) -> dict:
                               "by_tag": {t: stat([r["r_variant"] - r["r"] for r in paired if r["primary_tag"] == t]) for t in sorted({r["primary_tag"] for r in paired})},
                               "variant_risk_over_cap": sum(1 for r in recs if r.get("variant_risk_pct") is not None and r["variant_risk_pct"] > {"near": 6, "medium": 7, "long": 8}[r["horizon"]]),
                               "variant_rr_t1_under_1": sum(1 for r in paired if r.get("variant_rr_t1") is not None and r["variant_rr_t1"] < 1.0)}
-    # T1 variants: per variant, how many rows have an actionable setup, the R of those fills, and the paired difference to Layer 13 on the SAME rows (n < 100 stays inconclusive)
+    # T1 variants (the four + the sensitivity ones): overall, per setup type, per desk. Same fills, same exits, only T1 differs; the paired difference to Layer 13 is on the SAME rows (n < 100 stays inconclusive)
+    def _t1_cell(pname, sel):
+        ents = [(r, r["t1v"][pname]) for r in recs if r.get("t1v") and sel(r["t1v"][pname])]
+        sim = [(r, e) for r, e in ents if e["r"] is not None and r["r"] is not None]
+        return {"rows": len(ents), "actionable": sum(1 for _, e in ents if e["actionable"]), "rejected_no_structural_target": sum(1 for _, e in ents if e["reason"] == "no_structural_target"),
+                "rr_t1_under_1": sum(1 for _, e in ents if e["rr_t1"] is not None and e["rr_t1"] < 1.0), "n_simulated": len(sim),
+                "variant_r": stat([e["r"] for _, e in sim]), "l13_r_same_rows": stat([r["r"] for r, _ in sim]), "delta_r": stat([e["r"] - r["r"] for r, e in sim], blocks=[r["day"] for r, _ in sim])}
+    tags_seen = sorted({e["tag"] for r in recs if r.get("t1v") for e in r["t1v"].values() if e["tag"]})
+    desks_seen = sorted({e["desk"] for r in recs if r.get("t1v") for e in r["t1v"].values() if e["desk"]})
     t1v = {}
-    for pname in T1_VARIANTS:
-        rows_ = [r for r in filled if r.get("t1v", {}).get(pname, {}).get("r") is not None]
-        ents = [r["t1v"][pname] for r in recs if r.get("t1v")]
-        t1v[pname] = {"rows": len(ents), "with_tag": sum(1 for e in ents if e["tag"]), "actionable": sum(1 for e in ents if e["actionable"]),
-                      "rejected_no_structural_target": sum(1 for e in ents if e["reason"] == "no_structural_target"),
-                      "n_simulated": len(rows_), "variant_r": stat([r["t1v"][pname]["r"] for r in rows_]), "l13_r_same_rows": stat([r["r"] for r in rows_]),
-                      "delta_r": stat([r["t1v"][pname]["r"] - r["r"] for r in rows_], blocks=[r["day"] for r in rows_]),
-                      "rr_t1_under_1": sum(1 for e in ents if e["rr_t1"] is not None and e["rr_t1"] < 1.0)}
+    for pname in T1_ALL:
+        t1v[pname] = {**_t1_cell(pname, lambda e: True), "tagged": sum(1 for r in recs if r.get("t1v") and r["t1v"][pname]["tag"]),
+                      "by_setup": {tg: _t1_cell(pname, lambda e, tg=tg: e["tag"] == tg) for tg in tags_seen}, "by_desk": {dk: _t1_cell(pname, lambda e, dk=dk: e["desk"] == dk) for dk in desks_seen}}
     out["t1_variants"] = t1v
+    # the owner's tracking rule: how many setups hit no_structural_target (structure-only variant), and the share of Archetype A breakouts; over 5% the measured-move variant is REQUIRED, not optional
+    so = [r["t1v"]["floor1.5_ceil3"] for r in recs if r.get("t1v") and r["t1v"]["floor1.5_ceil3"]["tag"]]
+    brk = [e for e in so if e["tag"] == "breakout"]
+    nst = sum(1 for e in brk if e["reason"] == "no_structural_target")
+    out["no_structural_target"] = {"by_setup": {tg: {"n": sum(1 for e in so if e["tag"] == tg), "hit": sum(1 for e in so if e["tag"] == tg and e["reason"] == "no_structural_target")} for tg in tags_seen},
+                                   "archetype_a_breakouts": len(brk), "archetype_a_hit": nst, "archetype_a_share": None if not brk else nst / len(brk),
+                                   "measured_move_required": bool(brk and nst / len(brk) > 0.05), "sample_note": "inconclusive (n < 100 breakouts)" if len(brk) < 100 else "n >= 100"}
+    # per-layer mean / std / discrimination on the SURFACED rows (owner, 12 Dec): pooled per horizon, and the share of scans (report day x horizon) in which the layer's std was under the bar
+    scans = {}
+    for r in recs:
+        scans.setdefault((r["day"], r["horizon"]), []).append(r["layers"])
+    cov = {"weight_sum": {h: sum(w[h] for w in SC.WEIGHTS.values()) for h in SC.HORIZONS}, "std_min": CV.STD_MIN, "std_exempt": list(CV.EXEMPT), "layers": {}, "scans": len(scans)}
+    for name in SC.WEIGHTS:
+        per_h = {h: CV.layer_stats([r["layers"] for r in recs if r["horizon"] == h], h, [name])[name] for h in SC.HORIZONS}
+        bad = [CV.layer_stats(rows_, None, [name])[name]["discriminating"] is False for rows_ in scans.values() if len([x for x in rows_ if x.get(name) is not None]) >= 2]
+        pooled = CV.layer_stats([r["layers"] for r in recs], None, [name])[name]
+        cov["layers"][name] = {"pooled": pooled, "by_horizon": per_h, "scans_measured": len(bad), "scans_non_discriminating": int(sum(bad)),
+                               "flag": ("non-discriminating: does not count toward coverage, candidate for zero-weight (cuttable prior)" if pooled["std"] is not None and pooled["std"] < CV.STD_MIN and name not in CV.EXEMPT else None),
+                               "counts_toward_coverage": name in CV.counted_layers()}
+    mults = []
+    for (day, h), rows_ in scans.items():
+        excl = CV.non_discriminating(CV.layer_stats(rows_, h))
+        for lay in rows_:
+            c_, _m = CV.coverage_v2({k: v for k, v in lay.items()}, h, excl)
+            mults.append(CV.coverage_mult(c_))
+    cov["surfaced_mult_dist"] = {str(k): mults.count(k) for k in (0.25, 0.5, 1.0)}
+    cov["note"] = "surfaced rows all passed the live 0.6 gate; the full multiplier distribution including the thin_coverage rows the shadow converts comes from the D1 replay (SURGE|P0|COVERAGE lines)"
+    out["coverage_layers"] = cov
     out["confluence"] = _tab(_split(recs, lambda r: None if r.get("n_agree") is None else ("0-2 agree" if r["n_agree"] <= 2 else "3-4 agree" if r["n_agree"] <= 4 else "5+ agree")))
     cf = [r["conf"] if r.get("conf") is not None else np.nan for r in filled]
     rs = [r["rs"] if r.get("rs") is not None else np.nan for r in filled]
@@ -281,10 +320,26 @@ def report(a: dict, obv: dict | None = None) -> str:
              f"variant risk over the cap {t['variant_risk_over_cap']}; variant T1 under 1R {t['variant_rr_t1_under_1']}")
     for k, v in t["by_tag"].items():
         L.append(f"  {k}: {fmt(v)}")
-    L.append("T1 variants (taxonomy primary tag, same fills, same exits; only T1 differs):")
+    L.append("T1 variants (taxonomy tag, same fills, same exits; only T1 differs). Overall, then per setup type, then per desk:")
     for pn, v in a["t1_variants"].items():
-        L.append(f"  {pn}: rows {v['rows']}, tagged {v['with_tag']}, actionable {v['actionable']}, rejected no_structural_target {v['rejected_no_structural_target']}, T1 under 1R {v['rr_t1_under_1']}; "
-                 f"simulated n {v['n_simulated']}: variant {fmt(v['variant_r'])}; Layer 13 same rows {fmt(v['l13_r_same_rows'])}; delta {fmt(v['delta_r'])}")
+        def line(lbl, c):
+            return (f"    {lbl}: rows {c['rows']}, actionable {c['actionable']}, no_structural_target {c['rejected_no_structural_target']}, T1 under 1R {c['rr_t1_under_1']}; simulated n {c['n_simulated']}: "
+                    f"variant {fmt(c['variant_r'])}; Layer 13 same rows {fmt(c['l13_r_same_rows'])}; delta {fmt(c['delta_r'])}")
+        L.append(f"  {pn}{' (sensitivity, outside the four)' if pn in T1_SENSITIVITY else ''}: tagged {v['tagged']}")
+        L.append(line("all", v))
+        for tg, c in v["by_setup"].items():
+            L.append(line(f"setup {tg}", c))
+        for dk, c in v["by_desk"].items():
+            L.append(line(f"desk {dk}", c))
+    ns_ = a["no_structural_target"]
+    L.append(f"no_structural_target (structure-only variant): per setup {ns_['by_setup']}; Archetype A breakouts {ns_['archetype_a_breakouts']}, hit {ns_['archetype_a_hit']} "
+             f"({'n/a' if ns_['archetype_a_share'] is None else format(ns_['archetype_a_share'], '.1%')}) -> measured-move variant {'REQUIRED (over 5%)' if ns_['measured_move_required'] else 'not required'} [{ns_['sample_note']}]")
+    cv = a["coverage_layers"]
+    L.append(f"Layer 14 weight sum per horizon (Layers 10 and 11 counted): {cv['weight_sum']}. Per-layer score on SURFACED rows (std bar {cv['std_min']}, exempt {cv['std_exempt']}), {cv['scans']} scans:")
+    for n_, v in cv["layers"].items():
+        p = v["pooled"]
+        L.append(f"  {n_:17} n {p['n']:>4} mean {p['mean']} std {p['std']}  scans under the bar {v['scans_non_discriminating']}/{v['scans_measured']}  counts toward coverage: {v['counts_toward_coverage']}" + (f"  [{v['flag']}]" if v["flag"] else ""))
+    L.append(f"Coverage multiplier on the surfaced rows: {cv['surfaced_mult_dist']}  ({cv['note']})")
     sect(f"Confluence by count of agreeing components (rho {a['confluence_rho']})", a["confluence"])
     if obv:
         L.append(f"Layer 10 OBV agreement vs Layer 6 OBV part: n {obv['n']}, rho {obv['rho']}: {obv['decision']}")

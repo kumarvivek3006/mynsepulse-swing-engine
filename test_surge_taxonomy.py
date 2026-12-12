@@ -195,5 +195,42 @@ for raw, want in (("off", "no_floor"), ("1.5:3.0", "floor1.5_ceil3"), ("2:4:fib"
     check(f"the switch '{raw}' reads as {want} (an unreadable value falls back to the ruling, never to silence)", T._policy_from_env().label() == want, T._policy_from_env().label())
 os.environ["SURGE_V3_T1_FLOOR"] = "off"
 
+print("H. T1 variant 4: the measured move (owner, 12 Dec 12:09 IST)")
+jA = len(bA.c) - 1
+MM = T.T1Policy(1.5, 3.0, False, True)
+FIB = [(127.2, "1.272 Fibonacci extension"), (161.8, "1.618 Fibonacci extension")]
+t1, why = T.pick_t1(100.0, 90.0, [], FIB, 0.5, MM, 112.0)
+check("a stock at new highs (no structure above): T1 is the measured move, said so, even though it pays only 1.2R (the measured move is held to neither the floor nor the ceiling)", t1 == (112.0, t1[1]) and "measured move" in t1[1] and "no structural resistance" in t1[1] and why is None, str((t1, why)))
+t1, why = T.pick_t1(100.0, 90.0, [(120.0, "swing high")], FIB, 0.5, MM, 112.0)
+check("MAX with structure: a structural 2.0R above a 1.2R measured move stays the T1", t1[0] == 120.0 and "measured" not in t1[1], str(t1))
+t1, why = T.pick_t1(100.0, 90.0, [(120.0, "swing high")], FIB, 0.5, MM, 135.0)
+check("MAX with structure: a measured move beyond the structural level wins, and says it is above the structural one", t1[0] == 135.0 and "above the structural" in t1[1], str(t1))
+t1, why = T.pick_t1(100.0, 90.0, [], FIB, 0.5, MM, None)
+check("no measured move (not an A setup, or no base) and no structure: not actionable, no_structural_target", t1 is None and why == "no_structural_target")
+t1, why = T.pick_t1(100.0, 90.0, [], FIB, 0.5, MM, 100.2)
+check("a measured move not above the entry plus the minimum gap is no target", t1 is None and why == "no_structural_target")
+t1, why = T.pick_t1(100.0, 90.0, [], FIB, 0.5, T.T1Policy(1.5, 3.0), 112.0)
+check("the other variants ignore a measured move entirely", t1 is None and why == "no_structural_target")
+try:
+    T.T1Policy(1.5, 3.0, True, True)
+    ok = False
+except ValueError:
+    ok = True
+check("variants 3 and 4 are separate: both flags together are refused", ok)
+a4 = T.assess(bA, jA, "near", CAP, t1_policy=MM)
+b4 = next(t for t in a4["tags"] if t["tag"] == "breakout")["levels"]
+a2 = next(t for t in T.assess(bA, jA, "near", CAP, t1_policy=T.T1Policy(1.5, 3.0))["tags"] if t["tag"] == "breakout")["levels"]
+check("the structural-floored field logs only the structural pick, never the measured move", b4["t1_structural_floored"] is None and b4["t1_structural_raw"] == 157.25, str((b4["t1_structural_floored"], b4["t1_structural_raw"])))
+check("on the breakout fixture, structure-only rejects the new-high breakout (no_structural_target) and the measured-move variant keeps it actionable, T1 above the entry", a2["actionable"] is False and b4["actionable"] is True and b4["t1"] > tg["breakout"]["ref"] and b4["t1_policy"] == "floor1.5_ceil3_mm", str(b4))
+pl4 = T.plan(bA, jA, "A", tg["breakout"]["ref"], None, MM)
+check("the measured move is pivot + 1.0 x base height (the plan's own measured_move field, base low + 2 x height; NOT base low + 1.0 x height, which is the pivot and under the entry)", pl4["t1"] == pl4["measured_move"] and pl4["measured_move"] > pl4["pivot"] > pl4["base_low"] and abs((pl4["measured_move"] - pl4["pivot"]) - (pl4["pivot"] - pl4["base_low"])) < 0.06, str(pl4))
+for mult in (1.5, 2.0):
+    bm = next(t for t in T.assess(bA, jA, "near", CAP, t1_policy=T.T1Policy(1.5, 3.0, False, True, mult))["tags"] if t["tag"] == "breakout")["levels"]
+    check(f"mm_mult {mult} moves T1 out beyond mm_mult 1.0 (sensitivity variants)", bm["t1"] > b4["t1"], str((bm["t1"], b4["t1"])))
+for raw, want in (("1.5:3.0:mm", "floor1.5_ceil3_mm"),):
+    os.environ["SURGE_V3_T1_FLOOR"] = raw
+    check(f"the switch '{raw}' reads as {want}", T._policy_from_env().label() == want, T._policy_from_env().label())
+os.environ["SURGE_V3_T1_FLOOR"] = "off"
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

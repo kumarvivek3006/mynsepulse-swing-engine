@@ -44,27 +44,32 @@ class T1Policy:
       floor_r      T1 = the nearest structural resistance paying at least this many R from the entry; a nearer one is walked past to the next resistance above it. 0 = NO FLOOR (the 11 Dec rule: the nearest, whatever it pays)
       ceiling_r    no structural resistance at or under this many R = the setup is NOT ACTIONABLE, reason "no_structural_target" (setup validity, not a hard block)
       fib_fallback False = the literal ruling (only structure counts; a stock with no resistance above is not actionable); True = a Fibonacci extension inside [floor, ceiling] R may stand in, said so
+      measured_move True = variant 4 (owner, 12 Dec 12:09 IST): for the breakout archetype (A) T1 = the HIGHER of the structural pick and the measured move = pivot + mm_mult x base height (mm_mult 1.0: the
+                   classical target; held to NEITHER the floor nor the ceiling, it is the target the rule measures; with a base-low stop it pays about 1R by construction, which rr_t1 shows); other archetypes have no measured move and fall back to the structural walk alone
     """
 
-    def __init__(self, floor_r: float = 1.5, ceiling_r: float = 3.0, fib_fallback: bool = False):
+    def __init__(self, floor_r: float = 1.5, ceiling_r: float = 3.0, fib_fallback: bool = False, measured_move: bool = False, mm_mult: float = 1.0):
         if floor_r < 0 or (floor_r > 0 and ceiling_r <= floor_r):
             raise ValueError("T1Policy needs 0 <= floor_r < ceiling_r")
+        if fib_fallback and measured_move:
+            raise ValueError("the Fibonacci stand-in (variant 3) and the measured move (variant 4) are separate variants")
         self.floor_r, self.ceiling_r, self.fib_fallback = float(floor_r), float(ceiling_r), bool(fib_fallback)
+        self.measured_move, self.mm_mult = bool(measured_move), float(mm_mult)
 
     def label(self) -> str:
-        return "no_floor" if self.floor_r <= 0 else f"floor{self.floor_r:g}_ceil{self.ceiling_r:g}" + ("_fib" if self.fib_fallback else "")
+        return "no_floor" if self.floor_r <= 0 else f"floor{self.floor_r:g}_ceil{self.ceiling_r:g}" + ("_fib" if self.fib_fallback else "") + ("_mm" if self.measured_move else "")
 
 
 NO_FLOOR = T1Policy(0.0, 0.0)
 
 
 def _policy_from_env() -> T1Policy:
-    raw = os.environ.get("SURGE_V3_T1_FLOOR", "1.5:3.0").strip().lower()          # "off" | "<floor>:<ceiling>" | "<floor>:<ceiling>:fib"
+    raw = os.environ.get("SURGE_V3_T1_FLOOR", "1.5:3.0").strip().lower()          # "off" | "<floor>:<ceiling>" | "<floor>:<ceiling>:fib" | "<floor>:<ceiling>:mm"
     if raw in ("off", "0", ""):
         return NO_FLOOR
     try:
         p = raw.split(":")
-        return T1Policy(float(p[0]), float(p[1]) if len(p) > 1 else 3.0, len(p) > 2 and p[2] == "fib")
+        return T1Policy(float(p[0]), float(p[1]) if len(p) > 1 else 3.0, len(p) > 2 and p[2] == "fib", len(p) > 2 and p[2] == "mm")
     except (ValueError, IndexError):
         return T1Policy()                                                          # an unreadable value falls back to the ruling, never to silence
 
@@ -353,8 +358,8 @@ def core_setup(b, j: int, stg: int | None, early: bool) -> dict | None:
 
 
 
-def pick_t1(ref: float, stop: float, pool: list, fib: list, gap: float, pol: T1Policy) -> tuple[tuple | None, str | None]:
-    """(t1 as (price, basis) or None, rejection reason or None). `pool` = structural resistances ascending, `fib` = Fibonacci extensions (price, label). Pure, so the walk is testable on a hand-built ladder."""
+def pick_t1(ref: float, stop: float, pool: list, fib: list, gap: float, pol: T1Policy, mm: float | None = None) -> tuple[tuple | None, str | None]:
+    """(t1 as (price, basis) or None, rejection reason or None). `pool` = structural resistances ascending, `fib` = Fibonacci extensions (price, label), `mm` = the measured-move price (variant 4 only; None when the archetype has none). Pure, so the walk is testable on a hand-built ladder."""
     if pol.floor_r <= 0:                                                    # NO FLOOR: the 11 Dec rule, unchanged
         t1 = pool[0] if pool else None
         if t1 is None:
@@ -369,6 +374,8 @@ def pick_t1(ref: float, stop: float, pool: list, fib: list, gap: float, pol: T1P
         t1 = None
     if t1 is None and pol.fib_fallback:
         t1 = next(((f[0], f[1] + f" (no structural resistance within {pol.floor_r:g}-{pol.ceiling_r:g}R)") for f in fib if lo <= f[0] <= hi), None)
+    if pol.measured_move and mm is not None and mm > ref + gap and (t1 is None or mm > t1[0]):            # the measured move is a defined target: it is not held to the floor or the ceiling (it pays about 1R by construction under a base-low stop; logged as rr_t1)
+        t1 = (mm, f"measured move (pivot + {pol.mm_mult:g} x base height)" + (" (no structural resistance in range)" if t1 is None else f" (above the structural {t1[0]:,.2f})"))
     return (t1, None) if t1 is not None else (None, "no_structural_target")
 
 
@@ -448,8 +455,9 @@ def plan(b, j: int, arch: str, ref: float, info: dict | None = None, t1_policy: 
     # first Fibonacci extension above is used and said so. T2 = the Fibonacci extension (1.272, else 1.618) above T1. The measured move is information only.
     pol = T1_POLICY if t1_policy is None else t1_policy
     raw_t1 = None if near_res is None else _tick(near_res[0])
-    t1, reject = pick_t1(ref, stop, pool, fib, gap, pol)
-    floored_t1 = _tick(t1[0]) if (t1 is not None and pol.floor_r > 0) else None
+    mm_p = (pivot + pol.mm_mult * (pivot - base_low)) if (pol.measured_move and arch == "A" and pivot is not None and base_low is not None and pivot > base_low) else None
+    t1, reject = pick_t1(ref, stop, pool, fib, gap, pol, mm_p)
+    floored_t1 = _tick(t1[0]) if (t1 is not None and pol.floor_r > 0 and not t1[1].startswith("measured move")) else None       # the structural / stand-in pick only
     t2 = next((f for f in fib if t1 is not None and f[0] > t1[0] + gap), None)
     if t1 is None and reject is None and desk not in ("trend", "core"):
         return None

@@ -29,6 +29,7 @@ from collections import Counter
 import numpy as np
 
 import surge_core as S
+import surge_coverage as CV
 
 log = logging.getLogger("surge.p0")
 import surge_v3 as V3
@@ -39,7 +40,7 @@ FLOOR_R = float(os.environ.get("SURGE_P0_FLOOR_R", "0.25"))                     
 CORE_PROVISIONAL_R = (0.25, 0.5)                                                  # both computed for Stage 1 graduates (D1 v5, section 3); D2 chooses
 STALE_CLOSE_BARS = int(os.environ.get("SURGE_P0_STALE_BARS", "4"))                # a close unchanged over 4 consecutive bars = "stale over 3 sessions"
 LOG_PREFIX = S.LOG_PREFIX
-RESTORE_MECHANISMS = ("below_tier_cut", "not_actionable", "stage_graduate_to_core")
+RESTORE_MECHANISMS = ("below_tier_cut", "not_actionable", "stage_graduate_to_core", "thin_coverage->coverage_mult")
 BANDS = ("0-30", "30-70", "70-90", "90-98", "98-100", "unknown")
 RULE_STATUS = {"surveillance_t2t_be": "inactive: only ASM/GSM rows are loaded (e2_backtest.py:110); T2T, BE, 100% margin and the 5% band are not read",
                "corporate_action": "inactive: no corporate-action feed (a suspected unadjusted jump needs the raw close)", "broker_reject": "not modelled: live execution only"}
@@ -197,7 +198,7 @@ def _pipeline(SR, ctx, P, s, hn, i, as_of, res, score, cov, st, b, j, conv: list
     return rec
 
 
-def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms) -> dict:
+def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms, cov_excl=frozenset()) -> dict:
     """One symbol's shadow record for one horizon (and the log lines it owes). Reads live objects, mutates none."""
     code = it["code"]
     if s in cand:
@@ -237,7 +238,15 @@ def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms) -> dict:
             st = res["stage"].detail.get("stage")
             conv += (["quality_soft_fail->Quality_conf"] if q["soft"] else []) + (["surveillance_discount"] if q["surveillance"] else [])
             cont = True
-    elif code in ("thin_coverage", "stage_unknown"):
+    elif code == "thin_coverage":
+        # owner, 12 Dec 12:09 IST: thin_coverage is an elimination the first D1 pass missed; it becomes a SIZING modifier (coverage_mult 0.25 / 0.5 / 1.0), never a block. A row with no score at all stays unscored.
+        st = res["stage"].detail.get("stage") if res is not None and res.get("stage") is not None else None
+        if score is None or res is None:
+            shadow = "unscored"
+        else:
+            cont = True
+            conv.append("thin_coverage->coverage_mult")
+    elif code == "stage_unknown":
         shadow = "unscored"
     elif code == "failed_stage":
         cont = rec["stage_path"] == "graduate"
@@ -262,7 +271,7 @@ def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms) -> dict:
         if conv:
             rec["size_r"], rec["size_label"] = FLOOR_R, ("C: floor size 0.25R, watchlist" if "tier_c_floor" in conv else "live_excluded_exhaustion: would-size at the floor (shadow only; live block stays until D7)")
     elif cont and not hz:
-        if score is None or cov is None or cov < S.MIN_COVERAGE or st is None:
+        if score is None or cov is None or (cov < S.MIN_COVERAGE and "thin_coverage->coverage_mult" not in conv) or st is None:
             shadow = "unscored"
         else:
             sp = rec["stage_path"]
@@ -279,6 +288,13 @@ def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms) -> dict:
                 shadow = f"no_setup_stage_{3 if sp == 'no_setup_3' else 4}"
     rec["conversions"] = conv
     rec["shadow"] = shadow
+    if res is not None:
+        try:                                                                          # coverage_v2 / coverage_mult on every row with layer results (log only)
+            rec.update(CV.describe(res, hn, cov_excl))
+        except Exception:                                                              # noqa: BLE001
+            log.exception("%sP0|ERROR coverage fields failed for %s %s", LOG_PREFIX, hn, s)
+    if rec.get("shadow") == "converted" and "thin_coverage->coverage_mult" in conv and rec.get("size_label"):
+        rec["size_label"] = f"{rec['size_label']}; coverage_mult {rec.get('coverage_mult')} (thin coverage is a sizing modifier, not a block)"
     if hz:
         rec["shadow"], rec["size_r"], rec["size_label"] = "hard_zero", 0.0, "hard zero: " + ",".join(r for r, _v in hz)
         rec["conversions"] = []
@@ -291,9 +307,10 @@ def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms) -> dict:
         for cname in rec["conversions"]:
             before = 0.0 if cname in ("tier_c_floor", "exhaustion_block->warning_only") else "not_surfaced"
             _emit("CONVERT", {"d": d, "h": hn, "s": s, "from": cname, "to": rec["size_label"], "size_before": before, "size_after": rec["size_r"], "floor_binding": "pending_D2",
-                              "stage_value": rec["stage_value"], "stage_path": rec["stage_path"], "band": rec.get("range_band"), "all": rec["conversions"]})
+                              "stage_value": rec["stage_value"], "stage_path": rec["stage_path"], "band": rec.get("range_band"), "all": rec["conversions"],
+                              "coverage_v2": rec.get("coverage_v2"), "coverage_mult": rec.get("coverage_mult")})
     if live_exit == "surfaced":
-        _emit("SURFACED", {k: rec.get(k) for k in ("d", "h", "s", "stage_value", "stage_path", "tier", "live_size_multiple", "status", "range_band", "size_r", "conversions", "hard_zero")})
+        _emit("SURFACED", {k: rec.get(k) for k in ("d", "h", "s", "stage_value", "stage_path", "tier", "live_size_multiple", "status", "range_band", "size_r", "conversions", "hard_zero", "coverage_v2", "coverage_mult")})
     else:
         lvv = {"score": rec.get("score") if rec.get("score") is not None else (_rn(score, 1) if score is not None else None), "coverage_pct": _rn(100 * cov, 1) if cov is not None else None}
         if code == "failed_quality" and res is not None and "quality" in res:
@@ -301,7 +318,8 @@ def _one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms) -> dict:
         _emit("DISMISS", {"d": d, "h": hn, "s": s, "live_exit": live_exit, "live_value": lvv, "stage_value": rec["stage_value"], "stage_path": rec["stage_path"], "shadow": rec["shadow"],
                           "mechanisms": rec["conversions"], "hard_zero": rec["hard_zero"], "size_r": rec["size_r"], "validity": rec.get("validity"), "band": rec.get("range_band"),
                           "status": rec.get("status"), "trigger_type": rec.get("trigger_type"), "trigger_price": rec.get("trigger_price"), "stop": rec.get("stop"), "t1": rec.get("t1"),
-                          "risk_pct": rec.get("risk_pct"), "would_tier": rec.get("would_be_tier"), "exh_pass": rec.get("exhaustion_pass")})
+                          "risk_pct": rec.get("risk_pct"), "would_tier": rec.get("would_be_tier"), "exh_pass": rec.get("exhaustion_pass"),
+                          "coverage_v2": rec.get("coverage_v2"), "coverage_mult": rec.get("coverage_mult")})
     return rec
 
 
@@ -311,9 +329,12 @@ def _shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, final_syms, counts) -> 
     P = ctx.panels
     d = str(as_of)
     recs: list[dict] = []
+    surfaced = [cand[x][0] for x in final_syms if x in cand]                       # the scan's surfaced rows: the population the discrimination check is measured on
+    cov_stats = CV.layer_stats(surfaced, hn)
+    cov_excl = frozenset(CV.non_discriminating(cov_stats))
     for s, it in led.items.items():
         try:
-            recs.append(_one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms))
+            recs.append(_one(SR, LA, ctx, P, hn, i, d, s, it, cand, final_syms, cov_excl))
         except Exception:                                                          # noqa: BLE001 - one bad symbol must not cost the horizon its other ~500 lines
             log.exception("%sP0|ERROR shadow record failed for %s %s", LOG_PREFIX, hn, s)
             live_exit = it["code"] if it["code"] != "surfaced" else ("surfaced" if s in final_syms else "exhausted")
@@ -322,6 +343,11 @@ def _shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, final_syms, counts) -> 
             _emit("DISMISS", {"d": d, "h": hn, "s": s, "live_exit": live_exit, "shadow": "error", "stage_value": None, "stage_path": None, "mechanisms": [], "hard_zero": [], "size_r": None})
             recs.append(rec)
     _emit("P0|SUMMARY", _summary(SR, hn, d, recs, counts))
+    _emit("P0|COVERAGE", {"d": d, "h": hn, "n_surfaced": len(surfaced), "layer_stats": cov_stats, "non_discriminating": sorted(cov_excl), "std_min": CV.STD_MIN, "std_exempt": list(CV.EXEMPT),
+                          "weight_sum": sum(w[hn] for w in S.WEIGHTS.values()),
+                          "coverage_mult_dist": dict(Counter(str(r.get("coverage_mult")) for r in recs if r.get("coverage_mult") is not None)),
+                          "surfaced_mult_dist": dict(Counter(str(r.get("coverage_mult")) for r in recs if r["live_exit"] in ("surfaced", "exhausted") and r.get("coverage_mult") is not None)),
+                          "thin_converted": sum(1 for r in recs if "thin_coverage->coverage_mult" in r["conversions"] and r["shadow"] == "converted")})
     return recs
 
 
@@ -337,7 +363,7 @@ def _summary(SR, hn, d, recs, counts) -> dict:
     complete = not mism and sum(live_exit.values()) == counts["universe"]
     if not complete:
         log.error("%sP0|MISMATCH %s %s shadow ledger differs from the live counters: %s (total %s of %s)", LOG_PREFIX, hn, d, mism, sum(live_exit.values()), counts["universe"])
-    restored = [r for r in recs if r["live_exit"] in ("below_tier_cut", "not_actionable", "failed_stage") and r["shadow"] == "converted" and r["validity"] is None]
+    restored = [r for r in recs if r["live_exit"] in ("below_tier_cut", "not_actionable", "failed_stage", "thin_coverage") and r["shadow"] == "converted" and r["validity"] is None]
     q_conv = [r for r in recs if r["live_exit"] == "failed_quality" and r["shadow"] == "converted"]
     pre = [r for r in recs if r["live_exit"] == "surfaced"]
     by_mech = Counter("+".join(sorted(m for m in r["conversions"] if m in RESTORE_MECHANISMS)) for r in restored)
@@ -345,7 +371,7 @@ def _summary(SR, hn, d, recs, counts) -> dict:
     sm = Counter(f"{r['stage_value']}/{r['stage_path']}" for r in recs if r["stage_value"] is not None or r["stage_path"] is not None)
     return {"d": d, "h": hn, "universe": counts["universe"], "live_exit": dict(live_exit), "complete": complete, "mismatch": mism, "stage_value_path": dict(sm),
             "hard_zero": dict(Counter(x for r in recs for x in r["hard_zero"])), "restored_valid": len(restored), "restored_by_mechanism": dict(by_mech),
-            "restored_invalid": dict(Counter(r["validity"] for r in recs if r["live_exit"] in ("below_tier_cut", "not_actionable", "failed_stage") and r["validity"])),
+            "restored_invalid": dict(Counter(r["validity"] for r in recs if r["live_exit"] in ("below_tier_cut", "not_actionable", "failed_stage", "thin_coverage") and r["validity"])),
             "quality_converted_valid": len(q_conv), "pre_existing": len(pre), "band_restored": {k: band_r.get(k, 0) for k in BANDS}, "band_pre_existing": {k: band_p.get(k, 0) for k in BANDS},
             "conversions": dict(Counter(c for r in recs for c in r["conversions"])), "shadow_outcomes": dict(Counter(r["shadow"] for r in recs)),
             "live_rows_uncapped": {"ready": counts["ready"], "watchlist": counts["watchlist"]}, "display_cap_MAX_ROWS": SR.MAX_ROWS, "shadow_rows_uncapped": len(restored) + len(q_conv) + len(pre),
