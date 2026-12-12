@@ -13,9 +13,9 @@ Last updated: 12 Dec 2026, ~21:00 IST (push of Item 9b, D1-live and confluence w
 | Item | Value |
 |---|---|
 | Engine repo | `kumarvivek3006/mynsepulse-swing-engine`, branch `main`. Railway deploys on push to main. |
-| Live code commit | after the 12 Dec evening push: the head of `main` (see section 10 for the commit and deploy id). Before it: f44bfde (code identical to adab329). |
-| Live deploy id | **3ba951dc-ed9b-4e84-b005-3bec70418362** (commit f44bfde, doc-only redeploy of identical code), SUCCESS, created 12 Dec 13:12 UTC (18:42 IST), checked healthy 19:15 IST (scheduler jobs running, no Traceback). Previous: 3bfd70f8-c327-48d6-99b8-f4b65566b6d0 (commit adab329, the code that is running). The owner's earlier note "3bfd81b4" was a typo; the right id is 3bfd70f8. Rollback target if 3ba951dc turns unhealthy: 3bfd70f8. |
-| Handover-only push | f44bfde. Doc-only commits redeploy the scanner with identical code (3ba951dc). |
+| Live code commit | **346c068** (Item 9b, D1-live, confluence wiring, rulings of 12 Dec 19:40 IST). Before it: f44bfde (code identical to adab329). |
+| Live deploy id | **e9363ada-514a-4d4f-93f0-7c706827969a** (commit 346c068), SUCCESS, created 12 Dec 14:20 UTC (19:50 IST), checked healthy 20:05 IST: start-up line `SURGE|SWITCHES|{"confluence_weight":0.0,"d1_live":{"notact":false,"rsi":false,"stage":false,"tier":false},"d1_master":"off","d1_warn_legs":["rsi","extension"],"max_rows":100,"phase1":"on","trades":"shadow"}`, surge_trades job scheduled, start-up report ran (ready_rows 11, watchlist_rows 36, not_actionable_rows 171, same as before), `DQ|LIVE`, `SURGE|LEVELS` rows 47, no Traceback, no `SURGE|D1LIVE` line, `DQ|EXTEND|ERROR no valid Upstox token` (expected). Previous: 3ba951dc-ed9b-4e84-b005-3bec70418362 (f44bfde, now REMOVED), 3bfd70f8-c327-48d6-99b8-f4b65566b6d0 (adab329). Rollback target if e9363ada turns unhealthy: Railway roll-back to 3ba951dc (code of adab329; note it ignores the new variables). |
+| Handover note | This deploy id was recorded AFTER the push (a push cannot contain its own deploy id) in a local commit; it reaches `main` with the next push, which the owner has frozen until Tuesday 15 Dec's D1 decision. Until then `main`'s copy of this file shows the pre-deploy text; this local copy and the Tuesday report carry the id. |
 | Lovable UI | Project `15df21fb-9be6-4265-b72b-952d27b4a878` (repo `kumarvivek3006/nse-spark`). Commit **96b41c4f** published via `deploy_project` (deployment af477367-3cf5-5c51-93a0-38149e3c70c0, owner's go 12 Dec ~18:37 IST). Completion not independently confirmed: the published site needs a sign-in, and `get_project` reports `is_published: true` with latest commit 96b41c4f. |
 | Phase 1 master | `SURGE_V3_PHASE1=on` (since 12 Dec 17:43 IST push of 2c5b677, deployment 76195c41; owner's order of 17:35 IST) |
 | Set explicitly on the scanner | `SURGE_V3_PHASE1=on`, `DQ_EXTEND_HISTORY=on`, `BACKFILL_YEARS=8`, `SURGE_P0_PERSIST=off`, and (12 Dec evening, owner order) `SURGE_V3_TRADES=shadow`, `SURGE_P0_D1_LIVE=off`, `CONFLUENCE_WEIGHT=0.0`, `SURGE_P0_D1_WARN_LEGS=rsi,extension`. Everything else unset = code default (section 5). The effective states are logged at start-up in one line, `SURGE|SWITCHES|{...}` (how a deploy is verified without reading the variable list). |
@@ -309,7 +309,8 @@ Engine (Railway service `64e9c2e6-a6a7-4762-81ef-548a2e2a6fc8`, environment `0e2
 
 | When (IST) | Deploy id | Commit | Purpose | State |
 |---|---|---|---|---|
-| 12 Dec 18:42 | 3ba951dc-ed9b-4e84-b005-3bec70418362 | f44bfde | handover file only (identical code) | SUCCESS, live; healthy at 19:15 IST |
+| 12 Dec 19:50 | e9363ada-514a-4d4f-93f0-7c706827969a | 346c068 | Item 9b (shadow), D1-live (off), confluence field (weight 0.0), rulings R-39 to R-48; variables `SURGE_V3_TRADES=shadow`, `SURGE_P0_D1_LIVE=off`, `CONFLUENCE_WEIGHT=0.0`, `SURGE_P0_D1_WARN_LEGS=rsi,extension` set first with deploys skipped | SUCCESS, live; healthy at 20:05 IST |
+| 12 Dec 18:42 | 3ba951dc-ed9b-4e84-b005-3bec70418362 | f44bfde | handover file only (identical code) | REMOVED (superseded by e9363ada) |
 | 12 Dec 18:20 | 3bfd70f8-c327-48d6-99b8-f4b65566b6d0 | adab329 | LATE original levels, Item 9a | removed (superseded by 3ba951dc); rollback target |
 | 12 Dec 17:46 | 76195c41 | 2c5b677 | live data flags, history extension; Phase 1 `on` | removed (superseded) |
 | 12 Dec 17:43 | a1e8d22a | 2c5b677 | same code with the switch still off | removed |
