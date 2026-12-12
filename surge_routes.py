@@ -4,6 +4,8 @@ affect the live service. Read-only apart from starting the report job; publishes
 
   GET  /jobs/surge-report   latest stored report (engine_settings key surge_report), or {"report": null} before the first run
   GET  /jobs/surge-live     last price / day change for the report's symbols (read-only, one batched Upstox call, 20 s cache)
+  GET  /jobs/surge-trades   Item 9b: open and recently closed trades with events (SURGE_V3_TRADES; {"mode": "off"} when off)
+  POST /jobs/surge-trades/mark   "I took this" {symbol, horizon, fill_price?}; POST /jobs/surge-trades/close {id, exit_price?} (your own trades only)
   POST /jobs/surge-scan     start a report run now (background process, returns at once); 409 when a validation run is in progress
 """
 from __future__ import annotations
@@ -102,6 +104,60 @@ def register(app, require_internal_key, store=None):
             from upstox_client import UpstoxClient
             return UpstoxClient(store=store).quotes(keys)
         return SL.build(rep, rows, fetch)
+
+    @app.get("/jobs/surge-trades")
+    def surge_trades_read(request: Request):
+        """Item 9b: open and recently closed trades with their event log and trail-history line; origin auto = "algorithmic", user = "your trade". {"mode": "off"} with the switch off."""
+        require_internal_key(request)
+        import surge_trades as TR
+        if TR.mode() == "off":
+            return {"mode": "off", "trades": []}
+        from ingest import connect
+        conn = connect()
+        try:
+            return TR.read_trades(conn)
+        finally:
+            conn.close()
+
+    @app.post("/jobs/surge-trades/mark")
+    async def surge_trades_mark(request: Request):
+        """"I took this": body {symbol, horizon, fill_price?}. Opens the USER trade at the card's original levels (entry = the fill when given). 409 with a reason when refused."""
+        require_internal_key(request)
+        import surge_trades as TR
+        try:
+            body = await request.json()
+        except Exception:                                         # noqa: BLE001
+            raise HTTPException(400, "body must be JSON {symbol, horizon, fill_price?}")
+        sym, hn = str((body or {}).get("symbol") or "").strip().upper(), str((body or {}).get("horizon") or "").strip().lower()
+        if not sym or hn not in ("near", "medium", "long"):
+            raise HTTPException(400, "symbol and horizon (near|medium|long) are required")
+        from ingest import connect
+        conn = connect()
+        try:
+            return TR.mark(conn, sym, hn, (body or {}).get("fill_price"))
+        except TR.MarkError as exc:
+            raise HTTPException(409, {"code": exc.code, "message": str(exc)})
+        finally:
+            conn.close()
+
+    @app.post("/jobs/surge-trades/close")
+    async def surge_trades_close(request: Request):
+        """The trader's own exit of a USER trade: body {id, exit_price?}. Algorithmic trades cannot be closed by hand."""
+        require_internal_key(request)
+        import surge_trades as TR
+        try:
+            body = await request.json()
+            tid = int((body or {}).get("id"))
+        except Exception:                                         # noqa: BLE001
+            raise HTTPException(400, "body must be JSON {id, exit_price?}")
+        from ingest import connect
+        conn = connect()
+        try:
+            return TR.user_close(conn, tid, (body or {}).get("exit_price"))
+        except TR.MarkError as exc:
+            raise HTTPException(409, {"code": exc.code, "message": str(exc)})
+        finally:
+            conn.close()
 
     @app.post("/jobs/surge-scan")
     def surge_scan(request: Request):

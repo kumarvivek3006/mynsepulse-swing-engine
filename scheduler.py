@@ -316,6 +316,18 @@ def _surge_trigger_job() -> dict:
         conn.close()
 
 
+def _surge_trades_job() -> dict:
+    """Item 9b, Mon-Fri 19:40 IST (after the 19:30 report): move every open Surge trade's stop by the R-ladder over the day's new bar. Database only, no Upstox token. Writes surge_trades and surge_trade_events."""
+    from ingest import connect
+    import surge_trades as TR
+
+    conn = connect()
+    try:
+        return TR.update_all(conn)
+    finally:
+        conn.close()
+
+
 def _sync_universe_job() -> dict:
     """
     Monthly refresh of the Nifty 500 universe, first Saturday 06:00 IST.
@@ -714,6 +726,20 @@ def start() -> BackgroundScheduler | None:
         surge_shadow_store.schedule(_scheduler, _guarded, IST)
     except Exception:                                 # noqa: BLE001
         log.exception("surge_shadow_rows not scheduled (live scheduler unaffected)")
+
+    try:                                              # Item 9b: the daily ladder over the open Surge trades (SURGE_V3_TRADES != off), after the 19:30 report; isolated like the others
+        import surge_trades
+        if surge_trades.mode() != "off":
+            _scheduler.add_job(
+                _guarded, CronTrigger(day_of_week="mon-fri", hour="19", minute="40", timezone=IST),
+                args=["surge_trades", _surge_trades_job], id="surge_trades", replace_existing=True,
+                misfire_grace_time=3600, coalesce=True, max_instances=1,
+            )
+            log.info("Scheduled surge_trades Mon-Fri 19:40 IST (SURGE_V3_TRADES=%s)", surge_trades.mode())
+        else:
+            log.info("surge_trades not scheduled (SURGE_V3_TRADES=off)")
+    except Exception:                                 # noqa: BLE001
+        log.exception("surge_trades not scheduled (live scheduler unaffected)")
 
     try:                                              # Surge intraday trigger monitor; isolated: a failure here must never stop the live scheduler
         import surge_triggers

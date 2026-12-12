@@ -4,7 +4,7 @@ One file, always the current state. Created 12 Dec 2026 (owner's order of 18:37 
 
 **Update discipline (owner's rule, binding):** every push updates the relevant section in the same commit: change log, component status, switch inventory, decisions log. No code change without a handover update. If a change is not documented here, it did not happen. Entries are appended, never rewritten; a wrong entry is corrected by a new dated entry that names it.
 
-Last updated: 12 Dec 2026, ~18:45 IST, for the commit that introduced this file (doc only; code identical to adab329).
+Last updated: 12 Dec 2026, ~19:25 IST (Item 9b built locally, not pushed)
 
 ---
 
@@ -25,7 +25,8 @@ Last updated: 12 Dec 2026, ~18:45 IST, for the commit that introduced this file 
 | Data window | `ohlcv_daily`: 406,119 rows, 2023-08-29 to 2026-12-11, 816 sessions, 533 symbols. 8-year extension pending (needs an Upstox token; section 8). |
 | What is running | Scheduler: scan jobs, 19:00 data quality, **19:20 adjustment check**, **19:30 surge report**, **15-minute surge trigger monitor 09:00-15:45 Mon-Fri**, **history extension (once at start, then Mon-Fri 20:00 IST until complete)**, weekly universe and holiday syncs. Shadow row store NOT running (`SURGE_P0_PERSIST=off`). |
 | First real evidence for Phase 1 `on` | A surge report ran on real data in on-mode at 12 Dec 18:57 IST (start-up run of deploy 3ba951dc): `layers_active` 13, `DQ|LIVE|on quarantined=CONCORDBIO,HEGAM,TECHM,VEDL phantom_rows=17063`, `SURGE|LEVELS|` rows 47, locked_from_fire 7, reconstructed 4, pre_entry 36, written 47, no ERROR. Stored LATE rows show original entries (NYKAA entry 374.75 vs last close 376.5, source intraday_fire; ETERNAL 402.35 = 9 Dec close, late_original; PRIVISCL 3,856.80 vs 3,883.30). Not a trading-day test: the trigger monitor under L12 has not yet run in market hours (Mon 14 Dec from 09:15). |
-| Pending owner approvals | RLS on `swing.surge_state` (after Monday's clean report), D1-live diff, confluence weight, 9b live behaviour. |
+| Local, not pushed | Branch `wip/phase1-v3`, commits after f44bfde: handover corrections (d58a702) and **Item 9b** (this commit): `surge_trades.py`, hooks in `surge_triggers.py` / `scheduler.py` / `surge_routes.py`, `test_surge_trades.py`. `SURGE_V3_TRADES` defaults OFF and does not follow the master, so a push changes nothing live until the owner sets it. |
+| Pending owner approvals | RLS on `swing.surge_state` (after Monday's clean report), D1-live diff, confluence weight, **9b: the push and the `SURGE_V3_TRADES` switch (shadow first)**, three 9b readings (section 13, R-39 to R-41). |
 | Held / scheduled | Mon 14 Dec 10:00 monitor check (auto-off of Phase 1 if it blocks all signals), 20:20 report and extension check, Tue 15 Dec 08:00 day-1 report. Week 1 and Week 2 scheduled prompts and Gate 1/2/3 are held. |
 
 ---
@@ -120,9 +121,11 @@ Counts are the last full regression, at adab329 (12 Dec), on a throwaway UTF-8 P
 | Shadow row store | BUILT, switched off | `surge_shadow_store.py` | 22 |
 | Position engine harness | BUILT, separate | `e2_manage.py`, `e2_swingcheck.py` | exits 33, swingcheck 30 |
 | Other DB suites | BUILT | `test_step1.py`, components, candidates, publish_log, backfill_log, swing_shadow, verification | 132, 11, 7, 5, 3, 12, 32 |
-| ACTIVE state, trail tracking, trade event log (Item 9b) | **NOT BUILT** | n/a | n/a |
-| Auto-tracked and user-marked trades | **NOT BUILT** | n/a | n/a |
-| Volume target extension (3R to 5R, etc.) | **NOT BUILT** (only a sentence in the ladder text) | n/a | n/a |
+| ACTIVE state, trail tracking, trade event log (Item 9b) | **BUILT locally 12 Dec, not pushed, switch off by default** | `surge_trades.py` (tables `surge_trades`, `surge_trade_events`; job `surge_trades` Mon-Fri 19:40 IST; routes `/jobs/surge-trades*`) | trades 73 |
+| Auto-tracked ("algorithmic") and user-marked ("your trade") trades | **BUILT locally**, same module; auto = every fire that carries valid levels, user = `POST /jobs/surge-trades/mark` | `surge_trades.register_fire`, `mark`, `user_close` | in trades 73 |
+| Volume target extension (3R to 5R, etc.) | **BUILT locally**, `TARGET_EXTENSION` off by default | `surge_trades.advance` | in trades 73 |
+| UI for trades (MY BOOK, badges, trail-history line) | **NOT BUILT** (Lovable; design doc revision pending the owner's word on credits) | n/a | n/a |
+| ACTIVE as a state of `surge_state` | **NOT BUILT** (lifecycle state machine is Phase 4): ACTIVE lives in `surge_trades.state` | n/a | n/a |
 | D1-live conversions in the live path | **NOT BUILT** | n/a | n/a |
 | Confluence wiring into conviction | **NOT BUILT** (`CONFLUENCE_WEIGHT` does not exist yet) | n/a | n/a |
 | D3 portfolio layer | **NOT BUILT** (determination drafted, undecided) | n/a | n/a |
@@ -148,6 +151,7 @@ Values: `off | shadow | on`. An unset sub-switch follows the master; an invalid 
 | `SURGE_V3_L12` | Layer 12 completion (validity windows, enforced volume 1.5x / Event 5x, no fire without levels) | on (follows master) | master | old trigger behaviour |
 | `SURGE_V3_L11` | Layer 11 scoring | on (follows) | master | not scored |
 | `SURGE_V3_L10` | Layer 10 scoring | on (follows) | master | not scored |
+| `SURGE_V3_TRADES` | Item 9b: `off` nothing (no table, no write, no job); `shadow` algorithmic trades opened and moved daily, trades route serves them, "I took this" refused; `on` shadow plus user marks | **off (not pushed; unset)** | **off. Does NOT follow the master** (owner to confirm) | no table created, no job scheduled, route returns `{"mode":"off"}` |
 | `SURGE_V3_TAXONOMY` | setup tags and variant stops/targets (advisory) | on (follows) | master | no tags |
 | `SURGE_V3_CONFLUENCE` | `v3_confluence` field | on (follows) | master | no field |
 | `SURGE_V3_WEIGHTING` | shadow conviction with non-discriminating layers at weight 0 (log only, under shadow AND on) | on = shadow behaviour | master | none |
@@ -198,9 +202,11 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | D2 Regime ramp lo / hi / alt | 25 / 75 / 60 | owner 11 Dec 21:57 | pick after evidence |
 | D2 RS override / jump flag / stale bars | 80 (full override to 1.0) / 20% / 4 bars | owner | false-positive rate of the 20% flag |
 | Range-band sizes 0-30 / 30-70 / 70-90 / 90-98 / 98-100 | 1.0 / 1.0 / 0.75 / 0.5 / 0.25 | baseline | keep both `size_v2` and `size_v2_range` logged |
-| Trail ladder rung variants (planned, Item 9b) | `TRAIL_3R="swing_or_20ema"` ("20ema" alt); `TRAIL_10R="5ema"` ("8ema" alt); `TRAIL_20R="30wma"` ("lock15_8ema" alt) | owner 12 Dec 18:08 (7 Dec spec); variant logged on every trade | compare variants on forward trades |
-| `TARGET_EXTENSION` (planned) | off | owner 12 Dec 18:08 | volume extension 3R to 5R, 5R to 8R, 8R to 15R |
-| Coded ladder today (text only) | +2R: breakeven + 0.5R; +3R 20EMA; +5R 10EMA; +10R 8EMA; +20R lock +15R, 8EMA | differs from the 7 Dec spec on three rungs (3R swing low/20EMA, 10R 5EMA, 20R 30-week MA) | replaced by the constructor args in 9b |
+| Trail ladder rung variants (Item 9b, `surge_trades.TradeLadder` constructor args; env `SURGE_TRAIL_3R` / `SURGE_TRAIL_10R` / `SURGE_TRAIL_20R`) | `TRAIL_3R="swing_or_20ema"` ("20ema" alt); `TRAIL_10R="5ema"` ("8ema" alt); `TRAIL_20R="30wma"` ("lock15_8ema" alt). An unknown value raises; the variant is stored on every trade and every event | owner 12 Dec 18:08 / 19:11 (7 Dec spec) | Phase 2: swing_or_20ema vs 20ema, 5ema vs 8ema, 30wma vs lock15_8ema |
+| `TARGET_EXTENSION` (`SURGE_TARGET_EXTENSION`) | off | owner 12 Dec 18:08 | with a bar volume of at least 1.5x the prior 20-day average (my reading, constant `EXT_VOLUME_RATIO`), +3R extends the working target to +5R, +5R to +8R, +8R to +15R, one step per bar; Phase 2 target-extension backtest |
+| Rungs and reading (Item 9b) | +2R stop to entry + 0.5R; +3R TRAIL_3R; +5R 10-day EMA; +10R TRAIL_10R; +20R TRAIL_20R. A rung is reached when a bar's HIGH touches it; the stop only ratchets up and applies from the NEXT bar; a gap open below the stop exits at the open | owner spec + my readings (R-39 to R-41) | Phase 2 |
+| Trade time stop (Item 9b) | at the horizon's session count (the fire's levels, else 40 / 130 / 250) a trade that has not reached +2R and closes below +1R exits at that close | the coded ladder text (6 Dec) | Phase 2 |
+| Coded ladder text in Layer 13 (`surge_layer13.LADDER`) | +2R: breakeven + 0.5R; +3R 20EMA; +5R 10EMA; +10R 8EMA; +20R lock +15R, 8EMA | UNCHANGED: still the text on cards. It differs from the 9b ladder on three rungs; reconciling the card text with `TradeLadder` is a UI/report follow-up (needs the owner's word) | n/a |
 | D3 caps (not built) | heat 6R, sector 2R, cluster 1R (corr > 0.7, 60 sessions), ADV 2% | owner 12 Dec 02:02; 4 open decisions | with D3 |
 | Slippage / costs (harness) | STT 0.1% each side, exchange 0.00345%, stamp 0.015% buy, DP Rs 15.34 per sell, GST 18%, slippage 0.10% per side (0.20% lowest liquidity) | proposal, provisional until D4 | n/a |
 
@@ -226,6 +232,9 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 
 **Evidence limits that apply to every result:** survivorship (today's Nifty-500 membership applied backward), fundamentals under 8 quarters on every setup (Quality_conf is a near-constant 0.5), no 2022 bear regime until history extends, earnings calendar empty, delivery volume vs OHLCV volume mismatch in 2023-24 (84% / 88% within 2%, 94% in 2025, 99% in 2026), gross numbers before costs.
 
+
+**Trades contract (Item 9b; tables exist only when `SURGE_V3_TRADES` is not off).** `surge_trades` (one row per trade; unique per `signal_key` = `SYMBOL|horizon|report_date` and `origin`): `origin` `auto` (badge "algorithmic") or `user` (badge "your trade"); `state` ACTIVE or CLOSED; `entry_date`, `entry_price`, `fill_given`, `initial_stop`, `initial_t1`, `initial_t2`, `r_unit` (= entry - initial stop), `current_stop`, `current_t1`, `current_t2` (the working target, extended only with `TARGET_EXTENSION`), `rung` 0-5, `trail_ref`, `ext_level`, `t1_hit`, `t2_hit`, `sessions`, `time_stop_sessions`, `last_bar_date`, `ref_close` (the entry day's adjusted close, the split check), `last_close`, `r_now`, `mfe_r`, `mae_r`, `variant` (jsonb: the four ladder settings), exit fields (`exit_date`, `exit_price`, `exit_reason` stop / breakeven_stop / trail_stop / time_stop / manual, `closed_r`), `flagged` (a frozen trade). `surge_trade_events` (unique per trade, date, kind, rung): kinds `opened`, `t1_hit`, `t2_hit`, `rung_hit`, `stop_trailed` (from_stop, to_stop, note), `target_extended`, `stopped`, `time_stop`, `data_flag`, `manual_close`. Routes (internal key): `GET /jobs/surge-trades` (`{mode, trades[]}` each with `badge`, `events`, `trail_history` such as "SL trailed 2,891 -> 2,948 on 12 Dec (+2R hit)"), `POST /jobs/surge-trades/mark` `{symbol, horizon, fill_price?}`, `POST /jobs/surge-trades/close` `{id, exit_price?}` (user trades only). Logs: `SURGE|TRADES|OPENED`, `|EVENT`, `|SUMMARY`, `|DATA_FLAG`, `|ERROR`. Fire days are not processed (the order of the entry and the low is unknowable): the first bar is the next session. Adjusted-price change of the reference close (split, bonus) or a data-quality quarantine window over the new bars FREEZES a trade (`flagged`) instead of guessing.
+
 ---
 
 ## 8. Known issues, open items, deferred work
@@ -244,7 +253,7 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | 10 | Event edge fragile: n = 43, CI lower bound +0.01R, gross; Trend no demonstrated edge (not proven negative); Core n = 15 (cannot be judged). | Context | Phase 2 |
 | 11 | 11 symbols left the 7 Dec watchlists with no logged reason (AFFLE, BANKBARODA, KOTAKBANK, RBLBANK, LICHSGFIN, VIJAYA, PNB, LALPATHLAB, MEDANTA, JSWSTEEL, INOXINDIA). D5's per-symbol exit log would prevent recurrence. | Low | D5 |
 | 12 | Gap or breakout to new highs has no structural resistance; literal T1 floor makes it not actionable. Real data decides (variant 3 / 4). | Medium | Phase 2 |
-| 13 | Trail ladder is text only; coded rungs differ from the 7 Dec spec; no ACTIVE state; no trail tracking. | High (product gap) | Item 9b |
+| 13 | Trail ladder is text on the cards; coded card text differs from the 7 Dec spec on three rungs. 9b adds the real ladder (trades, events) but is NOT pushed, and the cards do not show trades yet. | High (product gap) | push 9b (owner), then the UI work |
 | 14 | D1-live conversions (below_tier_cut, not_actionable, failed_stage as modifiers, RSI to warning) not in the live path. Report the diff before any live switch. | Medium | Phase 2 |
 | 15 | Confluence not wired into conviction. | Low | after 9b |
 | 16 | Archive tag `archive/11dec-measurement-2f9e48f` exists locally only (GitHub tag push HTTP 403, token permission). | Low | fix token |
@@ -253,6 +262,9 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | 19 | Position-signal card unification with surge cards. | Low | Phase 3 backlog (owner 12 Dec) |
 | 20 | Delivered Lovable site could not be checked signed in; the only evidence of the 96b41c4f publish is `is_published` and the latest commit. | Low | check on first sign-in |
 | 21 | The 7 Dec and 11 Dec handover documents are superseded historical artifacts, not needed (owner 12 Dec 19:11); see R-35. If supplied later they go in the project store as reference-only. | Closed | n/a |
+| 24 | 9b: fire-day bars are not processed; partial exits are not modelled (closed_r is the whole position's R); a user trade marked after a LATE breakout without a fill price assumes the card's original entry, which overstates R if price has run (the UI must ask for the fill). | Medium | UI + Phase 2 |
+| 25 | 9b: the 20R rung with `30wma` cannot loosen a stop the 5-day EMA already raised (the stop only ratchets up). If the owner means the trail to switch to the wider 30wma at +20R, that is a different rule. | Medium | owner ruling (R-40) |
+| 26 | 9b: a split or bonus after the entry freezes the trade (flagged) rather than rescaling it. Automatic rescaling needs the corporate-action ratio and is Phase 3 data work. | Low | Phase 3 |
 | 23 | HEG has no OHLCV bar since 2026-10-01 (768 bars); it is quarantined but absent from the live panel. Cause not investigated. | Low | Phase 3 |
 | 22 | The scheduled prompts for Mon 10:00, Mon 20:20 and Tue 08:00 cite deployment 76195c41 / commit 2c5b677 (stale; live is adab329 / 3bfd70f8). Tuesday report must carry the corrections. | Low | Tue 15 Dec |
 
@@ -262,7 +274,8 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 
 Seeded from: `claude/three_desks_weighted_study_results_11dec.md`, `d1_hard_zero_determination_11dec.md`, `d2_sizing_v2_determination_11dec.md`, `signal_quality_diagnosis_plan_12dec.md`, `item8_build_complete_report_12dec_1900.md`, `late_rebase_fix_and_item9a_12dec_1900.md`, `ui_edits_built_unpublished_12dec_1930.md`, plus the Phase 1, D3, revert and owner-priors docs.
 
-- 2026-12-12 (local, ships with the next push): handover corrections per the owner's 19:11 IST message: phase roadmap remapped (section 14), superseded-documents decision R-35, deploy health of 3ba951dc recorded, data_flags kinds corrected.
+- 2026-12-12 (local, ships with the next push) Item 9b: `surge_trades.py` (ACTIVE trades, algorithmic and user, the R-ladder with `TradeLadder(TRAIL_3R, TRAIL_10R, TRAIL_20R, TARGET_EXTENSION)`, event log, daily job 19:40 IST, routes); hooks: one call in `surge_triggers.poll` after `record_fire`, one scheduler job (only when the switch is not off), three routes in `surge_routes.py`; `SURGE_V3_TRADES` default off, not following the master. Tests: `test_surge_trades.py` 73; regression suites unchanged (triggers 101, levels 31, v3_whole 45, report 73, l12 61, trigger_types 89, live 14, v3_cmp 17, shadow_store 22, arming 26); golden hash unchanged.
+- 2026-12-12 (local, d58a702) handover corrections per the owner's 19:11 IST message: phase roadmap remapped (section 14), superseded-documents decision R-35, deploy health of 3ba951dc recorded, data_flags kinds corrected.
 - 2026-12-12 f44bfde: add PROJECT_HANDOVER.md; no code change. Redeployed as 3ba951dc.
 - 2026-12-12 UI 96b41c4f (nse-spark): empty READY status, price line with staleness and fallback, ORIGINAL BREAKOUT badge, new row fields parsed; published 12 Dec after the owner's go.
 - 2026-12-12 adab329: LATE rows keep original breakout levels; `surge_levels.py`; Item 9a levels history; `SURGE_V3_LEVELS`. Deployment 3bfd70f8.
@@ -389,6 +402,9 @@ Each entry: date, source, ruling. Append only.
 - R-35 The 7 Dec and 11 Dec handover documents are superseded historical artifacts with known inaccuracies (the 11 Dec one stated "14-layer funnel deprecated, 0-100 score permanently removed" and "layers 10-12 built", both wrong per the D1 audit and the layer-count reconciliation). Referenced for provenance only; not authoritative. This PROJECT_HANDOVER.md supersedes them. If the owner provides them later, add them to the project store as reference-only and do not restore their claims.
 - R-36 The phase roadmap in section 14 is the owner's mapping (replaces my first mapping).
 - R-37 Pushes allowed until further notice: Phase 1 completion items (D1-live, confluence) and Item 9b when built, each with its handover update in the same commit. Live remains Phase 1 on. No live switch on D1-live or confluence without the owner's approval.
+- R-39 (9b reading, owner to confirm) `swing_or_20ema` = the HIGHER (tighter) of the latest confirmed swing low (3 bars each side, last 30 sessions, below the close) and the 20-day EMA. The alternative reading (the lower of the two) is a one-line change; both are Phase 2 backtest variants.
+- R-40 (9b reading, owner to confirm) The stop only ratchets up, so `30wma` at +20R binds only once the 150-session average passes the stop already set; it does not loosen the trail. 30wma is the 150-session simple average of daily closes (30 weeks of 5 sessions), not a resampled weekly series.
+- R-41 (9b reading, owner to confirm) `SURGE_V3_TRADES` defaults off and does not follow the master, so pushing 9b changes nothing live; shadow is the first step (algorithmic trades only), on adds user marks. `TARGET_EXTENSION` volume confirmation is 1.5x the prior 20-day average volume. A user-close route was added beyond the order (a marked trade would otherwise trail forever).
 - R-38 Deploy health: 3ba951dc must be confirmed healthy before Mon 09:15 IST (done 19:15 IST 12 Dec); if unhealthy roll back to 3bfd70f8 and report at once.
 
 **Signal-quality diagnosis (plan, awaiting approval items)**
@@ -406,6 +422,6 @@ Each entry: date, source, ruling. Append only.
 
 **Phase 3: Data foundation.** PIT fundamentals 8+ quarters, events calendar, 15-minute bars, survivorship-free universe, smart money beyond delivery %, backfill 2018-2023 via `extend_history`. **Status: partial.** Done: holidays, quarantine, phantom dates, adjustment check, RLS plan. Pending: backfill and PIT fundamentals.
 
-**Phase 4: Execution, tracking and operations.** Item 9b dynamic level engine, D4 execution fixes (slippage cap, price-jump quarantine), lifecycle state machine, audit log, kill switch, broker reconciliation, versioning. **Status: in progress.** Item 9a done, 9b next.
+**Phase 4: Execution, tracking and operations.** Item 9b dynamic level engine, D4 execution fixes (slippage cap, price-jump quarantine), lifecycle state machine, audit log, kill switch, broker reconciliation, versioning. **Status: in progress.** Item 9a live; Item 9b built locally 12 Dec (not pushed); D4, lifecycle state machine, audit log, kill switch, reconciliation and versioning not built.
 
 **Phase 5: Risk management.** Sizing v2 (D2), portfolio caps (D3). **Status: deferred.** Manual sizing continues.

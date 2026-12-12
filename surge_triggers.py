@@ -522,6 +522,8 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
             if ok and getattr(store, "conn", None) is not None:                         # Item 9a: the locked history row (SURGE_V3_LEVELS shadow / on); add-only, never raises
                 import surge_levels as LV
                 LV.record_fire(store.conn, rec)
+                import surge_trades as TR                                               # Item 9b: the algorithmic shadow trade (SURGE_V3_TRADES, default off); add-only, never raises
+                TR.register_fire(store.conn, rec)
             fired.append({"symbol": sym, "horizon": hn, "kind": rec["trigger_kind"], "leg": d["leg"], "trigger_price": d["price"], "ltp": px, "entry": d["entry"], "late": d["late"], "at_open": d["at_open"],
                           "promoted": ok, "note": note, "volume_ratio": vr})
         if note:
