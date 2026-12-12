@@ -651,6 +651,12 @@ def run(conn=None, trigger: str = "manual") -> dict:
                 conn.rollback()
                 return False
         out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m), is_holiday=is_holiday))
+        try:                                                                           # 79e24f4 comparator: only when Phase 1 is `on`; logs what 79e24f4 would have surfaced, never touches `out`
+            import surge_v3_cmp as CMP
+            if CMP.active():
+                CMP.compare_report(ctx, out, prog=lambda m: log.info("%scmp progress %s", LOG_PREFIX, m), is_holiday=is_holiday)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("79e24f4 comparator failed (the report is unaffected)")
         last = ctx.day(len(ctx.panels.cal) - 1)
         out["stale"] = (datetime.now(timezone.utc).date() - last).days > STALE_DAYS
         out["state"] = "done"

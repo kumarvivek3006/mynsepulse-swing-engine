@@ -502,6 +502,13 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
         v3 = _l12_gate(it, d, pack, note, b, j, vols.get(sym), now, as_of, l12_mode)
         if v3 is not None and not v3["triggered"]:                                      # Layer 12 `on`: NOT TRIGGERED, nothing is written, the next poll asks again
             l12_blocked.append({"symbol": sym, "horizon": hn, "leg": d["leg"], "reasons": v3["reasons"]})
+            try:                                                                        # comparator: the READY row 79e24f4 would have written for this fire
+                import surge_v3_cmp as CMP
+                lv_ = (pack or {}).get("lv") or {}
+                CMP.trigger_blocked([l12_blocked[-1]], {(sym, hn): {"entry_price": d["entry"], "trigger_price": d["price"], "stop_price": lv_.get("stop_price") if pack else None,
+                                                                     "t1_price": lv_.get("t1_price") if pack else None, "t2_price": lv_.get("t2_price") if pack else None, "note": note}})
+            except Exception:                                                           # noqa: BLE001
+                log.exception("comparator (trigger) failed")
             problems.append(f"{sym}/{hn}: NOT TRIGGERED ({', '.join(v3['reasons'])})")
             continue
         ok = pack is not None and note is None

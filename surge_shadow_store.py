@@ -24,7 +24,7 @@ TABLE = "surge_shadow_rows"
 ENV = "SURGE_P0_PERSIST"
 RETENTION_DAYS = int(os.environ.get("SURGE_SHADOW_RETENTION_DAYS", "90"))
 MAX_BUFFER = int(os.environ.get("SURGE_SHADOW_MAX_BUFFER", "100000"))
-KINDS = ("SURGE|V3|", "SURGE|HARDZERO|", "SURGE|CONVERT|", "SURGE|SURFACED|", "SURGE|DISMISS|", "SURGE|P0|", "SURGE|SIZE|")
+KINDS = ("SURGE|CMP|", "SURGE|V3|", "SURGE|HARDZERO|", "SURGE|CONVERT|", "SURGE|SURFACED|", "SURGE|DISMISS|", "SURGE|P0|", "SURGE|SIZE|")
 RUN_ID = uuid.uuid4().hex[:12]
 
 DDL = (f"""create table if not exists {TABLE} (

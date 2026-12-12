@@ -298,6 +298,11 @@ def scan(conn, mode: str = "postclose", data=None, extra: dict | None = None) ->
     l12_event = _l12_event(picks_out, bars_cache, str(last.date()))
     if l12_event is not None:                                    # SURGE_V3_L12=on only: an Event pick without valid levels or the 5x gap volume is NOT PUBLISHED
         picks_out = [r for r in picks_out if r not in l12_event["blocked_rows"]]
+        try:                                                                      # comparator: the picks 79e24f4 would have published
+            import surge_v3_cmp as CMP
+            CMP.event_blocked(l12_event["blocked_rows"], l12_event["blocked_reasons"])
+        except Exception:                                                         # noqa: BLE001
+            log.exception("comparator (event) failed")
 
     lag = (pd.Timestamp.now(tz="Asia/Kolkata").normalize().tz_localize(None) - last.normalize()).days
     out = {"as_of": str(last.date()), "as_of_lag_days": int(lag), "generated_at": pd.Timestamp.now("UTC").isoformat(timespec="seconds"),
