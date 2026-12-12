@@ -7,7 +7,7 @@ PUBLISHED on the same rows, so the 20-session forward clock gives an honest head
            and SURGE|CMP|REPORTSUM|  one line per run. The `on` report JSON is not touched.
   TRIGGER  SURGE|CMP|TRIGGER|  a fire Layer 12 held back (volume not confirmed, validity window, fire without levels): the READY row 79e24f4 would have written, with its levels (null when they failed)
   EVENT    SURGE|CMP|EVENT|    an Event pick Layer 12 did not publish: the pick 79e24f4 would have published
-Lines are captured into surge_shadow_rows when SURGE_P0_PERSIST=on, so 20 sessions can be compared. Nothing here reads them back into the live path.
+Lines are kept by the shadow-row store when SURGE_P0_PERSIST=on, so 20 sessions can be compared. Nothing here reads them back into the live path.
 Switch: SURGE_V3_CMP = off | on (default: on exactly when some Phase 1 component is `on`; it is a no-op when the master is off or shadow, so off is 79e24f4 byte for byte).
 """
 from __future__ import annotations

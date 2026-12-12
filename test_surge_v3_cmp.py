@@ -91,7 +91,7 @@ on_rows = {hn: {r["symbol"] for r in on_out["horizons"][hn]["ready"] + on_out["h
 check("the REPORT line says exactly who 79e24f4 surfaced and Phase 1 does not (dropped) and the reverse (added)", all({d["symbol"] for d in x["dropped_by_phase1"]} == off_rows[x["h"]] - on_rows[x["h"]] and {d["symbol"] for d in x["added_by_phase1"]} == on_rows[x["h"]] - off_rows[x["h"]] and x["n_79e24f4"] == len(off_rows[x["h"]]) and x["n_phase1"] == len(on_rows[x["h"]]) for x in rep))
 check("no level moved between the two reports on any common row (Phase 1 adds fields, not levels)", all(not x["levels_moved"] for x in rep) and sm[0]["levels_moved"] == 0)
 check("the summary adds up the lines", sm[0]["dropped"] == sum(len(x["dropped_by_phase1"]) for x in rep) and sm[0]["added"] == sum(len(x["added_by_phase1"]) for x in rep) and sm[0]["modes"]["l12"] == "on")
-check("the comparator lines are shadow-store kinds (captured into surge_shadow_rows when persistence is on)", all(SS.parse(x) is not None for x in lines_cmp if x.startswith("SURGE|CMP|")), "")
+check("the comparator lines are shadow-store kinds (kept by the shadow-row store when persistence is on)", all(SS.parse(x) is not None for x in lines_cmp if x.startswith("SURGE|CMP|")), "")
 cap.lines.clear()
 again = R.compute(ctx)
 check("after the comparator the `on` report computes exactly as before (no state leaked from the off pass)", hsh(again) == h_on and [x for x in cap.lines if x.startswith(("SURGE|SURFACED|", "SURGE|DISMISS|", "SURGE|CONVERT|"))] == lines_plain)
