@@ -4,7 +4,7 @@ One file, always the current state. Created 12 Dec 2026 (owner's order of 18:37 
 
 **Update discipline (owner's rule, binding):** every push updates the relevant section in the same commit: change log, component status, switch inventory, decisions log. No code change without a handover update. If a change is not documented here, it did not happen. Entries are appended, never rewritten; a wrong entry is corrected by a new dated entry that names it.
 
-Last updated: 12 Dec 2026, ~19:30 IST (Item 9b and D1-live built locally, not pushed)
+Last updated: 12 Dec 2026, ~20:00 IST (Item 9b, D1-live and confluence wiring built locally, not pushed)
 
 ---
 
@@ -25,8 +25,8 @@ Last updated: 12 Dec 2026, ~19:30 IST (Item 9b and D1-live built locally, not pu
 | Data window | `ohlcv_daily`: 406,119 rows, 2023-08-29 to 2026-12-11, 816 sessions, 533 symbols. 8-year extension pending (needs an Upstox token; section 8). |
 | What is running | Scheduler: scan jobs, 19:00 data quality, **19:20 adjustment check**, **19:30 surge report**, **15-minute surge trigger monitor 09:00-15:45 Mon-Fri**, **history extension (once at start, then Mon-Fri 20:00 IST until complete)**, weekly universe and holiday syncs. Shadow row store NOT running (`SURGE_P0_PERSIST=off`). |
 | First real evidence for Phase 1 `on` | A surge report ran on real data in on-mode at 12 Dec 18:57 IST (start-up run of deploy 3ba951dc): `layers_active` 13, `DQ|LIVE|on quarantined=CONCORDBIO,HEGAM,TECHM,VEDL phantom_rows=17063`, `SURGE|LEVELS|` rows 47, locked_from_fire 7, reconstructed 4, pre_entry 36, written 47, no ERROR. Stored LATE rows show original entries (NYKAA entry 374.75 vs last close 376.5, source intraday_fire; ETERNAL 402.35 = 9 Dec close, late_original; PRIVISCL 3,856.80 vs 3,883.30). Not a trading-day test: the trigger monitor under L12 has not yet run in market hours (Mon 14 Dec from 09:15). |
-| Local, not pushed | Branch `wip/phase1-v3`, commits after f44bfde: handover corrections (d58a702) **Item 9b** (82cf9b3) and **D1-live** (this commit: `surge_d1_live.py`, edits in `surge_report.py`, `test_surge_d1_live.py`): `surge_trades.py`, hooks in `surge_triggers.py` / `scheduler.py` / `surge_routes.py`, `test_surge_trades.py`. `SURGE_V3_TRADES` and `SURGE_P0_D1_LIVE` default OFF and do not follow the master, so a push changes nothing live until the owner sets them (byte-identical report with every switch off, golden hash unchanged). |
-| Pending owner approvals | RLS on `swing.surge_state` (after Monday's clean report), **D1-live: the diff (report of 12 Dec) and any live switch**, six D1-live readings (R-42 to R-47), confluence weight, **9b: the push and the `SURGE_V3_TRADES` switch (shadow first)**, three 9b readings (section 13, R-39 to R-41). |
+| Local, not pushed | Branch `wip/phase1-v3`, commits after f44bfde: handover corrections (d58a702) **Item 9b** (82cf9b3) **D1-live** (f557ecf: `surge_d1_live.py`, edits in `surge_report.py`, `test_surge_d1_live.py`) and the **confluence wiring** (this commit: `surge_confluence.py`, `surge_v3_hooks.py`, `surge_v3_diff.py`, `test_surge_confluence_wiring.py`): `surge_trades.py`, hooks in `surge_triggers.py` / `scheduler.py` / `surge_routes.py`, `test_surge_trades.py`. `SURGE_V3_TRADES` and `SURGE_P0_D1_LIVE` default OFF and do not follow the master, so a push changes nothing live until the owner sets them (byte-identical report with every switch off, golden hash unchanged). |
+| Pending owner approvals | RLS on `swing.surge_state` (after Monday's clean report), **D1-live: the diff (report of 12 Dec) and any live switch**, six D1-live readings (R-42 to R-47), the `CONFLUENCE_WEIGHT` unit (R-48), confluence weight, **9b: the push and the `SURGE_V3_TRADES` switch (shadow first)**, three 9b readings (section 13, R-39 to R-41). |
 | Held / scheduled | Mon 14 Dec 10:00 monitor check (auto-off of Phase 1 if it blocks all signals), 20:20 report and extension check, Tue 15 Dec 08:00 day-1 report. Week 1 and Week 2 scheduled prompts and Gate 1/2/3 are held. |
 
 ---
@@ -109,7 +109,7 @@ Counts are the last full regression, at adab329 (12 Dec), on a throwaway UTF-8 P
 | Arming (8 criteria) | BUILT | `surge_arming.py` | arming 26, arming_study 32 |
 | Range band 11.6 | BUILT (sizing and trigger families) | `surge_range.py` | via exhaustion / trigger_types |
 | Setup taxonomy (tags with own stop/target variants) | BUILT; variants are beside Layer 13's, advisory | `surge_taxonomy.py` | 67 |
-| Confluence score | BUILT as additive `v3_confluence`; NOT wired into conviction | `surge_confluence.py` | 12 |
+| Confluence score | BUILT as additive `v3_confluence`; wired as the FIELD `confluence_adjusted` (conviction + `CONFLUENCE_WEIGHT` x (score - 0.5) x 2, default 0.0); tiers and sizes still use the unadjusted conviction | `surge_confluence.py`, `surge_v3_hooks.annotate` | confluence 21, confluence_wiring 8 |
 | Coverage v2 / weighting shadow | BUILT (shadow weighting logs only) | `surge_coverage.py` | 43 |
 | Validation harness (Surge rows, itemised costs) | BUILT, not used by the live path | `surge_harness.py`, `surge_v3_minibt.py` | harness 63, v3_whole 45 |
 | Shadow-vs-live comparator | BUILT, runs when a component is `on` | `surge_v3_cmp.py` | 17 |
@@ -127,7 +127,7 @@ Counts are the last full regression, at adab329 (12 Dec), on a throwaway UTF-8 P
 | UI for trades (MY BOOK, badges, trail-history line) | **NOT BUILT** (Lovable; design doc revision pending the owner's word on credits) | n/a | n/a |
 | ACTIVE as a state of `surge_state` | **NOT BUILT** (lifecycle state machine is Phase 4): ACTIVE lives in `surge_trades.state` | n/a | n/a |
 | D1-live conversions in the live path (below_tier_cut, not_actionable, Stage 1 near/medium, RSI leg to warning) | **BUILT locally 12 Dec, not pushed, all switches off by default**; no live switch without the owner (diff reported first) | `surge_d1_live.py`, `surge_report.compute` | d1_live 38 |
-| Confluence wiring into conviction | **NOT BUILT** (`CONFLUENCE_WEIGHT` does not exist yet) | n/a | n/a |
+| Confluence wiring (`confluence_adjusted` field) | **BUILT locally 12 Dec, not pushed**; `CONFLUENCE_WEIGHT` default 0.0 = no change; feeding it into the tiering is a Phase 2 determination (R-48) | `surge_confluence.weight/adjusted`, `surge_v3_hooks.annotate`, `surge_v3_diff.ADDITIVE_KEYS` | confluence_wiring 8 |
 | D3 portfolio layer | **NOT BUILT** (determination drafted, undecided) | n/a | n/a |
 | D4 execution fixes (slippage cap, limit buffer, stale cancel) | **NOT BUILT** (volume check and validity windows exist in L12) | n/a | n/a |
 | D5 lifecycle and audit table | **NOT BUILT** | n/a | n/a |
@@ -189,7 +189,7 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | L10 weights weekly / mtf / beta / obv | 40 / 30 / 15 / 0, beta window 126 | **HAND-SET** | information vs Layers 6 and 8; mean was 98 on surfaced rows (saturated on synthetic) |
 | L11 weights room / support / candle / poc | 35 / 25 / 20 / 20 | **HAND-SET** | per-detector mini-backtest |
 | Confluence thresholds agree / against / mtf / vol | 60 / 40 / 70,40 / 1.5 | **HAND-SET** | separation of E[R] by agree count |
-| `CONFLUENCE_WEIGHT` (planned) | n/a (0.0 when built) | owner 12 Dec 18:08 | 0.1 / 0.2 / 0.3 |
+| `CONFLUENCE_WEIGHT` | 0.0 (default, unset). In conviction POINTS (0-100 scale): the adjustment ranges over +/- weight; accepted 0 to 50, anything else is 0.0 with an ERROR. Unit to be confirmed (R-48) | owner 12 Dec 18:08 | Phase 2 tests the owner's 0.1 / 0.2 / 0.3 once the unit is settled |
 | `confluence_adjusted` (planned) | `conviction + W x (confluence - 0.5) x 2` | owner 12 Dec 18:08 | with the weight test |
 | Coverage std minimum | 5.0; regime exempt | owner 12 Dec 12:09 | literal rule (no exemption) |
 | `thin_coverage` multiplier | <0.4: 0.25; 0.4-0.6: 0.5; else 1.0 (shadow) | owner 12 Dec 12:09 | with D1 replay |
@@ -258,7 +258,7 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | 12 | Gap or breakout to new highs has no structural resistance; literal T1 floor makes it not actionable. Real data decides (variant 3 / 4). | Medium | Phase 2 |
 | 13 | Trail ladder is text on the cards; coded card text differs from the 7 Dec spec on three rungs. 9b adds the real ladder (trades, events) but is NOT pushed, and the cards do not show trades yet. | High (product gap) | push 9b (owner), then the UI work |
 | 14 | D1-live conversions are BUILT locally (12 Dec, `surge_d1_live.py`) but not pushed and not switched on; the owner approves the diff first. Live effect on the list size: see the D1-live diff report (project doc `claude/d1_live_diff_report_12dec_2030.md`). Open: UI tabs, trigger-monitor quote batch, stored report size. | Medium | owner approval |
-| 15 | Confluence not wired into conviction. | Low | after 9b |
+| 15 | Confluence is wired as a field only (`confluence_adjusted`); it does not yet change tier or size. The unit of `CONFLUENCE_WEIGHT` (points vs fraction of the scale) needs the owner (R-48). | Low | Phase 2 |
 | 16 | Archive tag `archive/11dec-measurement-2f9e48f` exists locally only (GitHub tag push HTTP 403, token permission). | Low | fix token |
 | 17 | Golden-snapshot capability and 7 Dec as-of replay endpoint (P1 list). | Medium | Phase 4 |
 | 18 | UI: redesign per design doc, four decisions of 12 Dec (section 13); transient "market closed" flash on first load (polish backlog); `Since breakout` line rarely shows (kept). | Low | Phase 2 UI |
@@ -279,6 +279,7 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 
 Seeded from: `claude/three_desks_weighted_study_results_11dec.md`, `d1_hard_zero_determination_11dec.md`, `d2_sizing_v2_determination_11dec.md`, `signal_quality_diagnosis_plan_12dec.md`, `item8_build_complete_report_12dec_1900.md`, `late_rebase_fix_and_item9a_12dec_1900.md`, `ui_edits_built_unpublished_12dec_1930.md`, plus the Phase 1, D3, revert and owner-priors docs.
 
+- 2026-12-12 (local, not pushed) Confluence wiring: `surge_confluence.weight()` / `adjusted()`, row fields `confluence_weight` and `confluence_adjusted` (added in `surge_v3_hooks.annotate` when confluence is on), `surge_v3_diff.ADDITIVE_KEYS`. Default weight 0.0: adjusted equals conviction; report minus the two fields byte-identical for any weight. Golden hash unchanged. New fields appear on rows once pushed (Phase 1 on).
 - 2026-12-12 (local, not pushed) D1-live: `surge_d1_live.py` (switches, helpers) and `surge_report.compute` edits: below_tier_cut, not_actionable and Stage 1 (near/medium) rows kept as labelled floor-size rows (`d1_converted`, `tier_label`, `size_before_floor`, `floor_binding`, `would_be_tier`, `stage_path`), RSI-only exhaustion failure to a warning, converted rows sorted after the rows the report showed before, `counts.d1_live` and log line `SURGE|D1LIVE|SUMMARY|{json}`. All off by default: output byte-identical (golden hash `fa3684fb...` unchanged; 38 new tests, regression suites unchanged). Not switched on; diff reported to the owner.
 - 2026-12-12 (local, ships with the next push) Item 9b: `surge_trades.py` (ACTIVE trades, algorithmic and user, the R-ladder with `TradeLadder(TRAIL_3R, TRAIL_10R, TRAIL_20R, TARGET_EXTENSION)`, event log, daily job 19:40 IST, routes); hooks: one call in `surge_triggers.poll` after `record_fire`, one scheduler job (only when the switch is not off), three routes in `surge_routes.py`; `SURGE_V3_TRADES` default off, not following the master. Tests: `test_surge_trades.py` 73; regression suites unchanged (triggers 101, levels 31, v3_whole 45, report 73, l12 61, trigger_types 89, live 14, v3_cmp 17, shadow_store 22, arming 26); golden hash unchanged.
 - 2026-12-12 (local, d58a702) handover corrections per the owner's 19:11 IST message: phase roadmap remapped (section 14), superseded-documents decision R-35, deploy health of 3ba951dc recorded, data_flags kinds corrected.
@@ -419,6 +420,9 @@ Each entry: date, source, ruling. Append only.
 - R-45 The floor is `max(size multiple, 0.25)`; D2 sizing is not wired into the live path.
 - R-46 `SURGE_P0_D1_LIVE` defaults off, does not follow the Phase 1 master, and has per-conversion overrides. With any D1-live switch on the shadow D1/D2 ledger is not kept (no double counting).
 - R-47 Converted rows sort after the rows the report showed before, so the 60-row display cap never displaces an existing row. A Stage 1 graduate is tiered as if it alone joined the live pool, so admitting one never moves another row's tier.
+
+**Confluence wiring (12 Dec, built locally)**
+- R-48 (reading, owner to confirm) `CONFLUENCE_WEIGHT` is in conviction POINTS on the 0-100 scale, so the adjustment is within +/- weight (0.0 default, accepted 0 to 50). The owner's Phase 2 candidates 0.1 / 0.2 / 0.3 would then be +/- 0.1 to 0.3 points, which is negligible; if he means 10 / 20 / 30 percent of the scale (+/- 10 to 30 points) the unit changes in one line. `confluence_adjusted` is a field on every row when confluence is on; tiers, sizes, levels and order are unchanged for any weight (tested byte-identical). Feeding it into the tiering needs a Phase 2 determination, because conviction is tiered before the confluence score exists.
 - R-38 Deploy health: 3ba951dc must be confirmed healthy before Mon 09:15 IST (done 19:15 IST 12 Dec); if unhealthy roll back to 3bfd70f8 and report at once.
 
 **Signal-quality diagnosis (plan, awaiting approval items)**

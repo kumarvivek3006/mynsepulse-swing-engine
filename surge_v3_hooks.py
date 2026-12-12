@@ -147,6 +147,8 @@ def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float
                 vr = float(b.relvol20[j])
             con = C.assess(C.readings(res, row, out.get("l10"), out.get("l11"), tax, vr))
             out["confluence"] = con
+            out["confluence_weight"] = C.weight()
+            out["confluence_adjusted"] = C.adjusted(row.get("score"), con.get("score"), out["confluence_weight"])
     except Exception as exc:                                                        # noqa: BLE001
         _err("confluence", sym, hn, exc)
     if any(m.get(c) == "shadow" for c in PHASE1):
@@ -154,4 +156,6 @@ def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float
     for k, comp in (("l10", "l10"), ("l11", "l11"), ("taxonomy", "taxonomy"), ("confluence", "confluence")):
         if m.get(comp) == "on" and k in out:
             row[f"v3_{k}"] = out[k]
+    if m.get("confluence") == "on" and "confluence_adjusted" in out:
+        row["confluence_weight"], row["confluence_adjusted"] = out["confluence_weight"], out["confluence_adjusted"]
     return out

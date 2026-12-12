@@ -15,6 +15,7 @@ import json
 from collections import Counter
 
 CONVICTION_KEYS = {"score", "tier", "size_multiple", "coverage_pct", "missing_layers", "layer_breakdown", "key_thesis"}
+ADDITIVE_KEYS = {"confluence_weight", "confluence_adjusted"}                      # additive fields of the confluence wiring (12 Dec), beside the v3_* ones
 LEVEL_KEYS = ("entry_price", "stop_price", "t1_price", "t2_price", "trigger_price", "risk_pct")
 
 
@@ -52,7 +53,7 @@ def diff_reports(live: dict, other: dict) -> dict:
             for kk in rb:
                 if kk not in ra:
                     other_only_keys[kk] += 1
-        unexplained = sorted(kk for kk in keydiff if kk not in CONVICTION_KEYS and not kk.startswith("v3_") and kk != "_list")
+        unexplained = sorted(kk for kk in keydiff if kk not in CONVICTION_KEYS and not kk.startswith("v3_") and kk not in ADDITIVE_KEYS and kk != "_list")
         res["horizons"][hn] = {"rows_live": len(a), "rows_other": len(b), "in_both": len(both), "only_live": sorted(s for s, _ in set(a) - set(b)), "only_other": sorted(s for s, _ in set(b) - set(a)),
                                "keys_differing": dict(keydiff), "new_keys": dict(other_only_keys), "unexplained_key_diffs": unexplained, "levels_moved": level_moved, "tier_changes": dict(tiers),
                                "mean_score_delta": None if not deltas else round(sum(deltas) / len(deltas), 3), "max_abs_score_delta": None if not deltas else round(max(abs(x) for x in deltas), 3)}

@@ -44,6 +44,22 @@ check("score thresholds are exact: 60 agrees, 59.9 is neutral, 40 is neutral, 39
 check("multi-timeframe uses its own thresholds: 70 agrees, 40 neutral, 39 against", [C._score_state(x, 70, 40) for x in (70, 40, 39)] == ["agree", "neutral", "against"])
 check("volume agrees at 1.5x the 20-day average, neutral below", C.readings(res(), None, vol_ratio20=1.5)["volume"] == "agree" and C.readings(res(), None, vol_ratio20=1.49)["volume"] == "neutral")
 check("an explicit exhaustion verdict overrides the row's", C.readings(res(), {"exhaustion_pass": False}, exhaustion_pass=True)["exhaustion"] == "agree")
-check("it counts and names; it does not blend: there is no weight anywhere in the module", "weight" not in "\n".join(l for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "surge_confluence.py")).read().splitlines() if "def " in l or "return" in l))
+import inspect
+check("it counts and names; it does not blend: no weight in readings() or assess() (the only weight is the separate CONFLUENCE_WEIGHT wiring, default 0)", "weight" not in inspect.getsource(C.readings).lower() and "weight" not in inspect.getsource(C.assess).lower())
+
+print("wiring: confluence_adjusted = conviction + CONFLUENCE_WEIGHT x (score - 0.5) x 2")
+for k in ("CONFLUENCE_WEIGHT",):
+    os.environ.pop(k, None)
+check("default weight is 0.0 and adjusted equals conviction for any score", C.weight() == 0.0 and C.adjusted(62.5, 1.0) == 62.5 and C.adjusted(62.5, 0.0) == 62.5 and C.adjusted(62.5, None) == 62.5)
+check("weight 10: score 1.0 adds 10, score 0.5 adds 0, score 0.0 subtracts 10", C.adjusted(60.0, 1.0, 10.0) == 70.0 and C.adjusted(60.0, 0.5, 10.0) == 60.0 and C.adjusted(60.0, 0.0, 10.0) == 50.0)
+check("a score of 0.75 with weight 8 adds 4", C.adjusted(60.0, 0.75, 8.0) == 64.0)
+check("the result stays inside 0-100; unknown conviction stays unknown; unknown score leaves conviction alone", C.adjusted(97.0, 1.0, 10.0) == 100.0 and C.adjusted(3.0, 0.0, 10.0) == 0.0 and C.adjusted(None, 1.0, 10.0) is None and C.adjusted(60.0, None, 10.0) == 60.0)
+os.environ["CONFLUENCE_WEIGHT"] = "12.5"
+check("CONFLUENCE_WEIGHT is read from the environment", C.weight() == 12.5 and C.adjusted(60.0, 1.0) == 72.5)
+for bad in ("abc", "-1", "nan", "51"):
+    os.environ["CONFLUENCE_WEIGHT"] = bad
+    check(f"an invalid weight ({bad!r}) is 0.0 (and logged as an ERROR), never a silent weight", C.weight() == 0.0)
+os.environ.pop("CONFLUENCE_WEIGHT", None)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

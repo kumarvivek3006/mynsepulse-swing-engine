@@ -66,3 +66,36 @@ def assess(read: dict) -> dict:
     out["text"] = f"{out['n_agree']} of {known} agree" + (f": {', '.join(g['agree'])}" if g["agree"] else "") + (f"; against: {', '.join(g['against'])}" if g["against"] else "") + \
                   (f"; unknown: {', '.join(g['unknown'])}" if g["unknown"] else "")
     return out
+
+
+# --- Wiring (owner's order of 12 Dec 2026, 19:11 IST): confluence_adjusted = conviction + CONFLUENCE_WEIGHT x (confluence_score - 0.5) x 2 -------------------------------------------------
+# CONFLUENCE_WEIGHT is in conviction points (0-100 scale): the adjustment ranges over +/- weight. Default 0.0: confluence_adjusted equals conviction, so nothing changes. The adjusted number
+# is a FIELD only: tiers, sizes and levels still come from the unadjusted conviction until a Phase 2 determination feeds it into the tiering (handover R-48).
+WEIGHT_MAX = 50.0
+
+
+def weight() -> float:
+    """CONFLUENCE_WEIGHT, default 0.0. Not a number, negative, NaN or above WEIGHT_MAX: ERROR in the log and 0.0 (fail loudly, never silently weight)."""
+    raw = os.environ.get("CONFLUENCE_WEIGHT", "").strip()
+    if not raw:
+        return 0.0
+    try:
+        w = float(raw)
+        if w != w or w < 0 or w > WEIGHT_MAX:
+            raise ValueError(raw)
+        return w
+    except ValueError:
+        import logging
+        logging.getLogger(__name__).error("CONFLUENCE_WEIGHT=%r is not a number from 0 to %s; using 0.0", raw, WEIGHT_MAX)
+        return 0.0
+
+
+def adjusted(conviction, score, w: float | None = None):
+    """conviction + w x (score - 0.5) x 2, kept within 0-100. Unknown score (no known components) or unknown conviction: conviction unchanged."""
+    if conviction is None:
+        return None
+    w = weight() if w is None else w
+    if score is None or not w:
+        return conviction
+    return round(min(100.0, max(0.0, conviction + w * (score - 0.5) * 2.0)), 1)
+
