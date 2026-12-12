@@ -705,6 +705,7 @@ def start() -> BackgroundScheduler | None:
     try:                                              # daily corporate-action adjustment check (DQ_ADJ_CHECK, default on); logs, quarantines, never changes a price
         import data_integrity
         data_integrity.schedule(_scheduler, _guarded, IST)
+        data_integrity.schedule_extend(_scheduler, _guarded, IST)      # only with DQ_EXTEND_HISTORY=on
     except Exception:                                 # noqa: BLE001
         log.exception("adjustment_check not scheduled (live scheduler unaffected)")
 

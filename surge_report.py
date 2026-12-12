@@ -388,6 +388,9 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 c["no_bar_on_as_of_day"] += 1
                 P0.note(led, s, "no_bar_on_as_of_day", b=b, j=j)
                 continue
+            if s in ctx.quarantined:                                                    # data_integrity.live_apply (Phase 1 on): a corporate action left an unadjusted or broken price window; no signal on it
+                c["data_quarantined"] += 1
+                continue
             res, gate = S.run_funnel(LAYER_FNS, ctx, s, i, hn)
             if gate:
                 c["failed_quality"] += 1
@@ -523,6 +526,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                   "range_size_multipliers": dict(TT.SIZE),
                   "size_reduced": sum(1 for r in rows if (r.get("range_size_multiplier") or 1.0) < 1.0), "armed_exempt": sum(1 for r in rows if r.get("range_exempt")),
                   "trigger_type_counts": dict(Counter(r.get("trigger_group") for r in rows if r["status"] == "watchlist" and r.get("trigger_group")))}
+        if c["data_quarantined"]:                                                        # only present when something was skipped, so an off / empty run is the same bytes as 79e24f4
+            counts["data_quarantined"] = c["data_quarantined"]
         ready = [r for r in rows if r["status"] == "ready"][:MAX_ROWS]
         watch_all = [r for r in rows if r["status"] == "watchlist"]
         watch_groups = None

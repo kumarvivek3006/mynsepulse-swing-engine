@@ -72,6 +72,7 @@ class SurgeCtx:
     fund: dict[str, S.AsOf] = field(default_factory=dict)
     share: dict[str, S.AsOf] = field(default_factory=dict)
     delivery: dict = field(default_factory=dict)         # symbol -> (dates datetime64[D], delivery_pct), as e2_t1study.load_delivery returns it
+    quarantined: frozenset = frozenset()                 # symbols with a data-quarantine window on the as-of day (data_integrity.live_apply; empty unless SURGE_V3_DQ / the Phase 1 master is on)
     cache: dict = field(default_factory=dict)            # per-run memo for cross-sectional work (percentiles per day, rolling highs)
 
     def day(self, i: int) -> date:
@@ -126,4 +127,7 @@ def build_ctx(conn, window_bars: int | None = None) -> SurgeCtx:
     import e2_t1study as T1
     panels = BT.build_panels(data)
     start = panels.cal[0].date()
-    return SurgeCtx(panels=panels, data=data, fund=load_fundamentals(conn), share=load_shareholding(conn), delivery=T1.load_delivery(conn, list(panels.close.columns), start))
+    ctx = SurgeCtx(panels=panels, data=data, fund=load_fundamentals(conn), share=load_shareholding(conn), delivery=T1.load_delivery(conn, list(panels.close.columns), start))
+    import data_integrity as DI
+    DI.live_apply(conn, ctx)                                                           # off (default) = nothing; on = quarantined symbols skipped, phantom delivery dates dropped
+    return ctx

@@ -22,6 +22,7 @@ Switches: DQ_ADJ_CHECK (on|off, default on), DQ_ADJ_TIME_IST (default 19:20). Be
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 from dataclasses import dataclass, field
@@ -195,6 +196,59 @@ def run_daily() -> dict:
         conn.close()
 
 
+def extend_enabled() -> bool:
+    return os.environ.get("DQ_EXTEND_HISTORY", "off").strip().lower() == "on"
+
+
+def _extend_stats(conn) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("select count(*), min(trade_date), max(trade_date), count(distinct trade_date), count(distinct symbol) from ohlcv_daily")
+        n, d0, d1, sessions, syms = cur.fetchone()
+    return {"rows": int(n), "first": str(d0), "last": str(d1), "sessions": int(sessions), "symbols": int(syms)}
+
+
+def run_extend() -> dict:
+    """Owner, 12 Dec 17:35 IST: run extend_history after the push. Gated by DQ_EXTEND_HISTORY=on (default off). Waits (status 'waiting_for_token', logged at ERROR) when there is no valid Upstox
+    token: it expires at 03:30 IST daily and a weekend has no login. Resumable (extend_history skips a symbol whose first bar is already at the target). Once a run finishes with nothing failed,
+    later runs only say so. Writes ohlcv_daily rows older than each symbol's first stored bar; never touches an existing bar. Logs `DQ|EXTEND|SUMMARY` with before / after and the oldest date reached."""
+    if not extend_enabled():
+        return {"skipped": "DQ_EXTEND_HISTORY=off"}
+    import ingest
+    from upstox_client import TokenStore, UpstoxClient
+    conn = ingest.connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select status from ingestion_runs where job = 'history_extension' order by id desc limit 1")
+            last = cur.fetchone()
+        if last and last[0] == "success" and os.environ.get("DQ_EXTEND_FORCE", "off").lower() != "on":
+            log.info("DQ|EXTEND|SUMMARY already complete (latest run success); set DQ_EXTEND_FORCE=on to run again")
+            return {"status": "already_complete"}
+        store = TokenStore()
+        if store.valid_token() is None:
+            log.error("DQ|EXTEND|ERROR no valid Upstox token (expires 03:30 IST daily): waiting for the next login; retried Mon-Fri 20:00 IST")
+            ingest._run_log(conn, "history_extension", "failed", 0, "waiting_for_token")
+            return {"status": "waiting_for_token"}
+        before = _extend_stats(conn)
+        res = extend_history(conn, UpstoxClient(store=store))
+        after = _extend_stats(conn)
+        summary = {"before": before, "after": after, "bars_added": after["rows"] - before["rows"], **{k: res[k] for k in ("target_start", "symbols_to_extend", "symbols_extended")},
+                   "seam_mismatch": len(res["seam_mismatch"]), "no_older_data": len(res["no_older_data"]), "failed": len(res["failed"]), "failed_symbols": res["failed"][:20]}
+        log.info("DQ|EXTEND|SUMMARY %s", json.dumps(summary, default=str, separators=(",", ":")))
+        ok = not res["failed"]
+        ingest._run_log(conn, "history_extension", "success" if ok else "failed", summary["bars_added"], None if ok else f"{len(res['failed'])} symbols failed: {','.join(res['failed'][:10])}")
+        return {"status": "success" if ok else "partial", **summary}
+    except Exception as exc:                                                      # noqa: BLE001
+        try:
+            conn.rollback()
+            ingest._run_log(conn, "history_extension", "failed", 0, f"{type(exc).__name__}: {exc}"[:500])
+        except Exception:                                                         # noqa: BLE001
+            pass
+        log.exception("DQ|EXTEND|ERROR history extension failed")
+        return {"status": "failed", "error": type(exc).__name__}
+    finally:
+        conn.close()
+
+
 def schedule(scheduler, guarded, ist) -> None:
     """Daily, Mon-Fri, after the 19:00 data-quality and 19:10 reconciliation jobs and before the 19:30 surge report."""
     if not enabled():
@@ -207,6 +261,19 @@ def schedule(scheduler, guarded, ist) -> None:
     log.info("Scheduled adjustment_check Mon-Fri %02d:%02d IST (DQ_ADJ_CHECK=on)", h, m)
 
 
+def schedule_extend(scheduler, guarded, ist) -> None:
+    """History extension, only when DQ_EXTEND_HISTORY=on: once ~2 minutes after the process starts, then Mon-Fri 20:00 IST until a run completes (a weekend start has no token)."""
+    if not extend_enabled():
+        return
+    from datetime import datetime
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.date import DateTrigger
+    scheduler.add_job(guarded, DateTrigger(run_date=datetime.now(ist) + timedelta(minutes=2), timezone=ist), args=["history_extension", run_extend], id="history_extension_once", replace_existing=True, misfire_grace_time=3600)
+    scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour=20, minute=0, timezone=ist), args=["history_extension", run_extend], id="history_extension", replace_existing=True,
+                      misfire_grace_time=3600, coalesce=True, max_instances=1)
+    log.info("Scheduled history_extension (DQ_EXTEND_HISTORY=on): once at start + Mon-Fri 20:00 IST")
+
+
 # ------------------------------------------------------------------------------------------------ flags for backtests
 @dataclass
 class Flags:
@@ -214,6 +281,7 @@ class Flags:
     short_sessions: set = field(default_factory=set)     # {date}
     phantom_delivery: set = field(default_factory=set)   # {date}
     data_gaps: set = field(default_factory=set)          # {date}
+    loaded: bool = True                                  # False when the flags table could not be read
 
 
 def load_flags(conn) -> Flags:
@@ -225,6 +293,7 @@ def load_flags(conn) -> Flags:
     except Exception:                                                            # noqa: BLE001  (table absent = no flags, say so)
         conn.rollback()
         log.warning("DQ|FLAGS table %s is absent: no exclusions applied", TABLE)
+        f.loaded = False
         return f
     for kind, sym, d0, d1, reason in rows:
         if kind == "quarantine_pair" and sym:
@@ -269,6 +338,59 @@ def apply_exclusions(ctx, flags: Flags) -> dict:
                 ctx.delivery[sym] = (dates[keep], pct[keep])
         ctx.cache.clear()
     return changed
+
+
+# ------------------------------------------------------------------------------------------------ live read (owner, 12 Dec 17:35 IST: same push as the Phase 1 switch)
+def live_mode(env=None) -> str:
+    """off | shadow | on. SURGE_V3_DQ when set, else the Phase 1 master (SURGE_V3_PHASE1). off = 79e24f4: nothing here runs. shadow = counted and logged, nothing excluded. on = enforced."""
+    import surge_v3 as V3
+    env = os.environ if env is None else env
+    raw = env.get("SURGE_V3_DQ")
+    if raw is None or raw.strip() == "":
+        return V3.master(env)
+    v = raw.strip().lower()
+    if v not in V3.VALUES:
+        log.error("SURGE_V3_DQ=%r is not off|shadow|on; using off", raw)
+        return "off"
+    return v
+
+
+def live_apply(conn, ctx, mode: str | None = None) -> dict:
+    """The production loader's hook (surge_data.build_ctx). Reads the flags once. Quarantined symbols (a window that contains the as-of day) are recorded on ctx.quarantined, which the report skips
+    (counted as data_quarantined); phantom delivery dates are dropped from ctx.delivery. Under `shadow` both are only counted and logged. Never raises: a failure is logged at ERROR and the
+    report runs as before. Never writes."""
+    mode = live_mode() if mode is None else mode
+    if mode == "off":
+        return {"mode": "off"}
+    out = {"mode": mode, "quarantined": [], "phantom_dates_in_window": 0, "delivery_rows_dropped": 0}
+    try:
+        import numpy as np
+        flags = load_flags(conn)
+        if not flags.loaded:
+            log.error("DQ|LIVE|ERROR the flags table could not be read: no quarantine and no phantom-date exclusion on this run")
+            out["error"] = "flags_unreadable"
+            return out
+        as_of = ctx.day(len(ctx.panels.cal) - 1)
+        out["as_of"] = str(as_of)
+        q = sorted(s for s in ctx.panels.close.columns if quarantined(flags, s, as_of))
+        out["quarantined"] = q
+        if flags.phantom_delivery and ctx.delivery:
+            pd_ = np.array(sorted(np.datetime64(d, "D") for d in flags.phantom_delivery))
+            for sym, (dates, pct) in list(ctx.delivery.items()):
+                hit = np.isin(dates, pd_)
+                if hit.any():
+                    out["delivery_rows_dropped"] += int(hit.sum())
+                    if mode == "on":
+                        ctx.delivery[sym] = (dates[~hit], pct[~hit])
+            out["phantom_dates_in_window"] = len({str(d) for d in pd_ if d >= np.datetime64(ctx.panels.cal[0].date(), "D")})
+        if mode == "on":
+            ctx.quarantined = frozenset(q)
+            ctx.cache.clear()
+        log.info("DQ|LIVE|%s quarantined=%s phantom_rows=%d", mode, ",".join(q) or "-", out["delivery_rows_dropped"])
+    except Exception as exc:                                                     # noqa: BLE001
+        log.error("DQ|LIVE|ERROR %s: %s (report runs without the exclusions)", type(exc).__name__, str(exc)[:200])
+        out["error"] = str(exc)[:200]
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ history extension
