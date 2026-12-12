@@ -25,7 +25,7 @@ import logging
 import os
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import numpy as np
 
@@ -39,6 +39,7 @@ import surge_layers_a as LA
 import surge_p0_size as SZ                                                          # D2 shadow (SURGE_P0_SIZINGV2): log lines only
 import surge_v3 as V3
 import surge_v3_hooks as V3H
+import surge_levels as LV                                                          # Item 9a: original vs current levels (SURGE_V3_LEVELS; off = 2c5b677)
 import surge_shadow_store  # noqa: F401  (installs the capture handler only when SURGE_P0_PERSIST=on)
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
 
@@ -216,6 +217,23 @@ def late_entry_fields(trig: dict, lv: dict) -> dict:
     return {"breakout_pivot": _r(trig["pivot"]), "sessions_since_breakout": int(trig["sessions_ago"]), "extension_pct": _r(100.0 * (lv["entry_price"] / trig["pivot"] - 1.0))}
 
 
+def breakout_day(b, j: int, trig: dict, hn: str) -> dict | None:
+    """Item 9a: the levels a READY row carried on its BREAKOUT day. The funnel's own code run on the breakout bar k: classify at k, entry = that bar's close (what the card showed that evening), levels_for at k.
+    Nothing after bar k is read (test_surge_levels proves it). None when the breakout is today (nothing to re-base), the bar cannot be classified ready again, or there are no levels."""
+    k = int(trig["bar"])
+    if k >= j:
+        return None
+    trig0 = classify(b, k)
+    if trig0.get("status") != "ready":
+        return None
+    entry0 = float(b.c[k])
+    lv0, lvi0 = levels_for(b, k, entry0, hn, trig0)
+    if lv0 is None:
+        return None
+    day = lambda i: date.fromisoformat(str(np.datetime_as_string(b.date[i], unit="D")))               # noqa: E731
+    return {"k": k, "entry": entry0, "lv": lv0, "lvi": lvi0, "trig": trig0, "date": day(k), "fill": day(k + 1) if k + 1 <= j else None}
+
+
 def next_session(d, is_holiday=None):
     """The next weekday after d that is not a full market closure (is_holiday(date) -> bool, optional). An estimate: it cannot know an unscheduled closure."""
     n = d + timedelta(days=1)
@@ -353,6 +371,7 @@ def exhaustion_counts(rows: list, skipped: list) -> dict:
 def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     v3m = apply_v3_modes()                                                              # Phase 1 component modes (all off = 79e24f4)
     v3_any = V3H.any_active(v3m)
+    lv_on = LV.mode() == "on"                                                           # Item 9a: LATE rows keep the breakout-day levels (off = 2c5b677)
     P = ctx.panels
     i = len(P.cal) - 1
     as_of = ctx.day(i)
@@ -443,7 +462,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 tt_on = TT_MODE == "on" and not exh_fail and tt["trigger_price"] is not None
                 if tt_on:
                     entry = tt["trigger_price"]                                              # the entry is the trigger of the fitted type; levels below are computed from it
-            lv, lvi = levels_for(b, j, entry, hn, trig)
+            rb = breakout_day(b, j, trig, hn) if (lv_on and trig["status"] == "ready" and trig.get("sessions_ago", 0) > 0) else None      # Item 9a: a LATE row keeps its breakout-day entry and levels
+            if rb is not None:
+                entry, lv, lvi = rb["entry"], rb["lv"], rb["lvi"]
+            else:
+                lv, lvi = levels_for(b, j, entry, hn, trig)
             if lv is None:
                 no_lv += 1
                 P0.note(led, s, "levels_unavailable")
@@ -459,8 +482,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 continue
             dis, capped = days_in_stage(b, j, st)
             sec = res["sector"].detail
-            tf = trigger_fields(trig, lv, b, j, as_of, fill)
-            tc = trigger_text(trig, lv, as_of, fill)
+            tf = trigger_fields(trig, lv, b, j, rb["date"] if rb else as_of, rb["fill"] if rb else fill)
+            tc = trigger_text(trig, lv, rb["date"] if rb else as_of, rb["fill"] if rb else fill)
+            if rb is not None:
+                tf.update(fill_status="elapsed", fill_estimate="elapsed", fill_label=f"Entry: ₹{_px(lv['entry_price'])} ({_dm(rb['date'])} close); last close ₹{_px(b.c[j])} ({100.0 * (float(b.c[j]) / lv['entry_price'] - 1.0):+.1f}%)")
             tt_f = {}
             if tt is not None:
                 tt_f = {"trigger_type": tt["trigger_type"] if tt_on else "legacy_52w_breakout", "trigger_group": tt["trigger_group"] if tt_on else "legacy_52w_breakout",
@@ -483,7 +508,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 tc = f"{tc} | {tt_f['size_note']}"
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, lv), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, {**lv, "entry_price": float(b.c[j])} if rb is not None else lv), **({"levels_basis": "breakout_day", "breakout_close": _r(rb["entry"])} if rb is not None else {}), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
                          "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
@@ -662,6 +687,10 @@ def run(conn=None, trigger: str = "manual") -> dict:
                 CMP.compare_report(ctx, out, prog=lambda m: log.info("%scmp progress %s", LOG_PREFIX, m), is_holiday=is_holiday)
         except Exception:                                                              # noqa: BLE001
             log.exception("79e24f4 comparator failed (the report is unaffected)")
+        try:                                                                           # Item 9a: original_* / current_* fields, intraday locks, the daily history (SURGE_V3_LEVELS); never able to fail the report
+            LV.annotate_report(conn, out)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|LEVELS|ERROR annotate (the report is stored without the level annotations)")
         last = ctx.day(len(ctx.panels.cal) - 1)
         out["stale"] = (datetime.now(timezone.utc).date() - last).days > STALE_DAYS
         out["state"] = "done"

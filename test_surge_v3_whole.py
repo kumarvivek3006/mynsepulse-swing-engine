@@ -65,6 +65,8 @@ for n in ("surge.v3", "surge.v3.hooks", "surge.report"):
 def setenv(master=None, **subs):
     for k in ("SURGE_V3_PHASE1", "SURGE_V3_L10", "SURGE_V3_L11", "SURGE_V3_L12", "SURGE_V3_TAXONOMY", "SURGE_V3_CONFLUENCE"):
         os.environ.pop(k, None)
+    os.environ["SURGE_V3_LEVELS"] = "off"                                                  # Item 9a re-bases LATE rows on purpose (test_surge_levels.py): this test isolates the Phase 1 components
+    os.environ["SURGE_V3_DQ"] = "off"
     if master:
         os.environ["SURGE_V3_PHASE1"] = master
     for k, v in subs.items():

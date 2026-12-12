@@ -519,6 +519,9 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
                "risk_cap_violated": bool(pack is not None and note is not None), "levels": pack, "note": note, "last_ltp": px, "last_checked_at": now,
                "pullback_touched_at": (p or {}).get("pullback_touched_at"), "trigger_leg": d["leg"], "touch_method": d.get("method")}
         if store.insert_fire(rec):
+            if ok and getattr(store, "conn", None) is not None:                         # Item 9a: the locked history row (SURGE_V3_LEVELS shadow / on); add-only, never raises
+                import surge_levels as LV
+                LV.record_fire(store.conn, rec)
             fired.append({"symbol": sym, "horizon": hn, "kind": rec["trigger_kind"], "leg": d["leg"], "trigger_price": d["price"], "ltp": px, "entry": d["entry"], "late": d["late"], "at_open": d["at_open"],
                           "promoted": ok, "note": note, "volume_ratio": vr})
         if note:
@@ -614,6 +617,13 @@ def promote(row: dict, st: dict, now: datetime) -> dict:
                extension_pct=round(100.0 * (entry / trig_px - 1.0), 2) if trig_px else None, risk_pct_cap_violated=False,
                trigger_label=f"Trigger: ₹{_px(trig_px)} crossed {fired:%H:%M} IST (intraday)", fill_label=f"Fill: ₹{_px(entry)} (LTP at trigger, intraday)",
                trigger_volume_ratio=st.get("trigger_volume_ratio"), trigger_leg=st.get("trigger_leg") or "pivot_break", trigger_type="breakout_confirmed", trigger_group="ready", trigger_monitor=False)
+    try:                                                                                # Item 9a: the fire lock IS the original; no trail is applied until Item 9b (SURGE_V3_LEVELS on)
+        import surge_levels as LV
+        if LV.mode() == "on":
+            e_, s_, t1_, t2_ = (new.get(k) for k in ("entry_price", "stop_price", "t1_price", "t2_price"))
+            new.update(LV.original_fields(e_, s_, t1_, t2_, "intraday_fire", fired.date()), **LV.current_fields(e_, s_, t1_, t2_, "original_untrailed"), **LV.where_now(e_, s_, st.get("last_ltp")))
+    except Exception:                                                                   # noqa: BLE001
+        log.exception("SURGE|LEVELS|ERROR promote annotation")
     flags = _flags("fired_intraday", st, now)
     pull = new["trigger_leg"] == "pullback_reclaim"
     if pull:
