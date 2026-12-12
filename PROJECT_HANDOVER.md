@@ -4,7 +4,7 @@ One file, always the current state. Created 12 Dec 2026 (owner's order of 18:37 
 
 **Update discipline (owner's rule, binding):** every push updates the relevant section in the same commit: change log, component status, switch inventory, decisions log. No code change without a handover update. If a change is not documented here, it did not happen. Entries are appended, never rewritten; a wrong entry is corrected by a new dated entry that names it.
 
-Last updated: 12 Dec 2026, ~20:00 IST (Item 9b, D1-live and confluence wiring built locally, not pushed)
+Last updated: 12 Dec 2026, ~20:00 IST (Item 9b, D1-live, confluence wiring and UI design doc revision 2; code built locally, not pushed)
 
 ---
 
@@ -261,7 +261,7 @@ Every tunable has a default in code and an env override. "Spec" = the owner's ru
 | 15 | Confluence is wired as a field only (`confluence_adjusted`); it does not yet change tier or size. The unit of `CONFLUENCE_WEIGHT` (points vs fraction of the scale) needs the owner (R-48). | Low | Phase 2 |
 | 16 | Archive tag `archive/11dec-measurement-2f9e48f` exists locally only (GitHub tag push HTTP 403, token permission). | Low | fix token |
 | 17 | Golden-snapshot capability and 7 Dec as-of replay endpoint (P1 list). | Medium | Phase 4 |
-| 18 | UI: redesign per design doc, four decisions of 12 Dec (section 13); transient "market closed" flash on first load (polish backlog); `Since breakout` line rarely shows (kept). | Low | Phase 2 UI |
+| 18 | UI: redesign per the design doc (revision 2, 12 Dec ~20:15 IST, project doc `claude/ui_design_doc_post_9a_12dec_1930.md`, carries the four decisions); not built, each Lovable message needs the owner's word; open design questions 5 to 9 in its section 10 (section 13); transient "market closed" flash on first load (polish backlog); `Since breakout` line rarely shows (kept). | Low | Phase 2 UI |
 | 19 | Position-signal card unification with surge cards. | Low | Phase 3 backlog (owner 12 Dec) |
 | 20 | Delivered Lovable site could not be checked signed in; the only evidence of the 96b41c4f publish is `is_published` and the latest commit. | Low | check on first sign-in |
 | 21 | The 7 Dec and 11 Dec handover documents are superseded historical artifacts, not needed (owner 12 Dec 19:11); see R-35. If supplied later they go in the project store as reference-only. | Closed | n/a |
