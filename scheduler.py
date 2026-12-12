@@ -702,6 +702,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("Verification reconciliation not scheduled (live scheduler unaffected)")
 
+    try:                                              # daily corporate-action adjustment check (DQ_ADJ_CHECK, default on); logs, quarantines, never changes a price
+        import data_integrity
+        data_integrity.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("adjustment_check not scheduled (live scheduler unaffected)")
+
     try:                                              # Surge shadow rows (SURGE_P0_PERSIST=on only): flush + 90-day cleanup; isolated like the others
         import surge_shadow_store
         surge_shadow_store.schedule(_scheduler, _guarded, IST)

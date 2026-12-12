@@ -104,9 +104,15 @@ def _sim_variant(b, sg, policy, cost, v):
     return H.simulate(b, sg2, policy, cost)
 
 
-def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> list[dict]:
-    """One record per surfaced row (ready + watchlist, every horizon) on each report day. Switches are read as they are (the caller leaves SURGE_V3_PHASE1 off: these are the live rows)."""
+QUARANTINE_SKIPPED: dict = {}      # (symbol, reason) -> rows skipped by the last collect() call; the report prints it
+
+
+def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None, flags=None) -> list[dict]:
+    """One record per surfaced row (ready + watchlist, every horizon) on each report day. Switches are read as they are (the caller leaves SURGE_V3_PHASE1 off: these are the live rows).
+    `flags` (data_integrity.Flags) skips a row whose symbol is quarantined on the report day (a demerger or an unadjusted bonus inside the price window); the count is kept in QUARANTINE_SKIPPED."""
     import surge_report as R
+    import data_integrity as DI
+    QUARANTINE_SKIPPED.clear()
     policy = policy or H.SurgeL13Policy()
     cost = cost or H.IndianDelivery("owner")
     full_bars = {s: F.compute_features(s, df) for s, df in full_ctx.data.frames.items()}
@@ -119,6 +125,10 @@ def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> lis
             for row in hz["ready"] + hz["watchlist"]:
                 b = full_bars.get(row["symbol"])
                 if b is None:
+                    continue
+                if flags is not None and DI.quarantined(flags, row["symbol"], out["as_of"]):
+                    qk = (row["symbol"], "quarantined")
+                    QUARANTINE_SKIPPED[qk] = QUARANTINE_SKIPPED.get(qk, 0) + 1
                     continue
                 sg = H.signal_from_row(row, b, out["as_of"], hn)
                 if sg is None:
