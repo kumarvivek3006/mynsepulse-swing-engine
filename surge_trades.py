@@ -12,7 +12,8 @@ The ladder (R = entry - initial stop; a rung is reached when a bar's HIGH touche
   +5R   10-day EMA
   +10R  TRAIL_10R "5ema" (default) | "8ema"
   +20R  TRAIL_20R "30wma" (default) | "lock15_8ema"        30wma = the 150-session simple average (30 weeks of 5 sessions); lock15_8ema = a stop of at least entry + 15R and the 8-day EMA
-Because the stop never goes down, "30wma" at +20R usually does not move a stop that the 5-day EMA already raised: it only binds once the 30wma passes it. If the owner means the trail to LOOSEN to the 30wma at +20R, that is a different rule (reported, not built).
+R-40 (owner, 12 Dec 19:40 IST): at +20R the trail REFERENCE switches from the 5-day EMA to the 30wma; the stop still only ratchets up (STOP_NEVER_LOOSENS = True). If the 30wma is below the stop in force, the stop is HELD
+until the 30wma catches up; from +20R the 5-day EMA no longer moves it (the winner breathes), and the profit already protected is never given back. The rung event says so, and every trade stores STOP_NEVER_LOOSENS.
 A bar whose OPEN is at or below the stop exits at the open (a gap through the stop); otherwise a bar whose LOW touches the stop exits at the stop. Time stop: at the horizon's session count (from the fire's levels, else 40 / 130 / 250), a trade that has
 not reached +2R and closes below +1R exits at that close. The fire day's own bar is NOT processed (the intraday order of the entry and the low is unknowable): the first bar is the next session.
 TARGET_EXTENSION "on" | "off" (default off): with a bar volume of at least 1.5 x the prior 20-day average, reaching +3R extends the working target to +5R, +5R to +8R, +8R to +15R (one step per bar volume-confirmed).
@@ -110,6 +111,7 @@ create table if not exists {TE} (
 );
 create unique index if not exists {TE}_uq on {TE} (trade_id, event_date, kind, rung);
 create index if not exists {TE}_trade on {TE} (trade_id, event_date);
+alter table {T} add column if not exists quantity numeric;
 alter table {T} enable row level security;
 alter table {TE} enable row level security;
 """
@@ -283,6 +285,9 @@ def _fmt(x) -> str:
     return s[:-3] if s.endswith(".00") else s
 
 
+STOP_NEVER_LOOSENS = True                                                     # R-40: a rung switching the trail reference never lowers the stop (advance() only ever raises it; tested)
+
+
 def advance(trade: dict, ser: Series, ladder: TradeLadder | None = None) -> tuple[dict, list[dict]]:
     """Apply every bar of `ser` dated after trade['last_bar_date'] to the trade, oldest first. Pure: returns (the new trade dict, the events). A closed trade is returned unchanged.
     The causal series is passed whole (indicators need the pre-entry history); only bars after last_bar_date are acted on, so a rerun adds nothing."""
@@ -335,7 +340,9 @@ def advance(trade: dict, ser: Series, ladder: TradeLadder | None = None) -> tupl
             if ref is not None:
                 tr["trail_ref"] = ref
             rung_note = f"+{rr:g}R hit"
-            events.append({"date": day, "kind": "rung_hit", "rung": rn, "price": _tick(entry + rr * R), "note": rung_note + (f"; trailing {ref}" if ref else "; stop to breakeven + 0.5R"), "variant": var})
+            if rn == 5 and ref == "30wma":
+                rung_note += "; trail reference switches 5ema -> 30wma, stop held until the 30wma catches up (never loosens)"
+            events.append({"date": day, "kind": "rung_hit", "rung": rn, "price": _tick(entry + rr * R), "note": rung_note + (f"; trailing {ref}" if ref and not (rn == 5 and ref == "30wma") else "") + ("" if ref else "; stop to breakeven + 0.5R"), "variant": var})
         # 4. the stop for the next bar: only ever up
         cand = stop
         if floor is not None:
@@ -473,8 +480,8 @@ def _card_levels(conn, symbol: str, horizon: str, today: date):
     return None
 
 
-def mark(conn, symbol: str, horizon: str, fill_price=None, now: datetime | None = None) -> dict:
-    """"I took this": open the USER trade. Raises MarkError (refused: switch not on, no levels, bad fill, already marked). Returns the trade summary."""
+def mark(conn, symbol: str, horizon: str, fill_price=None, now: datetime | None = None, quantity=None) -> dict:
+    """"I took this": open the USER trade. `quantity` (optional, shares) is what makes the rupee P&L of a "your trade" row (owner, 12 Dec 19:40 IST: rupees only on your-trade rows). Raises MarkError (refused: switch not on, no levels, bad fill, already marked). Returns the trade summary."""
     if mode() != "on":
         raise MarkError("trades_not_on", "Marking a trade is not switched on.")
     now = (now or datetime.now(IST)).astimezone(IST)
@@ -486,6 +493,9 @@ def mark(conn, symbol: str, horizon: str, fill_price=None, now: datetime | None 
     fill = _f(fill_price)
     if fill_price is not None and (fill is None or fill <= 0):
         raise MarkError("bad_fill", "The fill price is not a positive number.")
+    qty = _f(quantity)
+    if quantity is not None and (qty is None or qty <= 0):
+        raise MarkError("bad_quantity", "The quantity is not a positive number.")
     entry = fill if fill is not None else entry0
     if entry <= stop:
         raise MarkError("fill_at_or_below_stop", f"A fill of {_fmt(entry)} is at or below the stop {_fmt(stop)}: there is no long trade to track.")
@@ -493,11 +503,14 @@ def mark(conn, symbol: str, horizon: str, fill_price=None, now: datetime | None 
     tid = _insert_trade(conn, tr)
     if tid is None:
         raise MarkError("already_marked", f"{symbol} ({horizon}) is already marked as your trade.")
+    if qty is not None:
+        with conn.cursor() as cur:
+            cur.execute(f"update {T} set quantity = %s where id = %s", (qty, tid))
     with conn.cursor() as cur:
         _save_events(cur, tid, [{"date": now.date(), "kind": "opened", "rung": 0, "price": entry, "variant": tr["variant"],
                                  "note": f"your trade opened at {_fmt(entry)}{' (your fill)' if fill is not None else ' (the card entry)'}, stop {_fmt(stop)}, levels from the {source.replace('_', ' ')}"}])
     conn.commit()
-    log.info("SURGE|TRADES|OPENED %s", json.dumps({"id": tid, "origin": "user", "symbol": symbol, "horizon": horizon, "entry": entry, "stop": stop, "fill_given": fill is not None, "variant": tr["variant"]}, default=str, sort_keys=True))
+    log.info("SURGE|TRADES|OPENED %s", json.dumps({"id": tid, "origin": "user", "symbol": symbol, "horizon": horizon, "entry": entry, "stop": stop, "fill_given": fill is not None, "quantity": qty, "variant": tr["variant"]}, default=str, sort_keys=True))
     return {"id": tid, "origin": "user", "symbol": symbol, "horizon": horizon, "entry_price": entry, "initial_stop": stop, "r_unit": round(entry - stop, 4), "levels_source": source}
 
 
@@ -622,7 +635,7 @@ def read_trades(conn, now: datetime | None = None) -> dict:
     now = (now or datetime.now(IST)).astimezone(IST)
     ensure_schema(conn)
     with conn.cursor() as cur:
-        cur.execute(f"select id, {', '.join(_COLS)} from {T} where state = 'ACTIVE' or exit_date >= %s order by (state = 'ACTIVE') desc, symbol, origin", (now.date() - timedelta(days=RECENT_CLOSED_DAYS),))
+        cur.execute(f"select id, quantity, {', '.join(_COLS)} from {T} where state = 'ACTIVE' or exit_date >= %s order by (state = 'ACTIVE') desc, symbol, origin", (now.date() - timedelta(days=RECENT_CLOSED_DAYS),))
         names = [d[0] for d in cur.description]
         rows = [_row_to_trade(names, r) for r in cur.fetchall()]
         ids = [r["id"] for r in rows]
@@ -635,6 +648,12 @@ def read_trades(conn, now: datetime | None = None) -> dict:
     for r in rows:
         events = ev.get(r["id"], [])
         r["badge"] = "algorithmic" if r["origin"] == "auto" else "your trade"
+        q = r.pop("quantity", None)
+        if r["origin"] == "user" and q:                                  # rupees ONLY on a "your trade" row: the engine does not know an algorithmic trade's quantity
+            px = r["exit_price"] if r["state"] == "CLOSED" else r.get("last_close")
+            r["quantity"] = q
+            r["risk_rupees"] = round(q * float(r["r_unit"]), 2)
+            r["pnl_rupees"] = round(q * (float(px) - float(r["entry_price"])), 2) if px is not None else None
         r["events"] = events
         r["trail_history"] = trail_history_line(events)
         for k in ("entry_date", "last_bar_date", "exit_date"):

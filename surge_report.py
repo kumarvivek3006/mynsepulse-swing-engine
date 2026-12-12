@@ -123,7 +123,7 @@ if TT_MODE not in ("on", "shadow", "off"):
     TT_MODE = "off"
 STAGE_OK = {"near": (2,), "medium": (2,), "long": (1, 2)}
 TRAIL_PLAN = "At +2R move to breakeven+0.5R; at +3R trail 20EMA; at +5R trail 10EMA"
-MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "60"))             # per horizon and status; the counts are always complete
+MAX_ROWS = int(os.environ.get("SURGE_REPORT_MAX_ROWS", "100"))            # per horizon and status (60 until 12 Dec 19:40 IST, raised to 100 by the owner, R-46); the counts are always complete
 STALE_DAYS = 4
 
 
@@ -573,8 +573,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if skipped:
                 sk = {id(r) for r in skipped}
                 rows = [r for r in rows if id(r) not in sk]
-        if d1_any:                                                                       # D1-LIVE: converted rows after every row the live report would have shown (the display cap never pushes one out)
-            rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), bool(r.get("d1_converted")), -r["score"]))
+        if d1_any:                                                                       # D1-LIVE (R-46, owner 12 Dec): converted rows are NOT sorted last: one order by conviction within the section, the `d1_converted` field is the CONVERTED badge
+            rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
         else:
             rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
         skipped.sort(key=lambda r: -r["score"])
@@ -601,8 +601,6 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         watch_groups = None
         if TT_MODE == "on":
             watch_all, watch_groups = TT.group_watchlist(watch_all)
-        if d1_any:                                                                       # D1-LIVE: a stable partition: the rows the live report would show first, the converted rows after them (the display cap never pushes one out)
-            watch_all = sorted(watch_all, key=lambda r: bool(r.get("d1_converted")))
         watch = watch_all[:MAX_ROWS]
         covs = [r["coverage_pct"] for r in rows]
         out["horizons"][hn] = {"span": S.HORIZON_SPAN[hn], "counts": counts, "ready": ready, "watchlist": watch, "skipped_exhausted": skipped[:MAX_ROWS],

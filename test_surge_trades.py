@@ -161,6 +161,19 @@ sp, spd = build([(100, 125, 100, 124), (124, 160, 122, 158), (158, 205, 150, 200
 sa, _ = TR.advance(trade(spd, TR.TradeLadder(), t1=1e9, t2=1e9, ts=999), sp)
 sb, _ = TR.advance(trade(spd, TR.TradeLadder(TRAIL_20R="lock15_8ema"), t1=1e9, t2=1e9, ts=999), sp)
 check("a spike to +20R: lock15_8ema sets the stop to at least entry + 15R = 175 at once; 30wma leaves it where the 5-day EMA put it (the stop never loosens, the 30wma is far below)", sb["current_stop"] >= 175.0 and sa["current_stop"] < 175.0, str((sb["current_stop"], sa["current_stop"])))
+# R-40 (owner 12 Dec): at +20R the reference switches 5ema -> 30wma, the stop never loosens and is HELD until the 30wma catches up
+flat = [(100, 125, 100, 124), (124, 160, 122, 158), (158, 205, 150, 200)] + [(200.0, 201.0, 199.0, 200.0)] * 175
+sf, dsf = build(flat)
+t20, ev20 = TR.advance(trade(dsf, TR.TradeLadder(), t1=1e9, t2=1e9, ts=999), sf)
+r5e = next(e for e in ev20 if e["kind"] == "rung_hit" and e["rung"] == 5)
+moves = [e for e in ev20 if e["kind"] == "stop_trailed" and e["date"] > r5e["date"]]
+held_until = moves[0]["date"] if moves else None
+stop_at_20 = max(e["to_stop"] for e in ev20 if e["kind"] == "stop_trailed" and e["date"] <= r5e["date"])
+ev20_all = [e for e in ev20 if e["kind"] == "stop_trailed"]
+ema5_after = sf.ref_value("5ema", ENTRY_BAR + 1 + 3 + 20)
+check("R-40: the +20R rung event says the reference switches 5ema -> 30wma and the stop is held", "30wma" in r5e["note"] and "held" in r5e["note"] and TR.STOP_NEVER_LOOSENS is True, r5e["note"])
+check("R-40: after +20R the stop does NOT follow the 5-day EMA even though the EMA is above it (held), and it never goes down", ema5_after is not None and ema5_after > stop_at_20 + 1.0 and (not moves or moves[0]["from_stop"] >= stop_at_20) and all(b["to_stop"] >= a["to_stop"] for a, b in zip(ev20_all, ev20_all[1:])), str((ema5_after, stop_at_20, moves[:1])))
+check("R-40: the stop moves again only when the 30wma has caught up (a trail move after +20R, by the 30wma, to the 30wma value)", moves and all(m["note"].startswith("30wma") for m in moves) and abs(moves[0]["to_stop"] - round(float(sf.ref_value("30wma", [i for i, d in enumerate(sf.d) if d == moves[0]["date"]][0])), 2)) < 0.06, str(moves[:2]))
 s10 = lambda n: next(e["date"] for e in runs[n][1] if e["kind"] == "rung_hit" and e["rung"] == 4)
 d_ = ds[ENTRY_BAR + 1 + 60]
 s5 = max(e["to_stop"] for e in runs["default"][1] if e["kind"] == "stop_trailed" and e["date"] <= d_)
@@ -301,7 +314,13 @@ else:
         cur.execute("insert into surge_state (symbol, report_date, horizon, state, trigger_fired_at, entry_price, stop_price, t1_price, t2_price, levels) values ('AAA', %s, 'near', 'READY', %s, 100, 95, 110, 120, %s::jsonb)",
                     (date(2026, 12, 7), now, json.dumps({"lv": {"time_stop_sessions": 40}})))
     conn.commit()
-    mk = TR.mark(conn, "AAA", "near", fill_price=101.5, now=datetime(2026, 12, 7, 14, 0, tzinfo=IST))
+    try:
+        TR.mark(conn, "AAA", "near", fill_price=101.5, quantity=-5)
+        eq = None
+    except TR.MarkError as exc:
+        eq = exc.code
+    check("a quantity that is not a positive number is refused (bad_quantity) and opens nothing", eq == "bad_quantity", str(eq))
+    mk = TR.mark(conn, "AAA", "near", fill_price=101.5, now=datetime(2026, 12, 7, 14, 0, tzinfo=IST), quantity=50)
     check("'I took this' with a fill opens the USER trade at the fill; R = fill - the card's stop (6.5)", mk["origin"] == "user" and mk["entry_price"] == 101.5 and mk["initial_stop"] == 95.0 and abs(mk["r_unit"] - 6.5) < 1e-9, str(mk))
     try:
         TR.mark(conn, "AAA", "near")
@@ -316,6 +335,9 @@ else:
         e3 = exc.code
     check("a fill at or below the stop is refused", e3 in ("fill_at_or_below_stop", "already_marked"), str(e3))
     out = TR.read_trades(conn, now=datetime(2026, 12, 9, 20, 0, tzinfo=IST))
+    ut = [t for t in out["trades"] if t["origin"] == "user"]
+    at = [t for t in out["trades"] if t["origin"] == "auto"]
+    check("rupees only on a 'your trade' row (owner 12 Dec): quantity 50 gives risk_rupees 50 x 6.5 = 325 and a pnl_rupees field; algorithmic rows carry no rupee fields", ut and ut[0]["quantity"] == 50 and ut[0]["risk_rupees"] == 325.0 and "pnl_rupees" in ut[0] and all("pnl_rupees" not in t and "quantity" not in t and "risk_rupees" not in t for t in at), str((ut[:1], at[:1])))
     badges = sorted((t["symbol"], t["origin"], t["badge"]) for t in out["trades"])
     check("both trades are served, never conflated: one 'algorithmic' and one 'your trade' for AAA", badges == [("AAA", "auto", "algorithmic"), ("AAA", "user", "your trade")], str(badges))
     auto = next(t for t in out["trades"] if t["origin"] == "auto")

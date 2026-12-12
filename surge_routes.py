@@ -5,7 +5,7 @@ affect the live service. Read-only apart from starting the report job; publishes
   GET  /jobs/surge-report   latest stored report (engine_settings key surge_report), or {"report": null} before the first run
   GET  /jobs/surge-live     last price / day change for the report's symbols (read-only, one batched Upstox call, 20 s cache)
   GET  /jobs/surge-trades   Item 9b: open and recently closed trades with events (SURGE_V3_TRADES; {"mode": "off"} when off)
-  POST /jobs/surge-trades/mark   "I took this" {symbol, horizon, fill_price?}; POST /jobs/surge-trades/close {id, exit_price?} (your own trades only)
+  POST /jobs/surge-trades/mark   "I took this" {symbol, horizon, fill_price?, quantity?}; POST /jobs/surge-trades/close {id, exit_price?} (your own trades only)
   POST /jobs/surge-scan     start a report run now (background process, returns at once); 409 when a validation run is in progress
 """
 from __future__ import annotations
@@ -121,7 +121,7 @@ def register(app, require_internal_key, store=None):
 
     @app.post("/jobs/surge-trades/mark")
     async def surge_trades_mark(request: Request):
-        """"I took this": body {symbol, horizon, fill_price?}. Opens the USER trade at the card's original levels (entry = the fill when given). 409 with a reason when refused."""
+        """"I took this": body {symbol, horizon, fill_price?, quantity?}. Opens the USER trade at the card's original levels (entry = the fill when given). 409 with a reason when refused."""
         require_internal_key(request)
         import surge_trades as TR
         try:
@@ -134,7 +134,7 @@ def register(app, require_internal_key, store=None):
         from ingest import connect
         conn = connect()
         try:
-            return TR.mark(conn, sym, hn, (body or {}).get("fill_price"))
+            return TR.mark(conn, sym, hn, (body or {}).get("fill_price"), quantity=(body or {}).get("quantity"))
         except TR.MarkError as exc:
             raise HTTPException(409, {"code": exc.code, "message": str(exc)})
         finally:

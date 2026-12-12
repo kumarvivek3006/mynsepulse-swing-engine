@@ -623,6 +623,14 @@ def start() -> BackgroundScheduler | None:
         return None
 
     _scheduler = BackgroundScheduler(timezone=IST)
+    try:                                              # one line with the effective Surge switch states (read in this process, only these names): how a deploy is verified without reading the variable list
+        import json as _json
+        import surge_confluence, surge_d1_live, surge_report, surge_trades, surge_v3
+        log.info("SURGE|SWITCHES|%s", _json.dumps({"phase1": surge_v3.master(), "trades": surge_trades.mode(), "d1_live": surge_d1_live.modes(),
+                                                   "d1_master": os.environ.get("SURGE_P0_D1_LIVE", "off") or "off", "d1_warn_legs": list(surge_d1_live.warn_legs()),
+                                                   "confluence_weight": surge_confluence.weight(), "max_rows": surge_report.MAX_ROWS}, sort_keys=True, separators=(",", ":")))
+    except Exception:                                 # noqa: BLE001
+        log.exception("SURGE|SWITCHES line failed (scheduler unaffected)")
     for slot, (hhmm, fn) in SLOTS.items():
         hour, minute = (int(x) for x in hhmm.split(":"))
         _scheduler.add_job(

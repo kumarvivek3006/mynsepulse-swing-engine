@@ -8,12 +8,12 @@ D1 v5 (shadow, `surge_p0.py`) logged what the live funnel would keep if its elim
   notact  SURGE_P0_D1_NOTACT   `not_actionable` rows (3% below the 52-week high and no 6-month RS high) are KEPT as WATCHLIST rows, floor 0.25R, `d1_converted: ["not_actionable"]`, with their distance below the high
   stage   SURGE_P0_D1_STAGE    `failed_stage` Stage 1 on NEAR and MEDIUM (long already passes Stage 1) is KEPT as a WATCHLIST row tagged `stage_path: "graduate"`, floor 0.25R. Stage 3 and Stage 4 stay
                                setup-validity rejects (`failed_stage`, counted). THE CORE DESK IS ARCHIVED: a graduate is a labelled, floor-sized watchlist row on the existing range-band trigger, not a Core route.
-  rsi     SURGE_P0_D1_RSI      the exhaustion gate's legs named in SURGE_P0_D1_WARN_LEGS (default `rsi` only: RSI above 75 / 80) stop EXCLUDING and become a warning (`exhaustion_warning`) when they are the ONLY
-                               failing legs. Any other failing leg (extension, up_streak, parabolic, climax, divergence) still excludes. `exhaustion_pass` stays true on a warned row.
+  rsi     SURGE_P0_D1_RSI      the exhaustion gate's legs named in SURGE_P0_D1_WARN_LEGS (default `rsi,extension` per R-42: RSI above 75 / 80, price too far above the 50-day EMA) stop EXCLUDING and become a warning (`exhaustion_warning`) when they are the ONLY
+                               failing legs. Any other failing leg (up_streak, parabolic, climax, divergence) still excludes. `exhaustion_pass` stays true on a warned row.
 
   SURGE_P0_D1_LIVE = off | on, default OFF. It does NOT follow the Phase 1 master. A sub-switch that is not set follows SURGE_P0_D1_LIVE; one that is set overrides it. An invalid value is off, at ERROR.
   With every switch off the report is byte-identical to the report without this module (the golden hash). With a conversion on, every row that was surfaced before is unchanged except its place in the order and the
-  Tier C floor; the rows added are the converted ones, listed AFTER the rows the live report would have shown (the 60-row display cap never pushes an existing row out), each carrying `d1_converted`.
+  Tier C floor; the rows added are the converted ones, placed by conviction like every other row (R-46: no sort-last, display cap 100), each carrying `d1_converted` (the UI's CONVERTED badge).
   While any conversion is on, the D1 / D2 shadow ledger is not kept (its "restored" sets would no longer be restored); a `SURGE|D1LIVE|SUMMARY` line per horizon says what was converted.
 Writes nothing but the report rows and log lines. No table, no migration. Rollback: set SURGE_P0_D1_LIVE=off.
 """
@@ -54,10 +54,13 @@ def modes(env=None) -> dict:
     return out
 
 
+DEFAULT_WARN_LEGS = "rsi,extension"                                            # R-42 (owner, 12 Dec 19:40 IST): rsi AND extension; divergence and volume climax stay blocks
+
+
 def warn_legs(env=None) -> tuple:
-    """The exhaustion legs that become warnings (default only `rsi`). An unknown leg name is logged at ERROR and ignored."""
+    """The exhaustion legs that become warnings (default `rsi,extension`; up_streak, parabolic, climax and divergence stay blocks). An unknown leg name is logged at ERROR and ignored."""
     env = os.environ if env is None else env
-    raw = (env.get("SURGE_P0_D1_WARN_LEGS") or "rsi")
+    raw = (env.get("SURGE_P0_D1_WARN_LEGS") or DEFAULT_WARN_LEGS)
     legs = tuple(x.strip().lower() for x in raw.split(",") if x.strip())
     bad = [x for x in legs if x not in EXH_LEGS]
     if bad:
