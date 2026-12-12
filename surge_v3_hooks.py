@@ -18,7 +18,7 @@ import surge_core as S
 import surge_v3 as V3
 
 log = logging.getLogger("surge.v3.hooks")
-PHASE1 = ("l10", "l11", "taxonomy", "confluence")
+PHASE1 = ("l10", "l11", "taxonomy", "confluence", "weighting")
 
 
 def modes(env=None) -> dict:
@@ -64,6 +64,51 @@ def shadow_conviction(cand: dict, ctx, i: int, hn: str, tiers: dict, m: dict) ->
            "mean_score_delta": round(float(np.mean(delta)), 3) if delta else None, "max_abs_score_delta": round(float(np.max(np.abs(delta))), 3) if delta else None,
            "entered": sorted(entered)[:25], "left": sorted(left)[:25]}
     V3.emit("L1011", out)
+    return out
+
+
+
+def shadow_weighting(ctx, hn: str, i: int, cand: dict, rows: list, tiers: dict, m: dict) -> dict | None:
+    """Non-discriminating layers at weight 0 in a SHADOW conviction (owner, 12 Dec; governing: improvisation not elimination - they stay computed and logged, never deleted). Layers 10 / 11 are scored here
+    with their normal weights so the score is the one `on` would produce. A layer is non-discriminating when its std on the SURFACED rows is under 5 (regime: its std over the last 250 scan days is, instead).
+    Returns the summary (also logged as SURGE|V3|WEIGHTING|) or None when off. Log only: neither `on` nor `shadow` changes a row, a tier or the report."""
+    if m.get("weighting", "off") == "off":
+        return None
+    import surge_coverage as CV
+    import surge_l10 as L10
+    import surge_l11 as L11
+    fns = {"price_action": L10.layer_price_action, "entry_refinement": L11.layer_entry_refinement}
+    full, errs = {}, 0
+    for s, (res, score, cov, st, b, j) in cand.items():
+        r2 = dict(res)
+        for n, fn in fns.items():
+            try:
+                r2[n] = fn(ctx, s, i, hn)
+            except Exception as exc:                                                # noqa: BLE001
+                errs += 1
+                _err("weighting", s, hn, exc)
+        full[s] = r2
+    surf = [full[r["symbol"]] for r in rows if r["symbol"] in full]
+    stats = CV.layer_stats(surf, hn)
+    flagged = {n for n, v in stats.items() if v["discriminating"] is False}
+    ts = CV.regime_series(ctx.panels.regime, i, hn)
+    if ts["non_discriminating"]:
+        flagged.add("regime")
+    zero = frozenset(flagged)
+    base, new = {}, {}
+    for s, (res, score, cov, st, b, j) in cand.items():
+        sc0, _c, _m = S.conviction(full[s], hn, "additive")
+        sc1, _c, _m = S.conviction(full[s], hn, "additive", zero)
+        base[s] = sc0 if sc0 is not None else score
+        new[s] = sc1 if sc1 is not None else base[s]
+    t0, t1 = S.assign_tiers(base), S.assign_tiers(new)
+    delta = [new[s] - base[s] for s in cand]
+    out = {"d": str(ctx.day(i)), "h": hn, "n_surfaced": len(surf), "layer_stats": stats, "regime_time_series": ts, "zero_weighted": sorted(zero), "candidates": len(cand), "errors": errs,
+           "weight_sum": sum(w[hn] for w in S.WEIGHTS.values()), "weight_sum_after_zeroing": sum(w[hn] for n_, w in S.WEIGHTS.items() if n_ not in zero),
+           "tier_changed_vs_l1011": sum(1 for s in cand if t0[s][0] != t1[s][0]), "would_enter": sum(1 for s in cand if t0[s][0] is None and t1[s][0] is not None),
+           "would_leave": sum(1 for s in cand if t0[s][0] is not None and t1[s][0] is None), "tier_changed_vs_live": sum(1 for s in cand if tiers[s][0] != t1[s][0]),
+           "mean_score_delta": round(float(np.mean(delta)), 3) if delta else None}
+    V3.emit("WEIGHTING", out)
     return out
 
 

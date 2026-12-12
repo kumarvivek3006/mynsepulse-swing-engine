@@ -135,5 +135,42 @@ check("the multiplier distribution only holds 0.25 / 0.5 / 1.0", all(set(c["cove
 surf = [json.loads(x.split("SURGE|SURFACED|", 1)[1]) for x in lines if x.startswith("SURGE|SURFACED|")]
 check("surfaced rows carry coverage_mult too", surf and all(x.get("coverage_mult") in (0.25, 0.5, 1.0) for x in surf), str(surf[:1]))
 
+print("5. the regime over time, zero-weighting in conviction, the shadow weighting hook")
+import pandas as pd
+flat = pd.DataFrame({"score": 60.0 + np.random.default_rng(2).normal(0, 1.0, 400)})
+wavy = pd.DataFrame({"score": 50.0 + 25.0 * np.sin(np.arange(400) / 20.0)})
+for hn_ in ("near", "medium", "long"):
+    f_ = CV.regime_series(flat, 399, hn_)
+    check(f"{hn_}: a regime that barely moves over 250 days (raw std ~1) is non-discriminating over time and zero-weighted", f_["non_discriminating"] is True and f_["n"] == 250 and f_["std"] < 5, str(f_))
+check("a regime that swings (std ~17) discriminates over time on the near horizon", CV.regime_series(wavy, 399, "near")["non_discriminating"] is False)
+lg = CV.regime_series(wavy, 399, "long")
+check("the horizon tilt shrinks the long-horizon score toward 50, so its std is the raw std x 0.5 (the rule is read on the score conviction uses; raw std shown beside it)", abs(lg["std"] - 0.5 * lg["raw_std"]) < 0.05, str(lg))
+check("fewer than 60 days of history: no verdict, not flagged", CV.regime_series(wavy, 30, "near")["verdict"] == "insufficient_history" and CV.regime_series(wavy, 30, "near")["non_discriminating"] is False)
+check("the window is the last 250 days ending at day i (earlier swings do not count)", CV.regime_series(pd.DataFrame({"score": np.concatenate([50 + 25 * np.sin(np.arange(300) / 5.0), np.full(250, 60.0)])}), 549, "near")["non_discriminating"] is True)
+full_ = res_of(regime=70, sector=50, fundamental=60, rs=80, accumulation=50, smart_money=40, stage=80, technical=60, price_action=98, entry_refinement=50)
+c0 = S.conviction(full_, "near", "additive")
+c1 = S.conviction(full_, "near", "additive", frozenset({"regime"}))
+exp = sum(S.WEIGHTS[n]["near"] * full_[n].score for n in S.WEIGHTS if n != "regime") / sum(S.WEIGHTS[n]["near"] for n in S.WEIGHTS if n != "regime")
+check("conviction with a layer at weight 0 is the weighted mean without it; coverage is over the remaining weight; the default (empty set) is unchanged", abs(c1[0] - exp) < 1e-9 and abs(c1[1] - 1.0) < 1e-9 and c0 == S.conviction(full_, "near", "additive") and abs(c0[0] - c1[0]) > 1e-6)
+import surge_v3_hooks as HK
+check("the weighting component is a Phase 1 component with its own switch, log only", "weighting" in HK.PHASE1 and V3.COMPONENTS["weighting"] == "SURGE_V3_WEIGHTING")
+hh = {}
+for mode in ("off", "shadow"):
+    os.environ.pop("SURGE_V3_PHASE1", None)
+    if mode == "shadow":
+        os.environ["SURGE_V3_PHASE1"] = "shadow"
+    S.MIN_COVERAGE = 0.6
+    P0.MODE = V3.log_only(V3.resolve("hardzero"))
+    cap.lines.clear()
+    outw = R.compute(ctx)
+    hh[mode] = hashlib.sha256(json.dumps(outw, default=str).encode()).hexdigest()
+    if mode == "shadow":
+        wl = [json.loads(x.split("SURGE|V3|WEIGHTING|", 1)[1]) for x in cap.lines if x.startswith("SURGE|V3|WEIGHTING|")]
+check("master shadow: the report is byte-identical to off (the weighting is log only)", hh["off"] == hh["shadow"], str(hh))
+check("one WEIGHTING line per horizon with candidates: per-layer stats, the regime time series, the zero-weighted set, weight sums, tier changes", len(wl) >= 1 and all({"layer_stats", "regime_time_series", "zero_weighted", "weight_sum", "tier_changed_vs_live"} <= set(w) and w["weight_sum"] == 100 for w in wl), str(len(wl)))
+check("a zero-weighted layer is still in the log with its stats (kept as a diagnostic, never deleted)", all(set(w["zero_weighted"]) <= set(w["layer_stats"]) | {"regime"} and "regime" in w["layer_stats"] for w in wl))
+check("the weight sum after zeroing falls by exactly the zeroed layers' weights", all(w["weight_sum_after_zeroing"] == w["weight_sum"] - sum(S.WEIGHTS[n][w["h"]] for n in w["zero_weighted"]) for w in wl))
+os.environ.pop("SURGE_V3_PHASE1", None)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

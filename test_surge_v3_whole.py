@@ -252,6 +252,10 @@ check("n < 100 is INCONCLUSIVE in every cell, never a pass", MB.stat([0.5] * 99)
 check("all cells on this small sample are inconclusive (the rule does its job)", a["baseline"]["verdict"] == "inconclusive" and all(v["verdict"] == "inconclusive" for t in (a["l11"], a["l10"], a["confluence"]) for v in t.values()))
 cl_ = a["coverage_layers"]
 check("the per-layer report on surfaced rows: weight sum 100 per horizon, mean / std / scans under the bar for every layer, Layers 10 and 11 marked as not counting toward coverage, the multiplier distribution", cl_["weight_sum"] == {"near": 100, "medium": 100, "long": 100} and set(cl_["layers"]) == set(__import__("surge_core").WEIGHTS) and cl_["layers"]["price_action"]["counts_toward_coverage"] is False and cl_["layers"]["rs"]["counts_toward_coverage"] is True and set(cl_["surfaced_mult_dist"]) == {"0.25", "0.5", "1.0"}, str(cl_["weight_sum"]))
+v4_ = a["variant4_t1_r"]
+check("variant 4's T1 in R for Archetype A is reported at 1.0x / 1.5x / 2.0x with the share under 1R, and the >30% flag with the default candidates is an explicit field", set(v4_["by_multiple"]) == {"1.0x", "1.5x", "2.0x"} and v4_["threshold"] == 0.30 and "flag_over_30pct_under_1R" in v4_ and "default_candidates" in v4_ and all("share_under_1R" in v for v in v4_["by_multiple"].values()), str(v4_))
+rt_ = a["regime_time_series"]
+check("the regime's time-series std over the last 250 scan days is reported per horizon with the verdict", set(rt_) <= {"near", "medium", "long"} and len(rt_) >= 1 and all("latest" in v and "days_non_discriminating" in v for v in rt_.values()), str(rt_)[:200])
 check("the OBV check runs and decides on |rho| < 0.5", MB.obv_correlation(lctx, stride=60)["decision"] is not None)
 check("spearman is exact on a monotone pair and None on too few points", MB.spearman(list(range(20)), [x * 2 for x in range(20)]) == 1.0 and MB.spearman([1, 2], [1, 2]) is None)
 

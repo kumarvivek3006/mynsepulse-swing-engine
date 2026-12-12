@@ -113,7 +113,8 @@ def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> lis
     ix = full_ctx.data.index_close
     recs = []
     for di, d in enumerate(as_of_dates):
-        out = R.compute(ctx_at(full_ctx, d))
+        cx = ctx_at(full_ctx, d)
+        out = R.compute(cx)
         for hn, hz in out["horizons"].items():
             for row in hz["ready"] + hz["watchlist"]:
                 b = full_bars.get(row["symbol"])
@@ -127,7 +128,8 @@ def collect(full_ctx, as_of_dates, policy=None, cost=None, progress=None) -> lis
                 rec = {"day": str(out["as_of"]), "symbol": row["symbol"], "horizon": hn, "tier": row.get("tier"), "status": row.get("status"), "trigger_type": row.get("trigger_type"),
                        "filled": not tr.skipped, "skipped": tr.skipped, "r": None if tr.skipped else float(tr.r), "r_gross": None if tr.skipped else float(tr.r_gross),
                        "rs": _score(row.get("layer_breakdown"), "rs"), "score": row.get("score"),
-                       "layers": {n: _score(row.get("layer_breakdown"), n) for n in SC.WEIGHTS}}
+                       "layers": {n: _score(row.get("layer_breakdown"), n) for n in SC.WEIGHTS},
+                       "regime_ts": CV.regime_series(cx.panels.regime, len(cx.panels.regime) - 1, hn)}
                 # --- Layer 10 / 11 on the bars as of the report day
                 a10 = L10.assess(b, j, ix)
                 a11 = L11.assess(b, j, row.get("entry_price"))
@@ -239,6 +241,25 @@ def analyze(recs: list[dict]) -> dict:
     out["no_structural_target"] = {"by_setup": {tg: {"n": sum(1 for e in so if e["tag"] == tg), "hit": sum(1 for e in so if e["tag"] == tg and e["reason"] == "no_structural_target")} for tg in tags_seen},
                                    "archetype_a_breakouts": len(brk), "archetype_a_hit": nst, "archetype_a_share": None if not brk else nst / len(brk),
                                    "measured_move_required": bool(brk and nst / len(brk) > 0.05), "sample_note": "inconclusive (n < 100 breakouts)" if len(brk) < 100 else "n >= 100"}
+    # variant 4 (measured move): the distribution of T1 in R for Archetype A (tag breakout) and the share under 1.0R; over 30% at 1.0x base height = the base is too small in Indian-market practice, 1.5x / 2.0x becomes the default
+    def _r_dist(pname):
+        xs = [r["t1v"][pname]["rr_t1"] for r in recs if r.get("t1v") and r["t1v"][pname]["tag"] == "breakout" and r["t1v"][pname]["rr_t1"] is not None]
+        if not xs:
+            return {"n": 0, "share_under_1R": None, "quantiles": None}
+        q = np.percentile(xs, [10, 25, 50, 75, 90])
+        return {"n": len(xs), "share_under_1R": float(np.mean([x < 1.0 for x in xs])), "mean": float(np.mean(xs)), "quantiles": {"p10": float(q[0]), "p25": float(q[1]), "p50": float(q[2]), "p75": float(q[3]), "p90": float(q[4])}}
+    dists = {p: _r_dist(p) for p in ("floor1.5_ceil3_mm", "mm_1.5x", "mm_2.0x")}
+    base_ = dists["floor1.5_ceil3_mm"]
+    out["variant4_t1_r"] = {"by_multiple": {"1.0x": dists["floor1.5_ceil3_mm"], "1.5x": dists["mm_1.5x"], "2.0x": dists["mm_2.0x"]}, "threshold": 0.30,
+                            "flag_over_30pct_under_1R": bool(base_["share_under_1R"] is not None and base_["share_under_1R"] > 0.30),
+                            "default_candidates": [k for k, v in (("1.5x", dists["mm_1.5x"]), ("2.0x", dists["mm_2.0x"])) if v["share_under_1R"] is not None and v["share_under_1R"] <= 0.30],
+                            "sample_note": "inconclusive (n < 100 Archetype A breakouts)" if base_["n"] < 100 else "n >= 100"}
+    # regime over time (owner, 12 Dec 13:10): std of the horizon-tilted regime score over the last 250 scan days, per horizon, at each report day
+    rts = {}
+    for r in recs:
+        rts.setdefault(r["horizon"], {})[r["day"]] = r["regime_ts"]
+    out["regime_time_series"] = {h: {"days_measured": len(v), "std_min": min([x["std"] for x in v.values() if x["std"] is not None], default=None), "std_max": max([x["std"] for x in v.values() if x["std"] is not None], default=None),
+                                      "latest": v[sorted(v)[-1]], "days_non_discriminating": sum(1 for x in v.values() if x["non_discriminating"])} for h, v in rts.items()}
     # per-layer mean / std / discrimination on the SURFACED rows (owner, 12 Dec): pooled per horizon, and the share of scans (report day x horizon) in which the layer's std was under the bar
     scans = {}
     for r in recs:
@@ -334,6 +355,13 @@ def report(a: dict, obv: dict | None = None) -> str:
     ns_ = a["no_structural_target"]
     L.append(f"no_structural_target (structure-only variant): per setup {ns_['by_setup']}; Archetype A breakouts {ns_['archetype_a_breakouts']}, hit {ns_['archetype_a_hit']} "
              f"({'n/a' if ns_['archetype_a_share'] is None else format(ns_['archetype_a_share'], '.1%')}) -> measured-move variant {'REQUIRED (over 5%)' if ns_['measured_move_required'] else 'not required'} [{ns_['sample_note']}]")
+    v4 = a["variant4_t1_r"]
+    L.append("Variant 4 (measured move) T1 in R, Archetype A (breakout) setups: " + "; ".join(
+        f"{k}: n {v['n']}, under 1R " + ("n/a" if v["share_under_1R"] is None else format(v["share_under_1R"], ".1%")) + ("" if not v["quantiles"] else ", R p10/p50/p90 " + "/".join(format(v["quantiles"][q], ".2f") for q in ("p10", "p50", "p90")))
+        for k, v in v4["by_multiple"].items()))
+    L.append(f"  FLAG over 30% of Archetype A under 1.0R at 1.0x base height: {'YES - 1.5x / 2.0x becomes the default; candidates under 30%: ' + str(v4['default_candidates']) if v4['flag_over_30pct_under_1R'] else 'no'} [{v4['sample_note']}]")
+    L.append("Regime over time (std of the horizon-tilted score over the last 250 scan days; under 5 = zero-weighted in conviction, still logged): " + "; ".join(
+        f"{h}: latest std {v['latest']['std']} (raw {v['latest']['raw_std']}, n {v['latest']['n']}) {v['latest']['verdict']}; range {v['std_min']}-{v['std_max']}, {v['days_non_discriminating']}/{v['days_measured']} report days under the bar" for h, v in a["regime_time_series"].items()))
     cv = a["coverage_layers"]
     L.append(f"Layer 14 weight sum per horizon (Layers 10 and 11 counted): {cv['weight_sum']}. Per-layer score on SURFACED rows (std bar {cv['std_min']}, exempt {cv['std_exempt']}), {cv['scans']} scans:")
     for n_, v in cv["layers"].items():

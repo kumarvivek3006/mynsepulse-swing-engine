@@ -534,6 +534,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                                **({"excluded": excluded[:MAX_ROWS], "watch_groups": watch_groups} if TT_MODE == "on" else {}),
                                "coverage_pct_range": [min(covs), max(covs)] if covs else None, "rejected_by_risk_cap": rejects[:CAP_REJECTS_MAX],
                                "rejection_line": rejection_line(counts)}
+        if v3_any and v3m.get("weighting", "off") != "off":                                                   # non-discriminating layers at weight 0 in a shadow conviction: log only
+            try:
+                V3H.shadow_weighting(ctx, hn, i, cand, rows, tiers, v3m)
+            except Exception:                                                                 # noqa: BLE001
+                log.exception("SURGE|V3|ERROR|shadow_weighting %s", hn)
         d1_recs = P0.shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, {r["symbol"] for r in rows}, counts)    # shadow log lines only; never raises, never touches `out`
         SZ.shadow_horizon(ctx, hn, i, as_of, cand, rows, skipped, d1_recs)                              # D2 sizing v2 shadow (SURGE_P0_SIZINGV2): log lines only
     out["summary"] = summary(out)

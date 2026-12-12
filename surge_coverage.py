@@ -18,6 +18,7 @@ import os
 import numpy as np
 
 import surge_core as S
+from surge_layers_a import REGIME_TILT
 
 STD_MIN = float(os.environ.get("SURGE_COVERAGE_STD_MIN", "5.0"))
 EXEMPT = tuple(x for x in os.environ.get("SURGE_COVERAGE_STD_EXEMPT", "regime").replace(" ", "").split(",") if x)
@@ -86,3 +87,23 @@ def describe(res: dict, horizon: str, excluded: set[str] | frozenset = frozenset
     """The per-row log fields: coverage_v2, coverage_mult, the layers excluded as non-discriminating, the counted layers that did not score."""
     cov, missing = coverage_v2(res, horizon, excluded)
     return {"coverage_v2": None if cov is None else round(100.0 * cov, 1), "coverage_mult": coverage_mult(cov), "cov_excluded": sorted(excluded), "cov_missing": missing}
+
+
+REGIME_TS_DAYS = int(os.environ.get("SURGE_REGIME_TS_DAYS", "250"))
+REGIME_TS_MIN_DAYS = int(os.environ.get("SURGE_REGIME_TS_MIN_DAYS", "60"))
+
+
+def regime_series(rg, i: int, horizon: str, days: int | None = None) -> dict:
+    """The regime layer's variance over TIME (owner, 12 Dec 13:10 IST): std of its score over the last `days` (250) scan days ending at day i, on the 0-100 scale. The score conviction uses is the
+    HORIZON-TILTED one (50 + tilt x (raw - 50); tilt near 1.0, medium 0.8, long 0.5), so the rule is read on that, with the raw std reported beside it. std < 5 = non-discriminating over time = zero-weighted in
+    conviction (still logged). Fewer than REGIME_TS_MIN_DAYS days of history = no verdict (not flagged). `rg` = the regime frame (panels.regime, a 'score' column per day)."""
+    days = REGIME_TS_DAYS if days is None else days
+    lo = max(0, i - days + 1)
+    raw = np.asarray(rg["score"].iloc[lo:i + 1], dtype=float)
+    raw = raw[np.isfinite(raw)]
+    if len(raw) < REGIME_TS_MIN_DAYS:
+        return {"n": int(len(raw)), "raw_std": None, "std": None, "non_discriminating": False, "verdict": "insufficient_history"}
+    til = 50.0 + REGIME_TILT[horizon] * (raw - 50.0)
+    sd = float(np.std(til))
+    return {"n": int(len(raw)), "raw_std": round(float(np.std(raw)), 2), "std": round(sd, 2), "mean": round(float(np.mean(til)), 2), "non_discriminating": bool(sd < STD_MIN),
+            "verdict": "non-discriminating over time: zero-weighted in conviction, still logged" if sd < STD_MIN else "discriminates over time"}

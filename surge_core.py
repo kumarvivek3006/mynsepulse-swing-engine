@@ -89,12 +89,15 @@ class AsOf:
         return self.upto(d)[-n:]
 
 
-def conviction(results: dict[str, LayerResult], horizon: str, mode: str = "additive") -> tuple[float | None, float, list[str]]:
+def conviction(results: dict[str, LayerResult], horizon: str, mode: str = "additive", zero_weight: frozenset = frozenset()) -> tuple[float | None, float, list[str]]:
     """(score 0-100 or None, coverage 0-1, missing layers). additive = weighted mean over the layers that scored (the order's weight table);
-    geometric = weighted geometric mean (the order says 'multiplicative'; both are computed in the backtest and the data decides). Gates carry no weight."""
-    wsum = sum(w[horizon] for w in WEIGHTS.values())
+    geometric = weighted geometric mean (the order says 'multiplicative'; both are computed in the backtest and the data decides). Gates carry no weight.
+    `zero_weight` = layers carried at weight 0 for this call (a non-discriminating layer, owner 12 Dec): still computed and logged by the caller, they neither lift the score nor count in coverage. Empty = unchanged."""
+    wsum = sum(w[horizon] for n, w in WEIGHTS.items() if n not in zero_weight)
     have, missing = [], []
     for name, w in WEIGHTS.items():
+        if name in zero_weight:
+            continue
         r = results.get(name)
         if r is None or r.score is None:
             missing.append(name)
