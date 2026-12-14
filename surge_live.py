@@ -20,11 +20,15 @@ MAX_SYMBOLS = 150
 _cache: dict = {"key": None, "at": 0.0, "payload": None}
 
 
-def report_symbols(report: dict | None) -> list[str]:
-    """Distinct symbols on the stored report's ready and watchlist lists, ready first, capped."""
-    if not report:
-        return []
+def report_symbols(report: dict | None, extra=()) -> list[str]:
+    """Distinct symbols on the stored report's ready and watchlist lists, ready first, capped. `extra` (the symbols of open trades, 15 Dec) come FIRST so the cap can never drop one: an open
+    trade needs a live price whether or not today's report still lists the symbol."""
     seen: dict[str, None] = {}
+    for s in extra or ():
+        if s:
+            seen.setdefault(str(s), None)
+    if not report:
+        return list(seen)[:MAX_SYMBOLS]
     for status in ("ready", "watchlist"):
         for h in (report.get("horizons") or {}).values():
             for r in h.get(status) or []:
@@ -65,10 +69,10 @@ def parse_quotes(rows: list[tuple[str, str]], quotes: dict) -> tuple[list[dict],
     return out, unmatched
 
 
-def build(report: dict | None, key_rows: list[tuple[str, str]], fetch_quotes, now: datetime | None = None, use_cache: bool = True) -> dict:
+def build(report: dict | None, key_rows: list[tuple[str, str]], fetch_quotes, now: datetime | None = None, use_cache: bool = True, extra_symbols=()) -> dict:
     """fetch_quotes(list[instrument_key]) -> dict. Never raises: a failed fetch is reported in `error` and the cards keep their stored levels."""
     now = now or datetime.now(IST)
-    syms = report_symbols(report)
+    syms = report_symbols(report, extra_symbols)
     cache_key = (str((report or {}).get("as_of")), tuple(sorted(s for s, _ in key_rows)))
     if use_cache and _cache["key"] == cache_key and time.time() - _cache["at"] < CACHE_SECONDS and _cache["payload"] is not None:
         return {**_cache["payload"], "cached": True}

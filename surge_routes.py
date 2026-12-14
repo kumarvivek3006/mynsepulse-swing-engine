@@ -89,7 +89,9 @@ def register(app, require_internal_key, store=None):
         conn = connect()
         try:
             rep = R.read_latest(conn)
-            syms = SL.report_symbols(rep)
+            import surge_trades as TR
+            held = TR.open_symbols(conn)                          # open trades are priced even when today's report no longer lists the symbol
+            syms = SL.report_symbols(rep, held)
             rows: list[tuple[str, str]] = []
             if syms:
                 with conn.cursor() as cur:
@@ -103,7 +105,7 @@ def register(app, require_internal_key, store=None):
                 raise RuntimeError("token store not available to the surge routes")
             from upstox_client import UpstoxClient
             return UpstoxClient(store=store).quotes(keys)
-        return SL.build(rep, rows, fetch)
+        return SL.build(rep, rows, fetch, extra_symbols=held)
 
     @app.get("/jobs/surge-trades")
     def surge_trades_read(request: Request):

@@ -60,5 +60,43 @@ p5 = SL.build({**rep, "as_of": "2026-12-05"}, rows, fetch, now=mon_open)
 check("a failed fetch is not cached", p5["error"] is None and p5["matched"] == 2)
 check("empty report: empty answer, no broker call", (lambda n0: (SL.build(None, [], fetch, now=mon_open, use_cache=False)["quotes"] == [] and len(calls) == n0))(len(calls)))
 
+# ------------------------------------------------------------------------------------------------ open trades are priced (15 Dec): extra symbols first, never dropped by the cap
+check("extra symbols (open trades) come first and are distinct", SL.report_symbols(rep, ["ZZZ", "AAA"]) == ["ZZZ", "AAA", "BBB", "CCC", "DDD"], str(SL.report_symbols(rep, ["ZZZ", "AAA"])))
+many = {"horizons": {"near": {"ready": [{"symbol": f"S{i}"} for i in range(400)], "watchlist": []}}}
+check("the cap never drops an open trade's symbol", SL.report_symbols(many, ["HELD"])[0] == "HELD" and len(SL.report_symbols(many, ["HELD"])) == SL.MAX_SYMBOLS)
+check("no report but an open trade: the trade's symbol is still asked for", SL.report_symbols(None, ["SONACOMS"]) == ["SONACOMS"])
+check("no extras: unchanged", SL.report_symbols(rep) == ["AAA", "BBB", "CCC", "DDD"])
+calls2 = []
+def fetch2(keys):
+    calls2.append(list(keys))
+    return {"NSE_EQ:HELD": {"instrument_token": "KH", "last_price": 978.0, "ohlc": {"close": 982.6}}}
+ph = SL.build({"as_of": "2026-12-14", "horizons": {}}, [("HELD", "KH")], fetch2, now=mon_open, use_cache=False, extra_symbols=["HELD"])
+check("an open trade absent from the report still gets a live quote", ph["matched"] == 1 and ph["quotes"][0]["symbol"] == "HELD" and ph["quotes"][0]["ltp"] == 978.0 and ph["requested"] == 1, str(ph))
+
+import surge_trades as TR
+class _Cur:
+    def __init__(self, rows, boom=False): self.rows, self.boom, self.sql = rows, boom, None
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, params=None):
+        if self.boom and "distinct symbol" in sql: raise RuntimeError("db down")
+        self.sql = sql
+    def fetchall(self): return self.rows
+class _Conn:
+    def __init__(self, rows, boom=False): self.rows, self.boom, self.rolled = rows, boom, False
+    def cursor(self): return _Cur(self.rows, self.boom)
+    def commit(self): pass
+    def rollback(self): self.rolled = True
+_old = os.environ.get("SURGE_V3_TRADES")
+os.environ.pop("SURGE_V3_TRADES", None)
+TR._ensured.add(TR.T)
+check("trades switch off: no open symbols, no query", TR.open_symbols(_Conn([("X",)])) == [])
+os.environ["SURGE_V3_TRADES"] = "shadow"
+check("shadow: the distinct symbols of ACTIVE trades", TR.open_symbols(_Conn([("SONACOMS",), ("TITAN",)])) == ["SONACOMS", "TITAN"])
+bc = _Conn([], boom=True)
+check("a database error returns [] and rolls back, never raises", TR.open_symbols(bc) == [] and bc.rolled is True)
+if _old is None: os.environ.pop("SURGE_V3_TRADES", None)
+else: os.environ["SURGE_V3_TRADES"] = _old
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

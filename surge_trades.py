@@ -627,6 +627,24 @@ def update_all(conn, today: date | None = None) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ the read side (the trades route)
+def open_symbols(conn) -> list[str]:
+    """Distinct symbols of ACTIVE trades, for the live-quote route (an open trade is priced whether or not today's report lists it). [] when the switch is off or on any error: never raises."""
+    if mode() == "off":
+        return []
+    try:
+        ensure_schema(conn)
+        with conn.cursor() as cur:
+            cur.execute(f"select distinct symbol from {T} where state = 'ACTIVE' order by symbol")
+            return [r[0] for r in cur.fetchall()]
+    except Exception:                                                              # noqa: BLE001
+        log.exception("open trade symbols unavailable")
+        try:
+            conn.rollback()
+        except Exception:                                                          # noqa: BLE001
+            pass
+        return []
+
+
 def read_trades(conn, now: datetime | None = None) -> dict:
     """Active trades plus those closed in the last 30 days, each with its events and the trail-history line. Two kinds side by side: `origin` auto ("algorithmic") and user ("your trade")."""
     m = mode()
