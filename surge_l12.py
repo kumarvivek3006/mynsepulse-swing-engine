@@ -12,7 +12,7 @@ What the live monitor does at 79e24f4 and what this adds. Pure functions; no I/O
      history exists to fit it); it is flagged in the report and env-overridable. Before f reaches MIN_FRAC the volume cannot be read at all, and the trigger waits (NOT TRIGGERED:
      too_early_for_volume_read); the next 15-minute poll asks again. An unknown volume (no quote volume, no 20 sessions of history) is NOT confirmed (volume_unavailable), never assumed.
      14 Dec 2026 (owner's order of 11:09 IST): the curve is a 26-point 15-minute table (`VOLUME_U_CURVE_TABLE`; the same values as the 12 Dec knots), `pace_ratio` is reported in every verdict, a row deferred ONLY for volume is `pending` (paused, not expired) until it confirms or
-     `VOLUME_HARD_DEADLINE` (10:30 IST, then `volume_never_confirmed`), and the next poll asks again. `setup_expired` is a separate rule (age in sessions under the trigger) and is NOT cured by volume: it is computed alongside, never caused by, the volume reason.
+     `VOLUME_HARD_DEADLINE` (15:30 IST, the close; the owner first said 10:30 and corrected it the same morning because a 10:30 cutoff would kill valid COFORGE-class setups: retry all day, expire at the close as `volume_never_confirmed`), and the next poll asks again. `setup_expired` is a separate rule (age in sessions under the trigger) and is NOT cured by volume: it is computed alongside, never caused by, the volume reason.
      The end-of-day confirmation is `eod_volume_confirmed` (the completed bar's relvol20 against the same threshold), used by the harness and the report, not by the monitor.
   2. VALIDITY WINDOWS for every trigger type (the monitor had one only for ARMED, `ARM_EXPIRY_SESSIONS` = 5). Stateless: the age of a setup is the number of consecutive sessions, ending at the
      report bar, whose close stayed under the trigger level and within NEAR_PCT (5%) of it; plus the sessions elapsed since the report. A setup older than its window has EXPIRED and does not
@@ -134,7 +134,7 @@ def parse_u_curve(raw: str | None) -> tuple[float, ...]:
 
 U_CURVE = parse_u_curve(os.environ.get("VOLUME_U_CURVE_TABLE"))
 VALIDITY_PAUSE_ON_VOLUME = _env_bool("VALIDITY_PAUSE_ON_VOLUME", True)          # owner, 14 Dec: a row deferred ONLY by volume is paused (not expired) until it confirms or VOLUME_HARD_DEADLINE
-VOLUME_HARD_DEADLINE = _env_clock("VOLUME_HARD_DEADLINE", time(10, 30))        # owner, 14 Dec: a row still unconfirmed at this time expires for the session (volume_never_confirmed)
+VOLUME_HARD_DEADLINE = _env_clock("VOLUME_HARD_DEADLINE", time(15, 30))        # owner, 14 Dec (corrected 11:25 IST: the first order said 10:30, which would have killed valid COFORGE-class setups): all-day retry, expire at the close
 VOLUME_REASONS = ("too_early_for_volume_read", "volume_pending")                # plus volume_below_*; none of these is a technical failure
 
 

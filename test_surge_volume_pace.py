@@ -1,6 +1,6 @@
 """
 Tests for the 14 Dec 2026 volume fix (owner's order of 14 Dec 11:09 IST): the 15-minute U-curve table, pace_ratio at every deferral and fire, the validity pause for rows deferred only by
-volume, the VOLUME_HARD_DEADLINE (10:30), retry every cycle, the new variable names, and what the fix does NOT do (a setup that is old by age stays expired).   python test_surge_volume_pace.py
+volume, the VOLUME_HARD_DEADLINE (15:30, the close), retry every cycle, the new variable names, and what the fix does NOT do (a setup that is old by age stays expired).   python test_surge_volume_pace.py
 Synthetic only.
 """
 from __future__ import annotations
@@ -97,7 +97,7 @@ m = reload_with(SURGE_V3_L12_VOL_X="1.8")
 check("the 12 Dec name SURGE_V3_L12_VOL_X still works when the new one is not set", m.VOL_X == 1.8)
 buf.truncate(0)
 m = reload_with(VOLUME_PACE_THRESHOLD="abc", VOLUME_HARD_DEADLINE="25:99", VALIDITY_PAUSE_ON_VOLUME="maybe")
-check("invalid values: loud ERROR for each and the defaults (1.5, 10:30, true)", m.VOL_X == 1.5 and m.VOLUME_HARD_DEADLINE.strftime("%H:%M") == "10:30" and m.VALIDITY_PAUSE_ON_VOLUME is True and buf.getvalue().count("using the default") == 3, buf.getvalue())
+check("invalid values: loud ERROR for each and the defaults (1.5, 15:30, true)", m.VOL_X == 1.5 and m.VOLUME_HARD_DEADLINE.strftime("%H:%M") == "15:30" and m.VALIDITY_PAUSE_ON_VOLUME is True and buf.getvalue().count("using the default") == 3, buf.getvalue())
 good = ",".join(str(x) for x in L12.DEFAULT_U_CURVE)
 m = reload_with(VOLUME_U_CURVE_TABLE=good.replace("0.08", "0.10", 1))
 check("a valid VOLUME_U_CURVE_TABLE replaces the curve (09:30 now reads 0.10)", m.U_CURVE[1] == 0.10 and abs(m.day_fraction(at("09:30")) - 0.10) < 1e-9)
@@ -107,7 +107,7 @@ check("a table of the wrong length: loud ERROR, default table", m.U_CURVE == m.D
 m = reload_with(VOLUME_U_CURVE_TABLE=good.replace("0.89", "0.50", 1))
 check("a decreasing table: default table", m.U_CURVE == m.DEFAULT_U_CURVE)
 L12 = reload_with()
-check("defaults restored: 1.5 / 5.0 / 10:30 / pause on", L12.VOL_X == 1.5 and L12.EVENT_VOL_X == 5.0 and L12.VOLUME_HARD_DEADLINE.strftime("%H:%M") == "10:30" and L12.VALIDITY_PAUSE_ON_VOLUME)
+check("defaults restored: 1.5 / 5.0 / 15:30 / pause on", L12.VOL_X == 1.5 and L12.EVENT_VOL_X == 5.0 and L12.VOLUME_HARD_DEADLINE.strftime("%H:%M") == "15:30" and L12.VALIDITY_PAUSE_ON_VOLUME)
 
 print("pace_ratio at every deferral and every fire")
 b, j = sitting(7)
@@ -122,24 +122,33 @@ check("a sleepy stock at 09:45 (pace 0.79) still fails: volume_below_1.5x, pendi
 v = L12.volume_check("event_gap", 6e5, b, j, at("09:45"))                     # pace 4.29 < 5
 check("an Event gap needs 5x pace: 4.29 fails, 6.0 passes", not v["confirmed"] and L12.volume_check("event_gap", 9e5, b, j, at("09:45"))["confirmed"])
 
-print("the hard deadline")
-v = L12.volume_check("breakout", 1.1e5, b, j, at("10:15"))
-check("10:15, unconfirmed: still pending (the row is paused, not expired)", v["pending"] and v["reason"].startswith("volume_below_"), str(v))
-v = L12.volume_check("breakout", 1.0e5, b, j, at("10:30"))
-check("10:30, unconfirmed: volume_never_confirmed, no longer pending", v["reason"] == "volume_never_confirmed" and not v["pending"] and not v["confirmed"], str(v))
-v = L12.volume_check("breakout", 2.0e5, b, j, at("10:30"))                     # fraction 0.28: 2e5/2.8e5 = 0.71
-check("a row that confirms on pace before the deadline is never touched by it (fires at 10:15 with pace 2.0)", L12.volume_check("breakout", 6e5, b, j, at("10:15"))["confirmed"])
-check("a row that confirms after 10:30 is not 'never confirmed': late fires pass if the pace holds (pace 2.14 at 10:30)", L12.volume_check("breakout", 6e5, b, j, at("10:30"))["confirmed"])
+print("the hard deadline: 15:30 (the close), all-day retry")
+from datetime import time as _t
+check("the default deadline is 15:30 (the owner's correction of 14 Dec 11:25 IST; 10:30 is no longer a default anywhere)", L12.VOLUME_HARD_DEADLINE == _t(15, 30))
+v = L12.volume_check("breakout", 1.0e5, b, j, at("10:30"))                     # fraction 0.28: pace 0.36
+check("10:30, unconfirmed: still pending (a COFORGE-class row retries; nothing expires at 10:30)", v["pending"] and v["reason"].startswith("volume_below_") and not v["confirmed"], str(v))
+v = L12.volume_check("breakout", 1.0e5, b, j, at("14:00"))                     # fraction 0.6525
+check("14:00, unconfirmed: still pending", v["pending"] and v["reason"].startswith("volume_below_"), str(v))
+v = L12.volume_check("breakout", 1.2e6, b, j, at("14:00"))                     # a genuine afternoon surge: pace 1.59 (fraction 0.757)
+check("a genuine afternoon volume surge confirms and fires (pace 1.59 at 14:00): the COFORGE class", v["confirmed"] and not v["pending"] and v["pace_ratio"] > 1.5, str(v))
+v = L12.volume_check("breakout", 0.8e6, b, j, at("14:00"))
+check("a fade does not fire (pace 1.06 at 14:00)", not v["confirmed"] and v["pending"], str(v))
+v = L12.volume_check("breakout", 1.0e5, b, j, at("15:15"))
+check("15:15, unconfirmed: still pending", v["pending"] and v["reason"].startswith("volume_below_"), str(v))
+v = L12.volume_check("breakout", 1.0e5, b, j, at("15:30"))
+check("15:30 (the last poll), unconfirmed: volume_never_confirmed, no longer pending (expires at the close)", v["reason"] == "volume_never_confirmed" and not v["pending"] and not v["confirmed"], str(v))
+check("a row that confirms at 15:30 still fires (the deadline never beats a confirmation)", L12.volume_check("breakout", 1.6e6, b, j, at("15:30"))["confirmed"])
 L12.VALIDITY_PAUSE_ON_VOLUME = False
 v = L12.volume_check("breakout", 1.0e5, b, j, at("13:00"))
 L12.VALIDITY_PAUSE_ON_VOLUME = True
 check("VALIDITY_PAUSE_ON_VOLUME=false: no pause, no deadline (the 12 Dec behaviour: volume_below until the close)", v["reason"].startswith("volume_below_") and not v["pending"], str(v))
-L12.VOLUME_HARD_DEADLINE = datetime.strptime("15:30", "%H:%M").time()
-v = L12.volume_check("breakout", 1.0e5, b, j, at("14:00"))
-L12.VOLUME_HARD_DEADLINE = datetime.strptime("10:30", "%H:%M").time()
-check("VOLUME_HARD_DEADLINE=15:30 restores all-day retry without code", v["pending"] and v["reason"].startswith("volume_below_"), str(v))
-v = L12.volume_check("breakout", None, b, j, at("11:00"))
-check("an unreadable volume stays volume_unavailable after the deadline (a technical failure, not a deferral)", v["reason"] == "volume_unavailable" and not v["pending"])
+L12.VOLUME_HARD_DEADLINE = _t(10, 30)
+v = L12.volume_check("breakout", 1.0e5, b, j, at("10:30"))
+v_ok = L12.volume_check("breakout", 6e5, b, j, at("10:30"))
+L12.VOLUME_HARD_DEADLINE = _t(15, 30)
+check("the mechanism still works for an owner who sets VOLUME_HARD_DEADLINE=10:30 (volume_never_confirmed; a confirmation still passes)", v["reason"] == "volume_never_confirmed" and not v["pending"] and v_ok["confirmed"], str(v))
+v = L12.volume_check("breakout", None, b, j, at("15:30"))
+check("an unreadable volume stays volume_unavailable at the deadline (a technical failure, not a deferral)", v["reason"] == "volume_unavailable" and not v["pending"])
 
 print("the verdict: pause, retry and what the fix does not do")
 item = {"symbol": "SONACOMS", "horizon": "near", "kind": "breakout", "trigger_price": 150.0, "row": {"trigger_type": "pullback_20ema"}}
@@ -150,7 +159,9 @@ a = L12.fire_verdict(item, dec, good, None, *y, 3e5, at("09:30"), AS_OF, TODAY)
 check("SONACOMS class (inside its window, early): deferred ONLY by volume, validity paused, no setup_expired", not a["triggered"] and a["reasons"] == ["too_early_for_volume_read"] and a["deferred_only_by_volume"] and a["validity_paused"] and a["validity"]["valid"], str(a))
 a2 = L12.fire_verdict(item, dec, good, None, *y, 3e5, at("09:45"), AS_OF, TODAY)
 check("the next 15-minute cycle asks again and the same row fires (retry every cycle)", a2["triggered"] and a2["reasons"] == [] and not a2["deferred_only_by_volume"], str(a2))
-a3 = L12.fire_verdict(item, dec, good, None, *y, 1.0e5, at("10:30"), AS_OF, TODAY)
+a3 = L12.fire_verdict(item, dec, good, None, *y, 1.0e5, at("15:30"), AS_OF, TODAY)
+a3b = L12.fire_verdict(item, dec, good, None, *y, 1.0e5, at("10:30"), AS_OF, TODAY)
+check("COFORGE class at 10:30 (valid setup, pace 0.36): deferred only by volume, still alive (retries until 15:30)", a3b["deferred_only_by_volume"] and a3b["validity_paused"] and a3b["reasons"][0].startswith("volume_below_"), str(a3b))
 check("never confirmed by the deadline: reason volume_never_confirmed, and no setup_expired is invented for it", a3["reasons"] == ["volume_never_confirmed"] and not a3["validity_paused"], str(a3))
 o = sitting(9)
 x = L12.fire_verdict(item, dec, good, None, *o, 3e5, at("09:30"), AS_OF, TODAY)
