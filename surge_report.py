@@ -43,6 +43,7 @@ import surge_levels as LV                                                       
 import surge_shadow_store  # noqa: F401  (installs the capture handler only when SURGE_P0_PERSIST=on)
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
 import surge_coil as COIL                                                           # COILING state + richer accumulation ingredients (SURGE_V3_COILING: off | shadow | on; unset = shadow when the master is on)
+import surge_legs as LEGS                                                           # R-72: pre-entry validity per trigger leg (SURGE_INVALID_GATE: off | shadow | on; off = the report without this module)
 import surge_d1_live as D1L                                                         # D1-LIVE conversions (SURGE_P0_D1_LIVE and per-conversion switches; all OFF by default; owner's approval needed to switch)
 
 log = logging.getLogger("surge.report")
@@ -418,6 +419,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     lv_on = LV.mode() == "on"                                                           # Item 9a: LATE rows keep the breakout-day levels (off = 2c5b677)
     d1m = D1L.modes()                                                                   # D1-LIVE: which eliminations become modifiers (all False = the report without this module)
     d1_any = any(d1m.values())
+    inv_mode, inv_cap = LEGS.mode(), LEGS.cap_invalid()                                  # R-72 (owner 15 Dec 03:36 IST): a pre-trigger row whose every leg is at or below its stop is INVALIDATED
     d1_legs = D1L.warn_legs() if d1m["rsi"] else ()
     coil_m = COIL.mode()                                                                 # COILING: off | shadow (logs only) | on (admits and annotates rows)
     coil_on = coil_m == "on"
@@ -645,6 +647,20 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
             if conv:                                                                     # D1-LIVE sizing (owner's ruling 15 Dec 03:20 IST): a converted pre-trigger WATCHLIST row is sized at the floor, its natural size is `on_trigger_size`
                 D1L.cap_pre_trigger(rows[-1], mult_before, coil_a["size"] if (coil_a is not None and (coil_via or conv)) else None)
+            if inv_mode != "off" and trig["status"] == "watchlist":                      # R-72: each trigger leg carries its own levels and is checked against the close
+                try:
+                    close_j = float(b.c[j])
+                    first = "armed_buystop" if armed else (tt["trigger_group"] if tt_on and tt["trigger_group"] != "pullback_20ema" else "pivot_break" if tt_on else "legacy_52w_breakout")
+                    legs = [LEGS.make_leg(first, lv, close_j, RISK_CAP[hn], inv_cap)]
+                    if tt_on and tt.get("pullback_zone"):
+                        lv_pb, _ = levels_for(b, j, float(tt["pullback_zone"]["reclaim"]), hn, trig)
+                        legs.append(LEGS.make_leg("pullback_reclaim", lv_pb, close_j, RISK_CAP[hn], inv_cap))
+                    if inv_mode == "on":
+                        LEGS.apply(rows[-1], legs)
+                    elif not any(g["valid"] for g in legs):
+                        log.info("SURGE|INVALID|SHADOW|%s", json.dumps({"symbol": s, "h": hn, "kind": legs[0]["invalid_kind"], "legs": [LEGS.public(g) for g in legs]}, sort_keys=True, separators=(",", ":"), default=str))
+                except Exception:                                                        # noqa: BLE001
+                    log.exception("SURGE|INVALID|ERROR|%s/%s", s, hn)
             P0.note(led, s, "surfaced", row=rows[-1])
             if v3_any:                                                                   # Phase 1: per-row components (log only in shadow; additive v3_* fields under `on`)
                 try:
@@ -668,6 +684,16 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if skipped:
                 sk = {id(r) for r in skipped}
                 rows = [r for r in rows if id(r) not in sk]
+        invalidated = []
+        if inv_mode == "on":                                                             # R-72: a row with no valid leg leaves WATCHLIST for EXCLUDED (kind `invalidated`), with its reason, logged per symbol
+            keep = []
+            for r in rows:
+                (invalidated.append(LEGS.as_excluded(r)) if r.get("invalidated") else keep.append(r))
+            rows = keep
+            (excluded if TT_MODE == "on" else skipped).extend(invalidated)
+            for r in invalidated:
+                log.info("SURGE|INVALID|%s", json.dumps({"as_of": str(as_of), "symbol": r["symbol"], "h": hn, "kind": r["invalid_kind"], "reason": r["invalid_reason"], "converted": r.get("d1_converted") or [],
+                                                         "close": r.get("last_close")}, sort_keys=True, separators=(",", ":"), default=str))
         if d1_any:                                                                       # D1-LIVE (R-46, owner 12 Dec): converted rows are NOT sorted last: one order by conviction within the section, the `d1_converted` field is the CONVERTED badge
             rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
         else:
@@ -687,6 +713,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                   "range_size_multipliers": dict(TT.SIZE),
                   "size_reduced": sum(1 for r in rows if (r.get("range_size_multiplier") or 1.0) < 1.0), "armed_exempt": sum(1 for r in rows if r.get("range_exempt")),
                   "trigger_type_counts": dict(Counter(r.get("trigger_group") for r in rows if r["status"] == "watchlist" and r.get("trigger_group")))}
+        if inv_mode == "on":                                                             # only present when the gate is on, so an off run is the same bytes
+            counts["invalidated"] = {"rows": len(invalidated), "by_kind": dict(Counter(r["invalid_kind"] for r in invalidated)), "cap_counts_as_invalid": inv_cap,
+                                     "converted": sum(1 for r in invalidated if r.get("d1_converted")), "far_from_trigger": sum(1 for r in rows if r.get("far_from_trigger"))}
+            log.info("SURGE|INVALID|SUMMARY|%s", json.dumps({"h": hn, "valid_watchlist": counts["watchlist"], **counts["invalidated"]}, sort_keys=True, separators=(",", ":")))
         if coil_m != "off":                                                              # COILING: one log line per horizon (shadow and on); the counts key only when it is on, so shadow and off keep the same bytes
             COIL.log_shadow(hn, coil_assessed, coil_log)
         if coil_on:

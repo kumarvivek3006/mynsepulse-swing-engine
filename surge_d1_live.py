@@ -20,6 +20,7 @@ Writes nothing but the report rows and log lines. No table, no migration. Rollba
 from __future__ import annotations
 
 import logging
+import re
 import os
 
 import numpy as np
@@ -91,6 +92,8 @@ def tier_label(conv: list, tier: str) -> str:
 
 
 PRE_TRIGGER_NOTE = "converted WATCHLIST - pre-trigger; full size on trigger"
+_RANGE_COND = re.compile(r"\s*\|\s*[\d.]+R size: .*$")                         # the range band's own size sentence (surge_trigger_types.size_note)
+_RANGE_LABEL = re.compile(r"\s+—\s+[\d.]+R$")                                  # the " — 0.75R" suffix of a pullback trigger label
 
 
 def cap_pre_trigger(row: dict, mult_before: float, coil_size: float | None = None) -> dict:
@@ -111,6 +114,12 @@ def cap_pre_trigger(row: dict, mult_before: float, coil_size: float | None = Non
                 "size_note": f"Pre-trigger size {eff:g}R ({PRE_TRIGGER_NOTE}). On trigger: {natural:g}R (tier x range x regime; Tier C stays at the {FLOOR_R:g}R floor)."})
     row["tier_label"] = (f"{tier}: below the conviction cut, {eff:g}R ({PRE_TRIGGER_NOTE}: {natural:g}R)" if "below_tier_cut" in row["d1_converted"]
                          else f"{tier}: {eff:g}R ({PRE_TRIGGER_NOTE}: {natural:g}R)")
+    suffix = f"{eff:g}R now, {natural:g}R on trigger"                                  # owner's R-72 (bug 3): ONE size on the card; the range multiplier strings are replaced, never shown beside it
+    tc, tl = row.get("trigger_condition"), row.get("trigger_label")
+    if tc:
+        row["trigger_condition"] = f"{_RANGE_COND.sub('', tc)} | Size: {suffix}"
+    if tl:
+        row["trigger_label"] = f"{_RANGE_LABEL.sub('', tl)} — {suffix}"
     return row
 
 
