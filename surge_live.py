@@ -32,7 +32,7 @@ def report_symbols(report: dict | None, extra=()) -> list[str]:
             seen.setdefault(str(s), None)
     if not report:
         return list(seen)[:MAX_SYMBOLS]
-    for status in ("ready", "watchlist"):
+    for status in ("ready", "watchlist", "background"):                                  # the Background pool is quoted too (R-78)
         for h in (report.get("horizons") or {}).values():
             for r in h.get(status) or []:
                 s = r.get("symbol")

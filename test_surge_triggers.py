@@ -487,5 +487,21 @@ sql_fire, sql_touch = cn.log
 check("insert_fire is an upsert that only replaces a row that has not fired; a touch never overwrites a fired row", "on conflict (symbol, report_date, horizon) do update" in sql_fire and "where surge_state.trigger_fired_at is null" in sql_fire and
       "coalesce(surge_state.pullback_touched_at" in sql_fire and "where surge_state.trigger_fired_at is null" in sql_touch and "coalesce(surge_state.pullback_touched_at" in sql_touch)
 
+print("R-78: the Background pool is monitored and a trigger from it is promoted")
+bg_a = {**row("BGA", trig=152.0), "triage": {"state": "background", "missing": ["conviction Tier C"]}, "tier": "C"}
+bg_b = {**row("BGB", trig=300.0), "triage": {"state": "background", "missing": []}, "tier": "C"}
+repbg = report([row("AAA", trig=400.0)])
+repbg["horizons"]["near"]["background"] = [bg_a, bg_b]
+repbg["horizons"]["near"]["counts"]["background"] = 2
+check("the monitor watches Core AND Background rows", {i["symbol"] for i in ST.monitored(repbg)} == {"AAA", "BGA", "BGB"})
+st = FakeStore()
+o = run_poll(repbg, st, quotes(AAA=390.0, BGA=153.0, BGB=250.0), at("10:30"))
+check("a Background row that crosses its trigger is recorded as fired; the others are not", set(k[0] for k in st.rows) == {"BGA"} and o["fired"][0]["symbol"] == "BGA")
+mbg = ST.merge(repbg, st.states(AS_OF), [], at("10:50"))["horizons"]["near"]
+check("it is promoted to READY with the triage badge 'intraday fire' (previous: background); the unfired ones stay where they were", [r["symbol"] for r in mbg["ready"]] == ["BGA"] and mbg["ready"][0]["triage"]["reason"] == "intraday fire"
+      and mbg["ready"][0]["triage"]["previous"] == "background" and [r["symbol"] for r in mbg["watchlist"]] == ["AAA"] and [r["symbol"] for r in mbg["background"]] == ["BGB"], str(mbg["ready"][0].get("triage")))
+check("counts: background 2 -> 1, watchlist unchanged, ready 1, the intraday promotions counted", mbg["counts"]["background"] == 1 and mbg["counts"]["watchlist"] == 1 and mbg["counts"]["ready"] == 1 and mbg["counts"]["triage"]["intraday_promoted"] == 1, str(mbg["counts"]))
+import surge_live as SL
+check("the live quotes cover the Background pool too", set(SL.report_symbols(repbg)) == {"AAA", "BGA", "BGB"})
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

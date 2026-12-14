@@ -635,10 +635,11 @@ def start() -> BackgroundScheduler | None:
     _scheduler = BackgroundScheduler(timezone=IST)
     try:                                              # one line with the effective Surge switch states (read in this process, only these names): how a deploy is verified without reading the variable list
         import json as _json
-        import surge_confluence, surge_d1_live, surge_l12, surge_report, surge_trades, surge_v3
+        import surge_confluence, surge_d1_live, surge_l12, surge_legs, surge_report, surge_trades, surge_triage, surge_v3
         log.info("SURGE|SWITCHES|%s", _json.dumps({"phase1": surge_v3.master(), "trades": surge_trades.mode(), "d1_live": surge_d1_live.modes(),
                                                    "d1_master": os.environ.get("SURGE_P0_D1_LIVE", "off") or "off", "d1_warn_legs": list(surge_d1_live.warn_legs()),
                                                    "confluence_weight": surge_confluence.weight(), "max_rows": surge_report.MAX_ROWS, "coiling": surge_v3.effective("coiling"), "late": surge_v3.effective("late"),
+                                                   "triage": surge_triage.mode(), "invalid_gate": surge_legs.mode(), "invalid_cap": "on" if surge_legs.cap_invalid() else "off",
                                                    "token_source": _token_source(),
                                                    "volume": {"pace": surge_l12.VOL_X, "pace_event": surge_l12.EVENT_VOL_X, "hard_deadline": surge_l12.VOLUME_HARD_DEADLINE.strftime("%H:%M"),
                                                               "pause_on_volume": surge_l12.VALIDITY_PAUSE_ON_VOLUME, "u_curve_points": len(surge_l12.U_CURVE), "u_curve_default": surge_l12.U_CURVE == surge_l12.DEFAULT_U_CURVE}},

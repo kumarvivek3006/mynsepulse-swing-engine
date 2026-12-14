@@ -43,6 +43,7 @@ import surge_levels as LV                                                       
 import surge_shadow_store  # noqa: F401  (installs the capture handler only when SURGE_P0_PERSIST=on)
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
 import surge_coil as COIL                                                           # COILING state + richer accumulation ingredients (SURGE_V3_COILING: off | shadow | on; unset = shadow when the master is on)
+import surge_triage as TRI                                                          # R-75..78: Core / Background / Skipped (SURGE_TRIAGE: off | shadow | on; off = the report without this module)
 import surge_legs as LEGS                                                           # R-72: pre-entry validity per trigger leg (SURGE_INVALID_GATE: off | shadow | on; off = the report without this module)
 import surge_d1_live as D1L                                                         # D1-LIVE conversions (SURGE_P0_D1_LIVE and per-conversion switches; all OFF by default; owner's approval needed to switch)
 
@@ -866,6 +867,14 @@ def run(conn=None, trigger: str = "manual") -> dict:
             LV.annotate_report(conn, out)
         except Exception:                                                              # noqa: BLE001
             log.exception("SURGE|LEVELS|ERROR annotate (the report is stored without the level annotations)")
+        if TRI.mode() != "off":                                                        # the three tiers (owner 15 Dec 04:12 IST); never able to fail the report: on an error the report is stored with every row in `watchlist`
+            try:
+                TRI.apply(conn, out, coil_on=V3.resolve_shadow_default("coiling") == "on")
+                if TRI.mode() == "on":
+                    out["summary"] = summary(out)
+            except Exception:                                                          # noqa: BLE001
+                conn.rollback()
+                log.exception("SURGE|TRIAGE|ERROR (the report is stored without the three tiers)")
         last = ctx.day(len(ctx.panels.cal) - 1)
         out["stale"] = (datetime.now(timezone.utc).date() - last).days > STALE_DAYS
         out["state"] = "done"

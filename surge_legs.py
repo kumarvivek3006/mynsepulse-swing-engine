@@ -90,9 +90,10 @@ def apply(row: dict, legs: list[dict]) -> dict:
         row.update({"invalidated": True, "invalid_kind": legs[0]["invalid_kind"] if len({g["invalid_kind"] for g in legs}) == 1 else "no_valid_leg",
                     "invalid_reason": "; ".join(f"{g['label']}: {g['invalid_reason']}" for g in legs)})
         return row
-    first = ok[0]
+    near = [i for i in ok if not legs[i].get("far_from_trigger")]
+    first = near[0] if near else ok[0]                                            # R-75: a leg that is really live beats one that is only valid because SURGE_INVALID_CAP=off lets its cap-derived stop sit above the close
     row["trigger_leg_shown"] = legs[first]["leg"]
-    if first != 0:                                                                 # the first leg is invalid: the row shows the levels of the leg that is valid
+    if first != 0:                                                                 # the first leg is not the one shown: the row shows the levels of the leg that is
         lv = legs[first]["_lv"]
         row.update({k: lv[k] for k in LEVEL_KEYS if k in lv})
         row["trail_plan"] = lv.get("trail_plan_text") or row.get("trail_plan")
@@ -100,8 +101,10 @@ def apply(row: dict, legs: list[dict]) -> dict:
         row["trigger_condition"] = f"{row.get('trigger_condition') or ''} | Levels per leg — " + " ; ".join(leg_text(g) for g in legs)
         if row.get("trigger_label"):
             row["trigger_label"] = f"{row['trigger_label']} · levels shown: {legs[first]['label']}" + ("" if all(g["valid"] for g in legs) else f" ({', '.join(g['label'] for g in legs if not g['valid'])} invalid)")
-    if any(g.get("far_from_trigger") for g in legs if g["valid"]):
+    if legs[first].get("far_from_trigger"):
         row["far_from_trigger"] = True
+        row["trigger_condition"] = (f"{row.get('trigger_condition') or ''} | FAR FROM TRIGGER: the entry is more than the stop distance above the last close; the stop shown is the risk level that applies after the trigger "
+                                    f"fires, not a level the price is above today")
     return row
 
 

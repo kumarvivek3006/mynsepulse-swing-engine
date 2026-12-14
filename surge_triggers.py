@@ -160,7 +160,7 @@ def monitored(report: dict) -> list[dict]:
     'breakout' (the pivot). `pullback` is {ema20, reclaim, touched_at_report} for a pullback-type row (the second leg) and None otherwise. Rows without a usable trigger price are left out."""
     out = []
     for hn, h in (report.get("horizons") or {}).items():
-        for r in h.get("watchlist") or []:
+        for r in (h.get("watchlist") or []) + (h.get("background") or []):             # R-78: the Background pool is watched too, so a trigger from it is promoted the minute it fires
             sym = r.get("symbol")
             tp = _f(r.get("trigger_price")) or _f(r.get("entry_price"))
             if not sym or tp is None or tp <= 0:
@@ -571,6 +571,9 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
                 LV.record_fire(store.conn, rec)
                 import surge_trades as TR                                               # Item 9b: the algorithmic shadow trade (SURGE_V3_TRADES, default off); add-only, never raises
                 TR.register_fire(store.conn, rec)
+            if (it["row"].get("triage") or {}).get("state") == "background":           # R-78: the audit line of an intraday promotion from the Background pool
+                log.info("SURGE|TRIAGE|INTRADAY|%s", json.dumps({"symbol": sym, "horizon": hn, "trigger": rec["trigger_kind"], "leg": d["leg"], "trigger_price": d["price"], "ltp": px, "time": now.isoformat(timespec="seconds"),
+                                                                    "promoted": ok, "previous": "background"}, sort_keys=True, separators=(",", ":"), default=str))
             fired.append({"symbol": sym, "horizon": hn, "kind": rec["trigger_kind"], "leg": d["leg"], "trigger_price": d["price"], "ltp": px, "entry": d["entry"], "late": d["late"], "at_open": d["at_open"],
                           "promoted": ok, "note": note, "volume_ratio": vr})
         if note:
@@ -705,9 +708,11 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
     promoted = held = exhausted = 0
     for hn, h in (out.get("horizons") or {}).items():
         ready, watch, skipped = list(h.get("ready") or []), [], list(h.get("skipped_exhausted") or [])
+        bg_in, bg_keep = list(h.get("background") or []), []
         excl = list(h.get("excluded") or []) if "excluded" in h else None                 # present when the trigger-type layer is on: skipped_exhausted and excluded are the same list
         c = h.setdefault("counts", {})
-        for r in h.get("watchlist") or []:
+        for r in (h.get("watchlist") or []) + bg_in:
+            from_bg = (r.get("triage") or {}).get("state") == "background"
             st = states.get((r.get("symbol"), str(r.get("horizon") or hn)))
             if st is None or st.get("trigger_fired_at") is None:
                 r.update(_flags("pending", None, now))
@@ -716,16 +721,21 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
                     r["pullback_touched_at"] = tt.isoformat()
                     rc = (r.get("pullback_zone") or {}).get("reclaim")
                     r["intraday_note"] = f"Pulled back to the 20EMA by {tt:%H:%M} IST" + (f" — waiting for a reclaim above ₹{_px(rc)}" if rc else "")
-                watch.append(r)
+                (bg_keep if from_bg else watch).append(r)
                 continue
             old = r.get("setup_state")
             usable = st.get("levels") is not None and not st.get("risk_cap_violated")
             if not usable:
                 r.update(_flags("fired_intraday", st, now))
-                watch.append(r)
+                (bg_keep if from_bg else watch).append(r)
                 held += 1
                 continue
             new = promote(r, st, now)
+            if from_bg:                                                                 # R-78: a Background row that fired intraday is promoted to Core / READY TO ENTER at once
+                new["triage"] = {"state": "core", "reason": "intraday fire", "reasons": ["intraday fire"], "promoted_on": str(now.date()), "promoted_at": now.isoformat(timespec="seconds"), "previous": "background",
+                                 "trigger_leg": st.get("trigger_leg")}
+                c["background"] = max(0, c.get("background", 0) - 1)
+                (c.setdefault("triage", {}))["intraday_promoted"] = c.get("triage", {}).get("intraday_promoted", 0) + 1
             if R.EXH_MODE == "on" and new.get("exhaustion_pass") is False:
                 if excl is not None:
                     import surge_trigger_types as TT
@@ -741,7 +751,8 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
                 promoted += 1
                 c["ready"] = c.get("ready", 0) + 1
                 c["setup_fresh"] = c.get("setup_fresh", 0) + 1
-            c["watchlist"] = max(0, c.get("watchlist", 0) - 1)
+            if not from_bg:
+                c["watchlist"] = max(0, c.get("watchlist", 0) - 1)
             if old and f"setup_{old}" in c:
                 c[f"setup_{old}"] = max(0, c[f"setup_{old}"] - 1)
         for r in ready:
@@ -752,6 +763,8 @@ def merge(report: dict | None, states: dict, carry: list | None = None, now: dat
         ready.sort(key=lambda r: -(r.get("score") or 0))
         skipped.sort(key=lambda r: -(r.get("score") or 0))
         h["ready"], h["watchlist"], h["skipped_exhausted"] = ready, watch, skipped
+        if "background" in h:
+            h["background"] = bg_keep
         if excl is not None:
             excl.sort(key=lambda r: -(r.get("score") or 0))
             h["excluded"] = excl
