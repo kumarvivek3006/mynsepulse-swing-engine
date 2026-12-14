@@ -41,6 +41,8 @@ import copy
 import json
 import logging
 import os
+import threading
+import time as time_mod
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
 import numpy as np
@@ -252,16 +254,58 @@ def fire_levels(item: dict, entry: float, b, j) -> tuple[dict | None, str | None
 
 
 # ---------------------------------------------------------------------------------------------- storage
+_ensured: set = set()
+_ensure_lock = threading.Lock()
+ENSURE_LOCK_ID = 7001042                      # pg advisory lock id for the surge_state DDL
+
+
 class PgStore:
     """surge_state and the heartbeat, over a psycopg connection. The table creates itself (the owner runs no SQL)."""
 
     def __init__(self, conn):
         self.conn = conn
 
+    def _ensure_key(self) -> str:
+        """One key per database. A connection without .info (the test doubles) is keyed by itself, so a fresh double always runs the DDL."""
+        info = getattr(self.conn, "info", None)
+        try:
+            return f"{info.host}:{info.port}/{info.dbname}"
+        except AttributeError:
+            return f"conn:{id(self.conn)}"
+
     def ensure(self) -> None:
-        with self.conn.cursor() as cur:
-            cur.execute(DDL)
-        self.conn.commit()
+        """Self-creating (the owner runs no SQL). ONCE PER PROCESS AND DATABASE: it used to run at every merged_report request, and two concurrent requests deadlocked on the table lock
+        (14 Dec 09:55 IST, psycopg DeadlockDetected, the end-of-day report was served unchanged for that request). The advisory lock serialises the first run across processes; a deadlock on it
+        is rolled back and retried, never raised."""
+        key = self._ensure_key()
+        if key in _ensured:
+            return
+        with _ensure_lock:
+            if key in _ensured:
+                return
+            last = None
+            for attempt in range(3):
+                try:
+                    with self.conn.cursor() as cur:
+                        if self._has_advisory():
+                            cur.execute("select pg_advisory_xact_lock(%s)", (ENSURE_LOCK_ID,))
+                        cur.execute(DDL)
+                    self.conn.commit()
+                    _ensured.add(key)
+                    return
+                except Exception as exc:                                                    # noqa: BLE001
+                    last = exc
+                    try:
+                        self.conn.rollback()
+                    except Exception:                                                       # noqa: BLE001
+                        pass
+                    if "Deadlock" not in type(exc).__name__ and "deadlock" not in str(exc).lower():
+                        raise
+                    log.warning("surge_state DDL deadlock (attempt %s of 3); retrying", attempt + 1)
+            raise last
+
+    def _has_advisory(self) -> bool:
+        return getattr(self.conn, "info", None) is not None
 
     def _rows(self, cur) -> list[dict]:
         names = [d[0] for d in cur.description]
@@ -432,9 +476,12 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
     items = monitored(report)
     if not items:
         return {"status": "ok", "at": now.isoformat(), "report_as_of": str(as_of), "monitored": 0, "quotes": 0, "fired": [], "tracked": 0, "reverted": 0, "missing": []}
+    t_poll = time_mod.perf_counter()
     wanted = {i["symbol"] for i in items}
     rows = [(s, k) for s, k in key_rows if s in wanted]
+    t_q = time_mod.perf_counter()
     quotes = fetch_quotes([k for _, k in rows]) if rows else {}
+    quotes_ms = round((time_mod.perf_counter() - t_q) * 1000.0, 1)
     parsed, unmatched = SL.parse_quotes(rows, quotes)
     ltp = {q["symbol"]: q["ltp"] for q in parsed}
     vols = _volumes(rows, quotes)
@@ -537,6 +584,7 @@ def poll(report: dict, store, key_rows: list[tuple[str, str]], fetch_quotes, now
     return {"status": "ok", "at": now.isoformat(), "report_as_of": str(as_of), "monitored": len(items), "symbols": len(wanted), "quotes": len(ltp), "missing": (unmatched + no_key)[:20],
             "touch_detection_method": top, "touch_methods": methods, "quote_keys": quote_keys, "ohlc_keys": ohlc_keys, "ohlc_low_present": len(lows), "daily_lows_loaded": len(dlows),
             "legs": {"pivot": len(items), "pullback": sum(1 for i in items if i.get("pullback")), "triggers_watched": len(items) + sum(1 for i in items if i.get("pullback"))},
+            "timing": {"quotes_ms": quotes_ms, "poll_ms": round((time_mod.perf_counter() - t_poll) * 1000.0, 1), "instruments_requested": len(rows)},
             "low_quotes": len(lows), "new_touches": touches[:20], "fired": fired, "tracked": tracked, "reverted": reverted, "problems": problems[:20],
             **({"l12_blocked": l12_blocked[:20]} if l12_mode == "on" else {})}
 

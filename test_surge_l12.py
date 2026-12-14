@@ -150,14 +150,16 @@ check("zero before the open, one from the close, strictly increasing between", f
 check("a U-shape: the first 15 minutes carry more than a midday hour and the last half hour more than a midday half hour",
       (L12.day_fraction(at("09:30")) - L12.day_fraction(at("09:15"))) > (L12.day_fraction(at("12:45")) - L12.day_fraction(at("12:30"))) * 2 and
       (L12.day_fraction(at("15:30")) - L12.day_fraction(at("15:00"))) > (L12.day_fraction(at("12:45")) - L12.day_fraction(at("12:15"))))
-check("the curve is hand-set and says so (PROFILE ends at 375 minutes = 1.0)", L12.PROFILE[-1] == (375, 1.0) and L12.SESSION_MIN == 375)
+check("the curve is hand-set and says so (PROFILE ends at 375 minutes = 1.0)", L12.PROFILE[-1] == (375, 1.0) and len(L12.U_CURVE) == 26 and L12.SESSION_MIN == 375)
 
 print("volume check: 1.5x for a breakout / pullback, 5x for an Event gap, projected to the poll time")
 b, j = B_OK
 check("avg20 of 1e6-share sessions is 1e6", L12.avg20(b, j) == 1e6 and L12.avg20(b, 5) is None)
 v = L12.volume_check("breakout", 7e5, b, j, at("11:15"))                           # f(11:15) = 0.40 -> projected 7e5 / (1e6 x 0.40) = 1.75
 check("11:15 with 7e5 traded: projected 1.75x >= 1.5 -> confirmed", v["confirmed"] and abs(v["ratio_projected"] - 1.75) < 1e-3 and v["ratio_raw"] == 0.7, str(v))
+L12.VALIDITY_PAUSE_ON_VOLUME = False                                                  # the 12 Dec semantics (retry until the close); the 14 Dec deadline is tested in test_surge_volume_pace.py
 v = L12.volume_check("breakout", 4e5, b, j, at("11:15"))
+L12.VALIDITY_PAUSE_ON_VOLUME = True
 check("the same time with 4e5: projected 1.0x -> NOT confirmed, volume_below_1.5x", not v["confirmed"] and v["reason"] == "volume_below_1.5x" and abs(v["ratio_projected"] - 1.0) < 1e-3, str(v))
 check("the raw partial-day ratio would have failed the confirmed case (why a projection is needed)", L12.volume_check("breakout", 7e5, b, j, at("11:15"))["ratio_raw"] < 1.5)
 v = L12.volume_check("breakout", 9e5, b, j, at("09:20"))
@@ -205,7 +207,9 @@ good = {"lv": {"stop_price": 147.0, "t1_price": 163.0, "t2_price": 168.0}}
 dec = {"leg": "pivot_break", "entry": 153.05}
 ok = L12.fire_verdict(item, dec, good, None, *B_YOUNG, 7e5, at("11:15"), AS_OF, date(2026, 12, 7))
 check("levels fine, volume 1.75x projected, setup in its window: TRIGGERED", ok["triggered"] and ok["reasons"] == [] and ok["kind"] == "breakout", str(ok))
+L12.VALIDITY_PAUSE_ON_VOLUME = False
 nv = L12.fire_verdict(item, dec, good, None, *B_YOUNG, 2e5, at("11:15"), AS_OF, date(2026, 12, 7))
+L12.VALIDITY_PAUSE_ON_VOLUME = True
 check("volume below 1.5x: not triggered, reason volume_below_1.5x", not nv["triggered"] and nv["reasons"] == ["volume_below_1.5x"], str(nv["reasons"]))
 nl = L12.fire_verdict(item, dec, None, "no_levels_at_new_entry", *B_YOUNG, 6e5, at("11:15"), AS_OF, date(2026, 12, 7))
 check("no levels at the new entry: not triggered, reason no_levels", not nl["triggered"] and nl["reasons"] == ["no_levels"])
