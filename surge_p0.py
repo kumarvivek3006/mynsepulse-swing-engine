@@ -342,7 +342,8 @@ def _shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, final_syms, counts) -> 
                    "size_label": None, "validity": None}
             _emit("DISMISS", {"d": d, "h": hn, "s": s, "live_exit": live_exit, "shadow": "error", "stage_value": None, "stage_path": None, "mechanisms": [], "hard_zero": [], "size_r": None})
             recs.append(rec)
-    _emit("P0|SUMMARY", _summary(SR, hn, d, recs, counts))
+    skipped_q = sorted(x for x in (getattr(ctx, "quarantined", None) or ()) if x not in led.items)          # data_integrity quarantined symbols: skipped by the report before the ledger sees them
+    _emit("P0|SUMMARY", _summary(SR, hn, d, recs, counts, skipped_q))
     _emit("P0|COVERAGE", {"d": d, "h": hn, "n_surfaced": len(surfaced), "layer_stats": cov_stats, "non_discriminating": sorted(cov_excl), "std_min": CV.STD_MIN, "std_exempt": list(CV.EXEMPT),
                           "weight_sum": sum(w[hn] for w in S.WEIGHTS.values()),
                           "coverage_mult_dist": dict(Counter(str(r.get("coverage_mult")) for r in recs if r.get("coverage_mult") is not None)),
@@ -351,7 +352,7 @@ def _shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, final_syms, counts) -> 
     return recs
 
 
-def _summary(SR, hn, d, recs, counts) -> dict:
+def _summary(SR, hn, d, recs, counts, skipped_q=()) -> dict:
     """Counts only (forward E[R] is measured by the replay and the forward shadow from the log lines)."""
     live_exit = Counter(r["live_exit"] for r in recs)
     expected = {"no_history": counts["no_history"], "no_bar_on_as_of_day": counts["no_bar_on_as_of_day"], "failed_quality": counts["failed_quality"], "thin_coverage": counts["thin_coverage"],
@@ -360,16 +361,18 @@ def _summary(SR, hn, d, recs, counts) -> dict:
                 "exhausted": counts["skipped_exhausted"]}
     got = {k: live_exit.get(k, 0) for k in expected}
     mism = {k: [expected[k], got[k]] for k in expected if expected[k] != got[k]}
-    complete = not mism and sum(live_exit.values()) == counts["universe"]
+    skipped_q = list(skipped_q or ())
+    complete = not mism and sum(live_exit.values()) + len(skipped_q) == counts["universe"]       # quarantined symbols are in the universe but never reach the ledger: named, counted, not a mismatch
     if not complete:
-        log.error("%sP0|MISMATCH %s %s shadow ledger differs from the live counters: %s (total %s of %s)", LOG_PREFIX, hn, d, mism, sum(live_exit.values()), counts["universe"])
+        log.error("%sP0|MISMATCH %s %s shadow ledger differs from the live counters: %s (total %s of %s; quarantined and skipped before the ledger: %s)", LOG_PREFIX, hn, d, mism,
+                  sum(live_exit.values()) + len(skipped_q), counts["universe"], ",".join(skipped_q) or "none")
     restored = [r for r in recs if r["live_exit"] in ("below_tier_cut", "not_actionable", "failed_stage", "thin_coverage") and r["shadow"] == "converted" and r["validity"] is None]
     q_conv = [r for r in recs if r["live_exit"] == "failed_quality" and r["shadow"] == "converted"]
     pre = [r for r in recs if r["live_exit"] == "surfaced"]
     by_mech = Counter("+".join(sorted(m for m in r["conversions"] if m in RESTORE_MECHANISMS)) for r in restored)
     band_r, band_p = Counter(r.get("range_band") or "unknown" for r in restored), Counter(r.get("range_band") or "unknown" for r in pre)
     sm = Counter(f"{r['stage_value']}/{r['stage_path']}" for r in recs if r["stage_value"] is not None or r["stage_path"] is not None)
-    return {"d": d, "h": hn, "universe": counts["universe"], "live_exit": dict(live_exit), "complete": complete, "mismatch": mism, "stage_value_path": dict(sm),
+    return {"d": d, "h": hn, "universe": counts["universe"], "live_exit": dict(live_exit), "complete": complete, "mismatch": mism, **({"quarantined_skipped": skipped_q} if skipped_q else {}), "stage_value_path": dict(sm),
             "hard_zero": dict(Counter(x for r in recs for x in r["hard_zero"])), "restored_valid": len(restored), "restored_by_mechanism": dict(by_mech),
             "restored_invalid": dict(Counter(r["validity"] for r in recs if r["live_exit"] in ("below_tier_cut", "not_actionable", "failed_stage", "thin_coverage") and r["validity"])),
             "quality_converted_valid": len(q_conv), "pre_existing": len(pre), "band_restored": {k: band_r.get(k, 0) for k in BANDS}, "band_pre_existing": {k: band_p.get(k, 0) for k in BANDS},

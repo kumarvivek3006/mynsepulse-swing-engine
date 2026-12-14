@@ -269,5 +269,38 @@ check("the failing symbol is logged as shadow=error, the other symbols keep thei
       sf["complete"] and len([x for x in df_ if x["h"] == "near"]) + len([x for x in parse(capf.lines, "SURFACED") if x["h"] == "near"]) == 70)
 check("and the live report is still byte-identical", got == base_off)
 
+print("quarantined symbols: named, counted, not a mismatch (owner's order of 15 Dec: the 493 of 497 line)")
+qdata = SM.make_market(n_stocks=70, n_days=760, seed=21)
+drift_q = np.random.default_rng(8).normal(0.0006, 0.0012, len(qdata.frames))
+for k, (s_, df_q) in enumerate(sorted(qdata.frames.items())):
+    f_q = np.exp(drift_q[k] * np.arange(len(df_q)))
+    for c_ in ("open", "high", "low", "close"):
+        df_q[c_] = df_q[c_] * f_q
+Pq = BT.build_panels(qdata)
+qsyms = sorted(qdata.frames)[:2]
+ctxq = SD.SurgeCtx(panels=Pq, data=qdata, quarantined=frozenset(qsyms))
+capq = Cap()
+outq = run(ctxq, "shadow", capq)
+sumq = parse(capq.lines, "P0|SUMMARY")
+check("the quarantined symbols are counted by the live report (data_quarantined) and in the universe", all(outq["horizons"][h]["counts"].get("data_quarantined") == 2 and outq["horizons"][h]["counts"]["universe"] == 70 for h in ("near", "medium", "long")))
+check("every horizon's summary is complete, the per-bucket mismatch is empty and the two symbols are named in quarantined_skipped", all(x["complete"] is True and x["mismatch"] == {} and x.get("quarantined_skipped") == qsyms for x in sumq) and len(sumq) == 3, str(sumq[:1]))
+check("no P0|MISMATCH line is logged for them", not any("P0|MISMATCH" in l for l in capq.lines), str([l for l in capq.lines if "MISMATCH" in l]))
+check("a run with nothing quarantined has no quarantined_skipped key (summary bytes unchanged)", all("quarantined_skipped" not in x for x in parse(Cap().lines or cap.lines, "P0|SUMMARY")))
+recs_q = [{"live_exit": "surfaced", "stage_value": None, "stage_path": None, "hard_zero": [], "conversions": [], "shadow": "x", "validity": None, "range_band": None}]
+cnt_q = {k: 0 for k in ("no_history", "no_bar_on_as_of_day", "failed_quality", "thin_coverage", "stage_unknown", "failed_stage", "below_tier_cut", "not_actionable", "levels_unavailable", "risk_pct_exceeds_cap", "ready", "watchlist", "skipped_exhausted")}
+cnt_q["ready"], cnt_q["universe"] = 1, 4
+capm = Cap()
+lgm = logging.getLogger("surge.p0")
+lgm.setLevel(logging.INFO)
+lgm.addHandler(capm)
+try:
+    try:
+        smq = P0._summary(R, "near", "2026-12-14", recs_q, cnt_q, ["AAA", "BBB"])
+    except Exception as exc:                                                    # the full summary needs real rows; the completeness line is logged before it
+        smq = None
+finally:
+    lgm.removeHandler(capm)
+check("an unexplained gap is still a MISMATCH and the line names the quarantined symbols it did account for", any("P0|MISMATCH" in l and "AAA,BBB" in l and "total 3 of 4" in l for l in capm.lines), str(capm.lines))
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
