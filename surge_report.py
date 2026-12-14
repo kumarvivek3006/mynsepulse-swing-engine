@@ -643,6 +643,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2),
                          **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted),
                          **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
+            if conv:                                                                     # D1-LIVE sizing (owner's ruling 15 Dec 03:20 IST): a converted pre-trigger WATCHLIST row is sized at the floor, its natural size is `on_trigger_size`
+                D1L.cap_pre_trigger(rows[-1], mult_before, coil_a["size"] if (coil_a is not None and (coil_via or conv)) else None)
             P0.note(led, s, "surfaced", row=rows[-1])
             if v3_any:                                                                   # Phase 1: per-row components (log only in shadow; additive v3_* fields under `on`)
                 try:

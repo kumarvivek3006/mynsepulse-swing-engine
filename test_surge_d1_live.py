@@ -193,5 +193,21 @@ for k in [k for k in os.environ if k.startswith("SURGE_P0_D1")]:
 off2 = run()
 check("back to off: the same bytes as the first off run", dump(off2) == dump(off))
 
+# f) the pre-trigger size cap (owner's ruling 15 Dec 03:20 IST)
+print("pre-trigger size cap")
+r0 = {"d1_converted": ["not_actionable"], "status": "watchlist", "tier": "A", "size_multiple": 1.0, "range_size_multiplier": 0.75, "regime_size_mult": 1.0}
+c0 = D1.cap_pre_trigger(dict(r0), 1.0)
+check("a converted pre-trigger row: effective 0.25R, on-trigger size = tier x range x regime (0.75), label says 0.25R and never 'floor size' beside 1.0", c0["size_multiple"] == 0.25 and c0["on_trigger_size"] == 0.75 and c0["size_state"] == "pre_trigger_cap"
+      and "0.25R" in c0["tier_label"] and "pre-trigger" in c0["tier_label"] and "floor size" not in c0["tier_label"] and c0["size_before_cap"] == 1.0 and "On trigger: 0.75R" in c0["size_note"], str(c0))
+check("below the conviction cut: Tier C label names the cut and the 0.25R floor; the on-trigger size never falls under the floor", "below the conviction cut" in D1.cap_pre_trigger({**r0, "d1_converted": ["below_tier_cut"], "tier": "C", "size_multiple": 0.25}, 0.0)["tier_label"]
+      and D1.cap_pre_trigger({**r0, "tier": "C"}, 0.0)["on_trigger_size"] == 0.25)
+check("a READY, ARMED or unconverted row is returned untouched (natural size comes back on trigger)", D1.cap_pre_trigger({**r0, "status": "ready"}, 1.0) == {**r0, "status": "ready"} and D1.cap_pre_trigger({**r0, "setup_state": "armed"}, 1.0) == {**r0, "setup_state": "armed"}
+      and D1.cap_pre_trigger({"status": "watchlist", "size_multiple": 1.0}, 1.0) == {"status": "watchlist", "size_multiple": 1.0})
+check("a COILING size lifts the effective size to 0.5R at most", D1.cap_pre_trigger(dict(r0), 1.0, 0.5)["size_multiple"] == 0.5 and D1.cap_pre_trigger(dict(r0), 1.0, 0.9)["size_multiple"] == 0.5 and D1.cap_pre_trigger(dict(r0), 1.0, 0.1)["size_multiple"] == 0.25)
+on_all2 = run(SURGE_P0_D1_LIVE="on", SURGE_P0_D1_TIER="on", SURGE_P0_D1_NOTACT="on", SURGE_P0_D1_STAGE="on", SURGE_P0_D1_RSI="on")
+cw = [(hn, r) for hn, st, r in converted(on_all2) if r["status"] == "watchlist" and r.get("setup_state") != "armed"]
+check("live report, all D1 on: every converted pre-trigger WATCHLIST row is 0.25R effective, carries its on-trigger size, and no label contradicts the size", cw and all(r["size_multiple"] == 0.25 and r["on_trigger_size"] >= 0.25 and "0.25R" in r["tier_label"] and "floor size 0.25R" not in r["tier_label"] for hn, r in cw), str(cw[:1]))
+check("live report: converted rows that are READY keep their own size and the off report's rows are unchanged", all("size_state" not in r for hn, st, r in converted(on_all2) if st == "ready") and not untouched_same(on_all2, allow_tier_c=True))
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

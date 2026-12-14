@@ -90,6 +90,30 @@ def tier_label(conv: list, tier: str) -> str:
     return f"{tier}: floor size {FLOOR_R:g}R, watchlist"
 
 
+PRE_TRIGGER_NOTE = "converted WATCHLIST - pre-trigger; full size on trigger"
+
+
+def cap_pre_trigger(row: dict, mult_before: float, coil_size: float | None = None) -> dict:
+    """Owner's ruling of 15 Dec 03:20 IST: a CONVERTED row that is still a pre-trigger WATCHLIST row (not_actionable, below_tier_cut, Stage 1) carries an EFFECTIVE size of the floor (0.25R), never the
+    tier's natural size (the contradiction was 'A: floor size 0.25R' beside size_multiple 1.0). The natural size (tier x range x regime, never below the floor) is kept as `on_trigger_size` and
+    comes back when the row triggers, becomes READY or ARMED (those rows never reach this function). A COILING size (0.25 / 0.5R) may lift the effective size, never above 0.5R. Edits `row` in place
+    and returns it; a row that is not converted, or not a plain WATCHLIST row, is returned untouched."""
+    if not row.get("d1_converted") or row.get("status") != "watchlist" or row.get("setup_state") == "armed":
+        return row
+    rm = row.get("range_size_multiplier")
+    rg = row.get("regime_size_mult")
+    natural = max(float(mult_before) * (float(rm) if rm is not None else 1.0) * (float(rg) if rg is not None else 1.0), FLOOR_R)
+    eff = FLOOR_R if coil_size is None else min(max(FLOOR_R, float(coil_size)), 0.5)
+    natural = round(max(natural, eff), 4)
+    tier = row.get("tier")
+    row.update({"size_multiple": eff, "size_effective_r": eff, "size_state": "pre_trigger_cap", "on_trigger_size": natural, "size_before_cap": row.get("size_multiple"),
+                "floor_binding": True,
+                "size_note": f"Pre-trigger size {eff:g}R ({PRE_TRIGGER_NOTE}). On trigger: {natural:g}R (tier x range x regime; Tier C stays at the {FLOOR_R:g}R floor)."})
+    row["tier_label"] = (f"{tier}: below the conviction cut, {eff:g}R ({PRE_TRIGGER_NOTE}: {natural:g}R)" if "below_tier_cut" in row["d1_converted"]
+                         else f"{tier}: {eff:g}R ({PRE_TRIGGER_NOTE}: {natural:g}R)")
+    return row
+
+
 def exhaustion_warn(exh: dict, legs: tuple) -> tuple[dict, bool]:
     """(exh', warned). When the exhaustion gate failed ONLY on legs in `legs`, the row passes with `exhaustion_warning` (the gate's own reasons for those legs). Anything else is returned unchanged."""
     if not exh or exh.get("exhaustion_pass") is not False:
