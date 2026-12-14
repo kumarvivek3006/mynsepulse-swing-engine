@@ -16,7 +16,10 @@ from datetime import datetime, timedelta, timezone
 log = logging.getLogger("surge.live")
 IST = timezone(timedelta(hours=5, minutes=30))
 CACHE_SECONDS = 20
-MAX_SYMBOLS = 150
+import os
+
+# Cap on symbols priced per call (open-trade symbols come first). 150 default; the Upstox quote call batches 100 keys, so 400 is 4 requests per refresh. Raise via SURGE_LIVE_MAX_SYMBOLS (15 Dec: D1 conversions and COILING widen the lists).
+MAX_SYMBOLS = int(os.environ.get("SURGE_LIVE_MAX_SYMBOLS", "150") or 150)
 _cache: dict = {"key": None, "at": 0.0, "payload": None}
 
 

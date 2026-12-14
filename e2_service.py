@@ -278,6 +278,16 @@ def _surge_armstudy_if_idle() -> dict:
     return _spawn("surge_armstudy", "boot")
 
 
+def _surge_coilstudy_if_idle() -> dict:
+    """Boot job: COILING / ARMED calibration study on the extended history (owner's order of 15 Dec 02:00 IST). Measurement only, changes no threshold.
+    Set SURGE_COILSTUDY_BOOT=1 for one boot, then back to 0."""
+    if os.environ.get("SURGE_COILSTUDY_BOOT", "0") != "1":
+        return {"skipped": "SURGE_COILSTUDY_BOOT is not 1"}
+    if _running_here():
+        return {"skipped": "a validation run is in progress"}
+    return _spawn("surge_coilstudy", "boot")
+
+
 def _surge_report_if_idle(trigger: str = "boot") -> dict:
     """Surge Opportunities production report (owner's order of 6 Dec 11:51 IST): layers 1-9 on the stored end-of-day data. Reads stored tables only, no Upstox token, writes one
     engine_settings row. Boot run and the 19:30 IST daily run both land here; switch off with SURGE_REPORT_BOOT=0 / SURGE_REPORT_DAILY=0."""
@@ -587,6 +597,8 @@ def schedule(scheduler, guarded, ist) -> None:
                           args=["surge_study", _surge_study_if_idle], id="surge_study_boot", replace_existing=True)
         scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=52), timezone=ist),
                           args=["surge_armstudy", _surge_armstudy_if_idle], id="surge_armstudy_boot", replace_existing=True)
+        scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=57), timezone=ist),
+                          args=["surge_coilstudy", _surge_coilstudy_if_idle], id="surge_coilstudy_boot", replace_existing=True)
         scheduler.add_job(guarded, DateTrigger(run_date=now + timedelta(minutes=8), timezone=ist),
                           args=["surge_report", lambda: _surge_report_if_idle("boot")], id="surge_report_boot", replace_existing=True)
         scheduler.add_job(guarded, CronTrigger(hour=19, minute=30, timezone=ist),
@@ -1212,6 +1224,9 @@ if __name__ == "__main__":                                    # the child proces
     elif kind == "surge_armstudy":
         import surge_arming_study
         print(json.dumps({k: v for k, v in surge_arming_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
+    elif kind == "surge_coilstudy":
+        import surge_coil_study
+        print(json.dumps({k: v for k, v in surge_coil_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))
     elif kind == "surge_study":
         import surge_study
         print(json.dumps({k: v for k, v in surge_study.run(trigger=trig).items() if k in ("state", "runtime_sec", "error")}, default=str))

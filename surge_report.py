@@ -42,6 +42,7 @@ import surge_v3_hooks as V3H
 import surge_levels as LV                                                          # Item 9a: original vs current levels (SURGE_V3_LEVELS; off = 2c5b677)
 import surge_shadow_store  # noqa: F401  (installs the capture handler only when SURGE_P0_PERSIST=on)
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
+import surge_coil as COIL                                                           # COILING state + richer accumulation ingredients (SURGE_V3_COILING: off | shadow | on; unset = shadow when the master is on)
 import surge_d1_live as D1L                                                         # D1-LIVE conversions (SURGE_P0_D1_LIVE and per-conversion switches; all OFF by default; owner's approval needed to switch)
 
 log = logging.getLogger("surge.report")
@@ -395,6 +396,21 @@ def exhaustion_counts(rows: list, skipped: list) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------------------------- COILING (surge_coil.py)
+def _coil_eval(ctx, P, i: int, s: str, res: dict, b, j: int, st):
+    """(assessment, trigger) of an un-broken candidate, or None for a breakout / on any error (COILING can never fail the report)."""
+    try:
+        rs_hist = P.rs_pct[s].to_numpy(float)[max(0, i - RS_HIGH_WINDOW):i + 1] if s in P.rs_pct.columns else None
+        trig = classify(b, j, rs_hist)
+        if trig["status"] == "ready":
+            return None
+        m = AR.measure(b, j, rs_hist, res["sector"].detail.get("rank"), (res["regime"].detail or {}).get("state"))
+        return COIL.assess(b, j, st, bool((res["stage"].detail or {}).get("early_stage2")), m, rs_hist, ctx.deliv(s)), trig
+    except Exception:                                                                # noqa: BLE001
+        log.exception("SURGE|V3|ERROR|coil %s", s)
+        return None
+
+
 # ---------------------------------------------------------------------------------------------- the report
 def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     v3m = apply_v3_modes()                                                              # Phase 1 component modes (all off = 79e24f4)
@@ -403,6 +419,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     d1m = D1L.modes()                                                                   # D1-LIVE: which eliminations become modifiers (all False = the report without this module)
     d1_any = any(d1m.values())
     d1_legs = D1L.warn_legs() if d1m["rsi"] else ()
+    coil_m = COIL.mode()                                                                 # COILING: off | shadow (logs only) | on (admits and annotates rows)
+    coil_on = coil_m == "on"
     P = ctx.panels
     i = len(P.cal) - 1
     as_of = ctx.day(i)
@@ -427,8 +445,14 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         c = Counter()
         gate_reasons = Counter()
         cand = {}
-        led = None if d1_any else P0.new_ledger(hn)                                    # None unless SURGE_P0_HARDZERO=shadow (and no D1-live conversion on); every P0.note below is then a no-op
+        led = None if (d1_any or coil_on) else P0.new_ledger(hn)                                    # None unless SURGE_P0_HARDZERO=shadow (and no D1-live conversion on); every P0.note below is then a no-op
         d1c, d1_stage = Counter(), {}
+        coil_stage, coil_cache, coil_log, coil_assessed = {}, {}, [], 0
+
+        def coil_get(s_, res_, b_, j_, st_):
+            if s_ not in coil_cache:
+                coil_cache[s_] = _coil_eval(ctx, P, i, s_, res_, b_, j_, st_) if coil_m != "off" else None
+            return coil_cache[s_]
         for si, s in enumerate(syms):
             b, j = ctx.bars(s), ctx.bi(s, i)
             if b is None or j is None or j < 250:
@@ -462,13 +486,24 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 d1_stage[s] = True
                 d1c["stage_admitted"] += 1
             elif st not in STAGE_OK[hn]:
-                c["failed_stage"] += 1
-                P0.note(led, s, "failed_stage", res=res, score=score, cov=cov, st=st, b=b, j=j)
-                continue
+                admitted = False
+                if st == 1 and coil_m != "off" and hn in D1L.GRADUATE_HORIZONS:           # COILING: a Stage 1 base is assessed; Stage 3 / 4 stay setup-validity rejects
+                    ce = coil_get(s, res, b, j, st)
+                    coil_assessed += 1
+                    if ce is not None and ce[0]["ok"]:
+                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "stage_1", "stage": st})
+                        if coil_on:
+                            coil_stage[s] = ce[0]
+                            admitted = True
+                if not admitted:
+                    c["failed_stage"] += 1
+                    P0.note(led, s, "failed_stage", res=res, score=score, cov=cov, st=st, b=b, j=j)
+                    continue
             cand[s] = (res, score, cov, st, b, j)
-        tiers = S.assign_tiers({s: v[1] for s, v in cand.items() if s not in d1_stage})      # D1-LIVE: the tier cuts are percentiles of the pool, so the pool is the live one: a graduate never moves another row's tier
-        pool_ = {s: v[1] for s, v in cand.items() if s not in d1_stage}
-        for s in d1_stage:                                                                  # each graduate is tiered as if it alone joined the live pool
+        grad_ = {**d1_stage, **coil_stage}
+        tiers = S.assign_tiers({s: v[1] for s, v in cand.items() if s not in grad_})      # D1-LIVE: the tier cuts are percentiles of the pool, so the pool is the live one: a graduate never moves another row's tier
+        pool_ = {s: v[1] for s, v in cand.items() if s not in grad_}
+        for s in grad_:                                                                  # each graduate is tiered as if it alone joined the live pool
             tiers[s] = S.assign_tiers({**pool_, s: cand[s][1]})[s]
         if v3_any:                                                                       # Phase 1 shadow: what Layers 10 / 11 would do to conviction and tiers (log only)
             try:
@@ -480,26 +515,51 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         for s, (res, score, cov, st, b, j) in cand.items():
             tier, mult = tiers[s]
             conv, mult_before, would_be = [], mult, None
+            coil_a, coil_via = coil_stage.get(s), (["stage_1"] if s in coil_stage else [])
+            rs_hist = P.rs_pct[s].to_numpy(float)[max(0, i - RS_HIGH_WINDOW):i + 1] if s in P.rs_pct.columns else None
+            trig = classify(b, j, rs_hist)
             if tier is None:
                 if d1m["tier"]:                                                          # D1-LIVE: kept, Tier C, floor size, labelled below the cut
                     conv.append("below_tier_cut")
                     tier, mult = "C", 0.0
                     d1c["below_tier_cut"] += 1
                 else:
-                    c["below_tier_cut"] += 1
-                    P0.note(led, s, "below_tier_cut")
-                    continue
-            rs_hist = P.rs_pct[s].to_numpy(float)[max(0, i - RS_HIGH_WINDOW):i + 1] if s in P.rs_pct.columns else None
-            trig = classify(b, j, rs_hist)
+                    ce = coil_get(s, res, b, j, st) if trig["status"] != "ready" else None
+                    coil_assessed += ce is not None
+                    if ce is not None and ce[0]["ok"]:                                   # COILING: kept regardless of the conviction cut (Tier C label, provisional coil size)
+                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "below_tier_cut", "stage": st})
+                        if coil_on:
+                            coil_a = ce[0]
+                            coil_via.append("below_tier_cut")
+                            tier, mult = "C", 0.0
+                    if tier is None:
+                        c["below_tier_cut"] += 1
+                        P0.note(led, s, "below_tier_cut")
+                        continue
             if trig["status"] == "not_actionable":
                 if d1m["notact"]:                                                        # D1-LIVE: kept as a WATCHLIST row with its distance below the high
                     conv.append("not_actionable")
                     trig = D1L.convert_not_actionable(b, j)
                     d1c["not_actionable"] += 1
                 else:
-                    nact += 1
-                    P0.note(led, s, "not_actionable")
-                    continue
+                    ce = coil_get(s, res, b, j, st)
+                    coil_assessed += ce is not None
+                    kept = False
+                    if ce is not None and ce[0]["ok"]:                                   # COILING: an un-broken base under its pivot is kept as a WATCHLIST row with its distance below the high
+                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "not_actionable", "stage": st})
+                        if coil_on:
+                            coil_a = ce[0]
+                            coil_via.append("not_actionable")
+                            trig = D1L.convert_not_actionable(b, j)
+                            kept = True
+                    if not kept:
+                        nact += 1
+                        P0.note(led, s, "not_actionable")
+                        continue
+            if coil_on and coil_a is None and trig["status"] == "watchlist":             # an ordinary WATCHLIST row that is also COILING: annotated, its size and place are its own
+                ce = coil_get(s, res, b, j, st)
+                if ce is not None and ce[0]["ok"]:
+                    coil_a = ce[0]
             if d1_stage.get(s):
                 conv.append("stage_graduate_to_core")
                 d1c["stage_graduate"] += 1
@@ -571,6 +631,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if conv or lifted:                                                           # D1-LIVE: converted rows and Tier C rows take the 0.25R floor
                 mult = D1L.floor_size(mult)
                 d1c["tier_c_lifted"] += lifted
+            if coil_a is not None and (coil_via or conv):                                # COILING-admitted (or D1-converted and COILING) rows: the provisional coil size, never below the floor
+                mult = max(mult, coil_a["size"])
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
                          "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_f, **late_entry_fields(trig, {**lv, "entry_price": float(b.c[j])} if rb is not None else lv), **({"levels_basis": "breakout_day", "breakout_close": _r(rb["entry"])} if rb is not None else {}), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
@@ -579,7 +641,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2),
-                         **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted)})
+                         **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted),
+                         **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
             P0.note(led, s, "surfaced", row=rows[-1])
             if v3_any:                                                                   # Phase 1: per-row components (log only in shadow; additive v3_* fields under `on`)
                 try:
@@ -607,6 +670,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
         else:
             rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -r["score"]))
+        if coil_on:                                                                      # COILING rows sit with the armed ones, ahead of the conviction order (a coiling stock is the point of the state)
+            rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -bool(r.get("v3_coiling")), -r["score"]))
         skipped.sort(key=lambda r: -r["score"])
         excluded.sort(key=lambda r: -r["score"])
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
@@ -620,6 +685,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                   "range_size_multipliers": dict(TT.SIZE),
                   "size_reduced": sum(1 for r in rows if (r.get("range_size_multiplier") or 1.0) < 1.0), "armed_exempt": sum(1 for r in rows if r.get("range_exempt")),
                   "trigger_type_counts": dict(Counter(r.get("trigger_group") for r in rows if r["status"] == "watchlist" and r.get("trigger_group")))}
+        if coil_m != "off":                                                              # COILING: one log line per horizon (shadow and on); the counts key only when it is on, so shadow and off keep the same bytes
+            COIL.log_shadow(hn, coil_assessed, coil_log)
+        if coil_on:
+            counts["coiling"] = {"min_score": COIL.COIL_MIN, "max_dist_pct": COIL.COIL_MAX_DIST, "assessed": coil_assessed, "rows": sum(1 for r in rows if r.get("v3_coiling")),
+                                 "admitted": sum(1 for r in rows if r.get("v3_coil_admitted_via")), "via": dict(Counter(v for r in rows for v in (r.get("v3_coil_admitted_via") or [])))}
         if d1_any:                                                                       # only present when a D1-live conversion is on, so an off run is the same bytes
             counts["d1_live"] = {"switches": [k for k, v in d1m.items() if v], "warn_legs": list(d1_legs), **{k: d1c.get(k, 0) for k in ("below_tier_cut", "not_actionable", "stage_admitted", "stage_graduate", "tier_c_lifted", "rsi_warning")},
                                  "rows_converted": sum(1 for r in rows if r.get("d1_converted")) + sum(1 for r in excluded if r.get("d1_converted"))}

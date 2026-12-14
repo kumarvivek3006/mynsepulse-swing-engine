@@ -10,6 +10,7 @@ Sub-switches, one per component, each off | shadow | on; a sub-switch that is NO
     l10         SURGE_V3_L10        Layer 10 price action: weekly trend, beta, multi-timeframe agreement, a differentiated OBV diagnostic
     taxonomy    SURGE_V3_TAXONOMY   setup tags with their own stop and target variants, beside Layer 13's
     confluence  SURGE_V3_CONFLUENCE the named confluence score
+    coiling     SURGE_V3_COILING    the COILING / accumulation state and the richer Layer 6 / 7 ingredients (15 Dec). NOT follows-the-master: unset = shadow when the master is shadow or on; `on` only by its own variable
     weighting   SURGE_V3_WEIGHTING  non-discriminating layers (cross-sectional std < 5 on the surfaced rows; regime by its 250-day time-series std) at weight 0 in a SHADOW conviction (built; logs only, like D1/D2)
 Master shadow  -> every sub-switch shadow: computed and LOGGED (`SURGE|V3|...` lines), nothing the live report, the monitor or the publisher reads changes.
 Master on      -> every sub-switch on: the live effect each component defines (see the component's module). Components with no live effect defined yet (D1, D2) stay shadow under `on`.
@@ -26,7 +27,7 @@ LOG_PREFIX = "SURGE|V3|"
 VALUES = ("off", "shadow", "on")
 MASTER_ENV = "SURGE_V3_PHASE1"
 COMPONENTS = {"hardzero": "SURGE_P0_HARDZERO", "sizingv2": "SURGE_P0_SIZINGV2", "l12": "SURGE_V3_L12", "l11": "SURGE_V3_L11", "l10": "SURGE_V3_L10",
-              "taxonomy": "SURGE_V3_TAXONOMY", "confluence": "SURGE_V3_CONFLUENCE", "weighting": "SURGE_V3_WEIGHTING", "late": "SURGE_V3_LATE"}
+              "taxonomy": "SURGE_V3_TAXONOMY", "confluence": "SURGE_V3_CONFLUENCE", "weighting": "SURGE_V3_WEIGHTING", "late": "SURGE_V3_LATE", "coiling": "SURGE_V3_COILING"}
 
 
 def _clean(name: str, raw) -> str:
@@ -51,6 +52,16 @@ def resolve(component: str, env=None) -> str:
     if raw is None or raw.strip() == "":
         return master(env)
     return _clean(name, raw)
+
+
+def resolve_shadow_default(component: str, env=None) -> str:
+    """Like resolve(), but a component that is not set follows the master only as far as `shadow`: master off -> off, master shadow or on -> shadow. Used by components the owner wants to
+    verify in shadow before they go `on` (COILING, 15 Dec 2026): `on` only ever comes from the component's own variable."""
+    env = os.environ if env is None else env
+    raw = env.get(COMPONENTS[component])
+    if raw is None or raw.strip() == "":
+        return log_only(master(env))
+    return _clean(COMPONENTS[component], raw)
 
 
 def log_only(mode: str) -> str:

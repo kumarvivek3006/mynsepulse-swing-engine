@@ -13,6 +13,8 @@ from datetime import timedelta
 
 import numpy as np
 
+import surge_coil as COIL
+
 from surge_core import LayerResult
 
 # ---------------------------------------------------------------- shared
@@ -430,14 +432,19 @@ def layer_accumulation(ctx, sym, i, horizon) -> LayerResult:
             miss.append("acc_delivery")
     else:
         miss.append("acc_delivery")
-    w = {k: ACC_W[k] for k in parts if ACC_W[k] > 0}
+    wmap, extra = ACC_W, {}
+    if COIL.on():                                                  # SURGE_V3_COILING=on: up/down volume, closing strength, volume profile, absorption, shakeout + test join the layer (15 Dec)
+        newp, rd = COIL.ingredient_parts(b, j, ctx.deliv(sym))
+        parts.update(newp)
+        wmap, extra = COIL.ACC2_W, {"ingredients": rd}
+    w = {k: wmap[k] for k in parts if wmap.get(k, 0) > 0}
     if not w:
         return LayerResult("accumulation", reason="no accumulation input", missing=miss)
-    cov = sum(w.values()) / sum(ACC_W.values())
+    cov = sum(w.values()) / sum(wmap.values())
     score = sum(w[k] * parts[k] for k in w) / sum(w.values())
     return LayerResult("accumulation", score=float(score), reason=f"obv drift {drift if drift is None else round(drift, 3)}, price {'flat' if flat else 'moving'}, coverage {cov:.0%}", missing=miss,
                        detail={"parts": {k: round(v, 1) for k, v in parts.items()}, "coverage": round(cov, 3), "price_flat": flat, "obv_drift": None if drift is None else round(drift, 4),
-                               "volume_ratio": None if d is None else round(d[0], 3), "spring_age": age, "higher_lows": hl, "delivery_sign": ACC_DELIV_SIGN})
+                               "volume_ratio": None if d is None else round(d[0], 3), "spring_age": age, "higher_lows": hl, "delivery_sign": ACC_DELIV_SIGN, **extra})
 
 
 # ---------------------------------------------------------------- layer 7: smart money
@@ -483,13 +490,25 @@ def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
     parts, miss, det = {}, ["block_deals"], {}
     b, j = ctx.bars(sym), ctx.bi(sym, i)
     sp = _deliv_spikes(ctx, sym, j) if (b is not None and j is not None) else None
+    coil_on = COIL.on()
     if sp is None:
         miss.append("sm_delivery")
     else:
         net = sp[0] - sp[1]
         s = _ramp(net, -2.0, 4.0)
-        parts["deliv_spikes"] = s if SM_DELIV_SIGN >= 0 else 100.0 - s
-        det["spikes_up"], det["spikes_down"] = sp
+        if coil_on:
+            det["spikes_up"], det["spikes_down"] = sp                 # recorded, not scored: "no up-spikes" is the absence of a signal, not bearish evidence (it pinned the layer at 0)
+        else:
+            parts["deliv_spikes"] = s if SM_DELIV_SIGN >= 0 else 100.0 - s
+            det["spikes_up"], det["spikes_down"] = sp
+    if coil_on and b is not None and j is not None:
+        dcx = COIL.delivery_context(ctx.deliv(sym), b, j)
+        sc = COIL.deliv_ctx_score(dcx)
+        if sc is None:
+            miss.append("sm_delivery_context")
+        else:
+            parts["deliv_ctx"] = sc
+            det["delivery_context"] = dcx
     sh = ctx.share.get(sym)
     rows = sh.upto(d) if sh is not None else []
     prom = [r["promoter_pct"] for r in rows if _isnum(r.get("promoter_pct"))]
@@ -504,10 +523,11 @@ def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
         parts["dii"] = _ramp(dii[-1] - dii[-3], -1.0, 3.0)
     else:
         miss.append("sm_dii")
-    w = {k: SM_W[k] for k in parts if SM_W[k] > 0}
+    smw = COIL.SM2_W if coil_on else SM_W
+    w = {k: smw[k] for k in parts if smw.get(k, 0) > 0}
     if not w:
         return LayerResult("smart_money", reason="no smart-money input (block deals: no feed)", missing=miss, detail=det)
-    cov = sum(w.values()) / sum(SM_W.values())
+    cov = sum(w.values()) / sum(smw.values())
     score = sum(w[k] * parts[k] for k in w) / sum(w.values())
     det.update({"parts": {k: round(v, 1) for k, v in parts.items()}, "coverage": round(cov, 3), "delivery_sign": SM_DELIV_SIGN, "dii_is_mf_proxy": True})
     return LayerResult("smart_money", score=float(score), reason=f"coverage {cov:.0%}; block deals not available", missing=miss, detail=det)
