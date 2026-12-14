@@ -342,6 +342,13 @@ else:
     check("both trades are served, never conflated: one 'algorithmic' and one 'your trade' for AAA", badges == [("AAA", "auto", "algorithmic"), ("AAA", "user", "your trade")], str(badges))
     auto = next(t for t in out["trades"] if t["origin"] == "auto")
     check("the algorithmic trade carries its event log and a trail-history line", auto["events"] and (auto["trail_history"] or "").startswith("SL trailed ") and auto["variant"] == L.as_dict(), str(auto["trail_history"]))
+    check("every served trade carries the card fields next to the old ones (db path: snapshot column, one report read for all rows)", all("original_entry" in t and "stop_note" in t and "time_stop" in t and "setup_source" in t and "trail_rungs" in t and "entry_price" in t and "events" in t for t in out["trades"]) and auto["stop_trail_history"], str(sorted(auto)))
+    check("with no stored report row the setup is null and says so, never invented", auto["setup"] is None and auto["setup_source"] is None)
+    with conn.cursor() as cur:
+        cur.execute(f"update {TR.T} set signal_snapshot = %s::jsonb where id = %s", (json.dumps({"tier": "B", "score": 70.0, "report_as_of": "2026-12-08"}), auto["id"]))
+    conn.commit()
+    auto2 = next(t for t in TR.read_trades(conn, now=datetime(2026, 12, 9, 20, 0, tzinfo=IST))["trades"] if t["id"] == auto["id"])
+    check("a stored snapshot is served as the setup, labelled 'snapshot at open'", auto2["setup"]["tier"] == "B" and auto2["setup_source"] == "snapshot at open", str(auto2.get("setup")))
     # user trade: more bars the next day, then its own manual exit
     with conn.cursor() as cur:
         d_next = weekdays(ds2[-1] + timedelta(days=1), 1)[0]
@@ -467,6 +474,36 @@ else:
         n_tr = cur.fetchone()[0]
     check("later polls (tracking, no second fire) open nothing more", o2["fired"] == [] and n_tr == 1)
     conn.close()
+
+print("trade card fields (15 Dec parity order)")
+_led = TR.TradeLadder()
+_t = TR.new_trade("SONACOMS", "near", "auto", date(2026, 12, 14), 1006.1, 968.9, 1101.65, 1138.85, _led)
+_ev = [{"event_date": "2026-12-14", "kind": "opened", "rung": 0, "from_stop": None, "to_stop": None, "note": "opened"}]
+_now = datetime(2026, 12, 15, 11, 0, tzinfo=TR.IST)
+_c = TR.card_fields(_t, _ev, _now)
+check("a fresh trade: original levels kept, stop 'initial, not trailed', no rung, next threshold +2R at entry + 2R", _c["original_entry"] == 1006.1 and _c["original_stop"] == 968.9 and _c["stop_note"] == "initial, not trailed"
+      and _c["trail_rung"] == 0 and _c["next_trail_threshold"] == 2.0 and abs(_c["next_trail_price"] - (1006.1 + 2 * 37.2)) < 0.06, str(_c))
+check("a fresh trade: first session pending note, 0/40 time stop with 40 left, risk % and R:R from the original levels", _c["first_session_pending"] and "first full session pending" in _c["r_now_note"]
+      and _c["time_stop"]["sessions"] == 0 and _c["time_stop"]["limit"] == 40 and _c["time_stop"]["remaining"] == 40 and abs(_c["risk_pct"] - 3.7) < 0.05 and abs(_c["rr_to_t1"] - 2.56) < 0.02, str(_c))
+check("the five rungs are listed with prices and none is hit", [x["r"] for x in _c["trail_rungs"]] == [2.0, 3.0, 5.0, 10.0, 20.0] and not any(x["hit"] for x in _c["trail_rungs"]))
+check("market is open at 11:00 on a weekday, closed at 17:00 and on a Sunday", _c["market_open"] and not TR.card_fields(_t, _ev, datetime(2026, 12, 15, 17, 0, tzinfo=TR.IST))["market_open"]
+      and not TR.card_fields(_t, _ev, datetime(2026, 12, 13, 11, 0, tzinfo=TR.IST))["market_open"])
+_t2 = dict(_t, rung=1, current_stop=1024.7, sessions=6, last_close=1090.0, last_bar_date=date(2026, 12, 14), mfe_r=2.3, mae_r=-0.4, r_now=2.26, t1_hit=False)
+_ev2 = _ev + [{"event_date": "2026-12-12", "kind": "stop_trailed", "rung": 1, "from_stop": 968.9, "to_stop": 1024.7, "note": "+2R hit"}]
+_c2 = TR.card_fields(_t2, _ev2, _now)
+check("after +2R: trailed from the initial stop, history line, next threshold +3R, stays past the time stop, MFE / MAE as max R", _c2["stop_note"] == "trailed from 968.90" and len(_c2["stop_trail_history"]) == 1
+      and _c2["stop_trail_history"][0]["to_stop"] == 1024.7 and _c2["next_trail_threshold"] == 3.0 and _c2["time_stop"]["rule_met_to_stay"] and _c2["max_r"] == 2.3 and _c2["max_adverse_r"] == -0.4
+      and _c2["trail_rungs"][0]["hit"] and not _c2["first_session_pending"], str(_c2))
+check("distance to the stop is reported and the stop-near alert fires within 2%", abs(_c2["distance_to_stop_pct"] - 6.0) < 0.1 and not _c2["alerts"]["stop_near"]
+      and TR.card_fields(dict(_t2, last_close=1030.0), _ev2, _now)["alerts"]["stop_near"])
+_t3 = dict(_t, state="CLOSED", exit_reason="trail_stop", exit_price=1150.0, exit_date=date(2026, 12, 30), closed_r=3.87, rung=3, sessions=12, last_close=1150.0, last_bar_date=date(2026, 12, 30))
+_c3 = TR.card_fields(_t3, _ev2, _now)
+check("a closed trade carries the close reason in words and no pending / alert state", _c3["close_reason"] == "trail_stop" and "trailing stop" in _c3["close_text"] and not _c3["first_session_pending"] and "distance_to_stop_pct" not in _c3)
+check("the last rung leaves no next threshold", TR.card_fields(dict(_t, rung=5), _ev, _now)["next_trail_threshold"] is None)
+_snap = TR.snapshot_of({"symbol": "SONACOMS", "tier": "B", "score": 71.2, "coverage_pct": 92, "range_band": "mid", "size_multiple": 1.0, "layer_breakdown": {"rs": 80}, "junk": "x", "key_thesis": "t"}, "2026-12-14")
+check("the snapshot keeps the card keys, drops the rest, and says which report it came from; none for a missing row", _snap["tier"] == "B" and "junk" not in _snap and _snap["report_as_of"] == "2026-12-14"
+      and _snap["layer_breakdown"] == {"rs": 80} and TR.snapshot_of(None) is None)
+check("the new fields are all additive: no existing trade column is overwritten", not (set(_c) & set(TR._COLS)))
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

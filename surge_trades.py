@@ -112,6 +112,7 @@ create table if not exists {TE} (
 create unique index if not exists {TE}_uq on {TE} (trade_id, event_date, kind, rung);
 create index if not exists {TE}_trade on {TE} (trade_id, event_date);
 alter table {T} add column if not exists quantity numeric;
+alter table {T} add column if not exists signal_snapshot jsonb;
 alter table {T} enable row level security;
 alter table {TE} enable row level security;
 """
@@ -439,6 +440,7 @@ def register_fire(conn, rec: dict) -> int | None:
             return None
         tid = _insert_trade(conn, tr)
         if tid is not None:
+            store_snapshot(conn, tid, tr["symbol"], tr["horizon"])
             with conn.cursor() as cur:
                 _save_events(cur, tid, [{"date": day, "kind": "opened", "rung": 0, "price": tr["entry_price"], "note": f"algorithmic trade opened at {_fmt(tr['entry_price'])}, stop {_fmt(tr['initial_stop'])}", "variant": tr["variant"]}])
             conn.commit()
@@ -506,6 +508,7 @@ def mark(conn, symbol: str, horizon: str, fill_price=None, now: datetime | None 
     if qty is not None:
         with conn.cursor() as cur:
             cur.execute(f"update {T} set quantity = %s where id = %s", (qty, tid))
+    store_snapshot(conn, tid, symbol, horizon)
     with conn.cursor() as cur:
         _save_events(cur, tid, [{"date": now.date(), "kind": "opened", "rung": 0, "price": entry, "variant": tr["variant"],
                                  "note": f"your trade opened at {_fmt(entry)}{' (your fill)' if fill is not None else ' (the card entry)'}, stop {_fmt(stop)}, levels from the {source.replace('_', ' ')}"}])
@@ -539,6 +542,120 @@ def user_close(conn, trade_id: int, exit_price=None, now: datetime | None = None
     conn.commit()
     log.info("SURGE|TRADES|CLOSED %s", json.dumps({"id": trade_id, "origin": "user", "exit": px, "r": cr}))
     return {"id": trade_id, "exit_price": px, "closed_r": cr}
+
+
+# ------------------------------------------------------------------------------------------------ the trade card (owner's order 15 Dec 02:44 IST: parity with the signal cards)
+# The setup context (tier, score, coverage, range band, size, trigger, thesis, layers) is what the signal card showed when the trade opened. It is stored once, at open, as `signal_snapshot`
+# (additive column). A trade opened before the column existed, or whose card is gone, is filled from the latest stored report row of the same symbol and horizon and says so
+# (`setup_source`); when neither exists `setup` is null and the card says the context was not stored. Nothing here changes a level, a trail or an exit.
+SNAPSHOT_KEYS = ("tier", "score", "coverage_pct", "range_band", "range_label", "range_size_multiplier", "size_multiple", "size_note", "regime_size_mult", "breakout_date", "breakout_pivot",
+                 "sessions_since_breakout", "trigger_type", "trigger_label", "trigger_condition", "trigger_price", "setup_archetype", "setup_state", "stage", "key_thesis", "layer_breakdown",
+                 "sector_name", "sector_rank", "risk_pct", "rr_to_t1", "rr_to_t2", "trail_plan_text", "trail_plan", "atr14", "rsi_14", "missing_layers", "v3_taxonomy", "v3_confluence",
+                 "v3_coiling", "v3_coil_score", "v3_coil_total", "v3_coil_criteria", "d1_converted", "tier_label", "arming_criteria_met", "arming_criteria_total", "distance_to_pivot_pct",
+                 "original_entry", "original_stop", "original_t1", "original_t2", "late_plan")
+RUNG_LABELS = {1: "+2R: stop to breakeven + 0.5R", 2: "+3R: trail the swing low or the 20 EMA", 3: "+5R: trail the 10 EMA", 4: "+10R: trail the 5 or 8 EMA", 5: "+20R: trail the 30-week average"}
+
+
+def report_row(conn, symbol: str, horizon: str, rep: dict | None = None):
+    """The latest stored report row for (symbol, horizon) and the report's as_of, or (None, None). Ready and watchlist first, then any other list that carries the symbol.
+    `rep` is the stored report when the caller already holds it (read_trades reads it once for all rows)."""
+    try:
+        if rep is None:
+            import surge_report as R
+            rep = R.read_latest(conn) or {}
+        h = (rep.get("horizons") or {}).get(horizon) or {}
+        for status in ("ready", "watchlist"):
+            for row in h.get(status) or []:
+                if row.get("symbol") == symbol:
+                    return row, rep.get("as_of")
+        for status, rows in h.items():
+            if isinstance(rows, list) and status not in ("ready", "watchlist"):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("symbol") == symbol and ("layer_breakdown" in row or "tier" in row):
+                        return row, rep.get("as_of")
+    except Exception:                                                              # noqa: BLE001
+        log.exception("SURGE|TRADES|SNAPSHOT lookup failed for %s/%s", symbol, horizon)
+    return None, None
+
+
+def snapshot_of(row: dict | None, as_of=None) -> dict | None:
+    if not row:
+        return None
+    snap = {k: row[k] for k in SNAPSHOT_KEYS if k in row}
+    snap["report_as_of"] = as_of
+    snap["report_status"] = row.get("status")
+    return snap
+
+
+def store_snapshot(conn, trade_id: int, symbol: str, horizon: str) -> bool:
+    """Best effort, never raises: write the card's context onto the trade row at open."""
+    try:
+        row, as_of = report_row(conn, symbol, horizon)
+        snap = snapshot_of(row, as_of)
+        if not snap:
+            return False
+        with conn.cursor() as cur:
+            cur.execute(f"update {T} set signal_snapshot = %s::jsonb where id = %s", (json.dumps(snap, default=str), trade_id))
+        conn.commit()
+        return True
+    except Exception:                                                              # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:                                                          # noqa: BLE001
+            pass
+        log.exception("SURGE|TRADES|SNAPSHOT could not store the setup context for trade %s", trade_id)
+        return False
+
+
+def card_fields(tr: dict, events: list[dict], now: datetime | None = None) -> dict:
+    """The additive card fields of one trade row (pure). Every existing key is left alone; these are new keys only."""
+    now = (now or datetime.now(IST)).astimezone(IST)
+    entry, r = float(tr["entry_price"]), float(tr["r_unit"])
+    rung = int(tr.get("rung") or 0)
+    moves = [{"date": str(e.get("event_date")), "from_stop": e.get("from_stop"), "to_stop": e.get("to_stop"), "note": e.get("note"), "rung": e.get("rung")} for e in events if e.get("kind") == "stop_trailed"]
+    trailed = float(tr["current_stop"]) > float(tr["initial_stop"]) + 1e-9
+    nxt = RUNGS[rung] if rung < len(RUNGS) else None
+    sessions, limit = int(tr.get("sessions") or 0), int(tr.get("time_stop_sessions") or 0)
+    above_2r = rung >= 1
+    last = tr.get("last_bar_date")
+    last_d = _day(last)
+    closed = tr.get("state") == "CLOSED"
+    out = {
+        "original_entry": entry, "original_stop": tr["initial_stop"], "original_t1": tr.get("initial_t1"), "original_t2": tr.get("initial_t2"),
+        "stop_trail_history": moves,
+        "stop_source": "initial stop, not trailed" if not trailed else (f"{tr['trail_ref']} trail" if tr.get("trail_ref") else f"+{RUNGS[max(rung, 1) - 1]:g}R rung (breakeven + 0.5R)"),
+        "stop_note": "initial, not trailed" if not trailed else f"trailed from {_fmt(tr['initial_stop'])}",
+        "trail_rung": rung, "trail_rung_label": RUNG_LABELS.get(rung) if rung else "no rung yet",
+        "trail_rungs": [{"rung": k + 1, "r": x, "price": _tick(entry + x * r), "hit": rung > k, "label": RUNG_LABELS[k + 1]} for k, x in enumerate(RUNGS)],
+        "next_trail_threshold": nxt, "next_trail_price": _tick(entry + nxt * r) if nxt is not None else None,
+        "next_trail_label": RUNG_LABELS.get(rung + 1) if nxt is not None else "all rungs reached",
+        "time_stop": {"sessions": sessions, "limit": limit, "remaining": max(limit - sessions, 0), "rule_met_to_stay": above_2r,
+                      "text": (f"{sessions}/{limit} sessions. Out at session {limit} if the trade has not reached +2R and closes below +1R; it stays once +2R has been reached." if not closed else f"closed after {sessions} sessions")},
+        "max_r": tr.get("mfe_r"), "max_adverse_r": tr.get("mae_r"), "mfe": tr.get("mfe_r"), "mae": tr.get("mae_r"),
+        "risk_pct": round(100.0 * r / entry, 2) if entry else None,
+        "rr_to_t1": round((float(tr["initial_t1"]) - entry) / r, 2) if tr.get("initial_t1") is not None else None,
+        "rr_to_t2": round((float(tr["initial_t2"]) - entry) / r, 2) if tr.get("initial_t2") is not None else None,
+        "target_status": {"t1_hit": bool(tr.get("t1_hit")), "t2_hit": bool(tr.get("t2_hit")), "extended": int(tr.get("ext_level") or 0) > 0,
+                          "text": ("T2 touched" if tr.get("t2_hit") else "T1 touched" if tr.get("t1_hit") else "no target touched yet") + ("; target extended" if int(tr.get("ext_level") or 0) else "")
+                                  + ". No partial exit is recorded: the engine tracks the whole position and trails it."},
+        "close_reason": tr.get("exit_reason") if closed else None,
+        "close_text": {"stop": "stopped out at the initial stop", "breakeven_stop": "stopped at breakeven plus", "trail_stop": "stopped out by the trailing stop", "time_stop": "time stop",
+                       "manual": "closed by you"}.get(tr.get("exit_reason")) if closed else None,
+        "as_of": last_d.isoformat() if last_d else None,
+        "stale_sessions": None,
+        "first_session_pending": bool(tr.get("last_close") is None and not closed),
+        "r_now_note": "R now: first full session pending" if (tr.get("last_close") is None and not closed) else None,
+        "market_open": bool(now.weekday() < 5 and 9 * 60 + 15 <= now.hour * 60 + now.minute <= 15 * 60 + 30),
+        "alerts": {"stop_near": None, "t1_hit": bool(tr.get("t1_hit"))},
+    }
+    lc, cs = tr.get("last_close"), float(tr["current_stop"])
+    if lc is not None and not closed and lc > 0:
+        gap = round(100.0 * (float(lc) - cs) / float(lc), 2)
+        out["distance_to_stop_pct"] = gap
+        out["alerts"]["stop_near"] = bool(gap <= 2.0)
+    if last_d is not None:
+        out["stale_sessions"] = max(0, sum(1 for k in range(1, (now.date() - last_d).days + 1) if (last_d + timedelta(days=k)).weekday() < 5))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ the daily job
@@ -653,7 +770,7 @@ def read_trades(conn, now: datetime | None = None) -> dict:
     now = (now or datetime.now(IST)).astimezone(IST)
     ensure_schema(conn)
     with conn.cursor() as cur:
-        cur.execute(f"select id, quantity, {', '.join(_COLS)} from {T} where state = 'ACTIVE' or exit_date >= %s order by (state = 'ACTIVE') desc, symbol, origin", (now.date() - timedelta(days=RECENT_CLOSED_DAYS),))
+        cur.execute(f"select id, quantity, signal_snapshot, {', '.join(_COLS)} from {T} where state = 'ACTIVE' or exit_date >= %s order by (state = 'ACTIVE') desc, symbol, origin", (now.date() - timedelta(days=RECENT_CLOSED_DAYS),))
         names = [d[0] for d in cur.description]
         rows = [_row_to_trade(names, r) for r in cur.fetchall()]
         ids = [r["id"] for r in rows]
@@ -663,6 +780,7 @@ def read_trades(conn, now: datetime | None = None) -> dict:
             for tid, d, k, rg, fs, ts_, ft, tt, px, note in cur.fetchall():
                 ev.setdefault(tid, []).append({"event_date": str(d), "kind": k, "rung": rg, "from_stop": _f(fs), "to_stop": _f(ts_), "from_target": _f(ft), "to_target": _f(tt), "price": _f(px), "note": note})
     out = []
+    rep_cache: dict = {}
     for r in rows:
         events = ev.get(r["id"], [])
         r["badge"] = "algorithmic" if r["origin"] == "auto" else "your trade"
@@ -674,6 +792,23 @@ def read_trades(conn, now: datetime | None = None) -> dict:
             r["pnl_rupees"] = round(q * (float(px) - float(r["entry_price"])), 2) if px is not None else None
         r["events"] = events
         r["trail_history"] = trail_history_line(events)
+        snap = r.pop("signal_snapshot", None)
+        if isinstance(snap, str):
+            snap = json.loads(snap)
+        src = "snapshot at open" if snap else None
+        if not snap:
+            if "rep" not in rep_cache:
+                try:
+                    import surge_report as _R
+                    rep_cache["rep"] = _R.read_latest(conn) or {}
+                except Exception:                                                  # noqa: BLE001
+                    log.exception("SURGE|TRADES|SNAPSHOT could not read the stored report")
+                    rep_cache["rep"] = {}
+            rep_cache["rep"] = rep_cache.get("rep", {})
+            row, as_of = report_row(conn, r["symbol"], r["horizon"], rep_cache["rep"])
+            snap, src = snapshot_of(row, as_of), ("latest report (no snapshot was stored at open)" if row else None)
+        r["setup"], r["setup_source"] = snap, src
+        r.update(card_fields(r, events, now))
         for k in ("entry_date", "last_bar_date", "exit_date"):
             r[k] = str(r[k]) if r.get(k) is not None else None
         out.append(r)
