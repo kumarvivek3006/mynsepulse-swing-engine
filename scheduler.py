@@ -634,6 +634,11 @@ def start() -> BackgroundScheduler | None:
                                                   sort_keys=True, separators=(",", ":")))
     except Exception:                                 # noqa: BLE001
         log.exception("SURGE|SWITCHES line failed (scheduler unaffected)")
+    try:                                              # Analytics Token diagnostic (R-65): only when the Analytics Token variable is set; three read-only GETs once per process in a daemon thread
+        import surge_token_diag
+        surge_token_diag.start_background()
+    except Exception:                                 # noqa: BLE001
+        log.exception("SURGE|TOKEN diagnostic could not start (scheduler unaffected)")
     for slot, (hhmm, fn) in SLOTS.items():
         hour, minute = (int(x) for x in hhmm.split(":"))
         _scheduler.add_job(
