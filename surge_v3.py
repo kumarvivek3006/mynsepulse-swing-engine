@@ -26,7 +26,7 @@ LOG_PREFIX = "SURGE|V3|"
 VALUES = ("off", "shadow", "on")
 MASTER_ENV = "SURGE_V3_PHASE1"
 COMPONENTS = {"hardzero": "SURGE_P0_HARDZERO", "sizingv2": "SURGE_P0_SIZINGV2", "l12": "SURGE_V3_L12", "l11": "SURGE_V3_L11", "l10": "SURGE_V3_L10",
-              "taxonomy": "SURGE_V3_TAXONOMY", "confluence": "SURGE_V3_CONFLUENCE", "weighting": "SURGE_V3_WEIGHTING"}
+              "taxonomy": "SURGE_V3_TAXONOMY", "confluence": "SURGE_V3_CONFLUENCE", "weighting": "SURGE_V3_WEIGHTING", "late": "SURGE_V3_LATE"}
 
 
 def _clean(name: str, raw) -> str:

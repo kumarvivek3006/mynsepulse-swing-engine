@@ -209,6 +209,32 @@ check("late rows carry the retest zone, fresh rows and un-broken rows do not", a
 check("sessions_since_breakout and the state agree: 0-1 sessions and <= 1% over the pivot is fresh, otherwise late", all((r["setup_state"] == "fresh") == (r["sessions_since_breakout"] <= 1 and r["extension_pct"] <= R.AR.FRESH_EXT_PCT) for r in rowsa if r["status"] == "ready"))
 check("JSON serialisable", json.dumps(outa, default=str) is not None)
 
+print("LATE rows never offer a fill (owner's order of 15 Dec 01:24 IST, the MINDACORP case; SURGE_V3_LATE)")
+import os as _os
+late_rows = [r for r in rowsa if r["status"] == "ready" and r["setup_state"] == "late"]
+check("the fixture has LATE rows to test", len(late_rows) > 0)
+check("switch off (and master off): a LATE row is as before, 'Trigger confirmed ... Fill at' and no late_plan", all("Trigger confirmed" in r["trigger_condition"] and "late_plan" not in r for r in late_rows))
+_os.environ["SURGE_V3_LATE"] = "on"
+outl = R.compute(ctx)
+rowsl = [r for h in outl["horizons"].values() for r in h["ready"] + h["watchlist"]]
+late_on = [r for r in rowsl if r["status"] == "ready" and r["setup_state"] == "late"]
+fresh_on = [r for r in rowsl if r["status"] == "ready" and r["setup_state"] == "fresh"]
+check("switch on: same rows, same states, same levels and scores (copy and an additive plan only)", len(late_on) == len(late_rows) and
+      all(a["entry_price"] == b_["entry_price"] and a["stop_price"] == b_["stop_price"] and a["score"] == b_["score"] and a["tier"] == b_["tier"] for a, b_ in zip(late_rows, late_on)))
+check("a LATE row no longer says 'Trigger confirmed' or 'Fill at', and says to wait for a pullback to the zone or skip", all("Trigger confirmed" not in r["trigger_condition"] and "Fill at" not in r["trigger_condition"] and
+      "Wait for a pullback to" in r["trigger_condition"] and "or skip" in r["trigger_condition"] for r in late_on), str([r["trigger_condition"] for r in late_on][:1]))
+check("a LATE row offers no estimated fill: no price, no date, a 'No fill offered' label, fill status elapsed", all(r["estimated_fill"] is None and r["fill_price_estimate"] is None and r["fill_date"] is None and
+      r["fill_label"].startswith("No fill offered") and r["fill_status"] == "elapsed" and r["fill_estimate"] == "elapsed" and "Fill:" not in r["fill_label"] for r in late_on))
+check("late_plan: the zone, the breakout level, the close, and entry-if-pullback at the zone's upper edge", all(r["late_plan"]["zone"] == r["pullback_retest_zone"] and r["late_plan"]["entry_if_pullback"] == r["pullback_retest_zone"][1] and
+      r["late_plan"]["breakout_level"] == r["breakout_pivot"] for r in late_on))
+check("late_plan levels belong to the pullback entry, not the chased close: stop below the entry, T1 above it, and lower than the row's own", all(
+      r["late_plan"]["stop"] is not None and r["late_plan"]["stop"] < r["late_plan"]["entry_if_pullback"] < r["late_plan"]["t1"] <= r["late_plan"]["t2"] and r["late_plan"]["risk_pct"] is not None and
+      isinstance(r["late_plan"]["within_risk_cap"], bool) for r in late_on), str([r["late_plan"] for r in late_on][:1]))
+check("fresh and un-broken rows are untouched by the switch (still 'Trigger confirmed' / 'Fill at', no late_plan)", all("Trigger confirmed" in r["trigger_condition"] and "late_plan" not in r for r in fresh_on) and
+      all("late_plan" not in r for r in rowsl if r["status"] == "watchlist"))
+check("JSON serialisable with late_plan", json.dumps(outl, default=str) is not None)
+_os.environ.pop("SURGE_V3_LATE", None)
+
 R.ARM_MODE = "off"
 outo = R.compute(ctx)
 rowso = [r for h in outo["horizons"].values() for r in h["ready"] + h["watchlist"]]

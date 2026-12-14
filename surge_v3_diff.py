@@ -16,6 +16,9 @@ from collections import Counter
 
 CONVICTION_KEYS = {"score", "tier", "size_multiple", "coverage_pct", "missing_layers", "layer_breakdown", "key_thesis"}
 ADDITIVE_KEYS = {"confluence_weight", "confluence_adjusted"}                      # additive fields of the confluence wiring (12 Dec), beside the v3_* ones
+# The LATE card copy (SURGE_V3_LATE, owner's order of 15 Dec 01:24 IST): a LATE row says "no fill, wait for a pullback" instead of "Trigger confirmed ... Fill at", plus the additive `late_plan`. Display only: no level,
+# tier, score or size moves (the levels check above still holds). Allowed to differ from 79e24f4 on a LATE row, and only there.
+LATE_DISPLAY_KEYS = {"late_plan", "trigger_condition", "trigger_label", "fill_label", "fill_status", "fill_estimate", "estimated_fill", "fill_price_estimate", "fill_date"}
 LEVEL_KEYS = ("entry_price", "stop_price", "t1_price", "t2_price", "trigger_price", "risk_pct")
 
 
@@ -43,6 +46,8 @@ def diff_reports(live: dict, other: dict) -> dict:
             ra, rb = a[k], b[k]
             for kk in sorted(set(ra) | set(rb)):
                 if json.dumps(ra.get(kk), default=str, sort_keys=True) != json.dumps(rb.get(kk), default=str, sort_keys=True):
+                    if kk in LATE_DISPLAY_KEYS and rb.get("setup_state") == "late" and ra.get("setup_state") == "late":      # the LATE card copy: allowed on a LATE row, nowhere else
+                        continue
                     keydiff[kk] += 1
             if any(ra.get(x) != rb.get(x) for x in LEVEL_KEYS):
                 level_moved.append(k[0])

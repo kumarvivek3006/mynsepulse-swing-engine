@@ -218,6 +218,33 @@ def late_entry_fields(trig: dict, lv: dict) -> dict:
     return {"breakout_pivot": _r(trig["pivot"]), "sessions_since_breakout": int(trig["sessions_ago"]), "extension_pct": _r(100.0 * (lv["entry_price"] / trig["pivot"] - 1.0))}
 
 
+def late_card(b, j: int, trig: dict, lv: dict, zone, hn: str, tf: dict) -> tuple[dict, str, dict]:
+    """A LATE row (SURGE_V3_LATE, owner's order of 15 Dec 01:24 IST, the MINDACORP case) must never offer a fill. The engine used to emit `Trigger confirmed: <day> close. Fill at: <next day> open (estimate)` for every
+    row whose status is `ready`, LATE ones included, next to the card's own "Late entry ... wait for a pullback". Here a LATE row says what it is: the breakout level, where the close is against it, and the pullback
+    zone, with NO estimated fill. `late_plan` (additive) carries the levels that apply IF price pulls back to the zone: entry at the zone's upper edge (a retest of the broken level), the funnel's own levels_for at that
+    entry. The row's own entry / stop / T1 / T2 are untouched (they are the breakout-day levels; Item 9a). Returns (trigger/fill fields, trigger text, extra row fields)."""
+    pivot, close = float(trig["pivot"]), float(b.c[j])
+    ext = 100.0 * (close / pivot - 1.0)
+    age = int(trig.get("sessions_ago") or 0)
+    lo, hi = float(zone[0]), float(zone[1])
+    when = "today" if age == 0 else f"{age} session(s) ago"
+    text = (f"No entry at this price: the 52-week high {_px(pivot)} broke {when} on {float(trig['relvol']):.1f}x volume and the close {_px(close)} is {ext:+.1f}% above it. "
+            f"Wait for a pullback to {_px(lo)} to {_px(hi)}, or skip. No fill at the open is offered.")
+    out = dict(tf)
+    out.update(fill_status="elapsed", fill_estimate="elapsed", estimated_fill=None, fill_price_estimate=None, fill_date=None,
+               trigger_label=f"Broke the 52-week high of ₹{_px(pivot)} ({ext:+.1f}% above it at the close): not an entry",
+               fill_label=f"No fill offered: wait for a pullback to ₹{_px(lo)} to ₹{_px(hi)}, or skip")
+    plan = {"zone": [_r(lo), _r(hi)], "breakout_level": _r(pivot), "close": _r(close), "extension_pct": _r(ext), "sessions_since_breakout": age, "entry_if_pullback": _r(hi), "stop": None, "t1": None, "t2": None,
+            "risk_pct": None, "rr_to_t1": None, "within_risk_cap": None, "note": "applies only if price pulls back to the zone; skip if it does not"}
+    try:
+        lv2, _ = levels_for(b, j, hi, hn, trig)
+        if lv2 is not None:
+            plan.update(stop=_r(lv2["stop_price"]), t1=_r(lv2["t1_price"]), t2=_r(lv2["t2_price"]), risk_pct=_r(lv2["risk_pct"]), rr_to_t1=_r(lv2.get("rr_to_t1")), within_risk_cap=bool(lv2["risk_pct"] <= RISK_CAP[hn]))
+    except Exception:                                                                    # noqa: BLE001
+        log.exception("late plan levels failed")
+    return out, text, {"late_plan": plan}
+
+
 def breakout_day(b, j: int, trig: dict, hn: str) -> dict | None:
     """Item 9a: the levels a READY row carried on its BREAKOUT day. The funnel's own code run on the breakout bar k: classify at k, entry = that bar's close (what the card showed that evening), levels_for at k.
     Nothing after bar k is read (test_surge_levels proves it). None when the breakout is today (nothing to re-base), the bar cannot be classified ready again, or there are no levels."""
@@ -517,6 +544,9 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             tc = trigger_text(trig, lv, rb["date"] if rb else as_of, rb["fill"] if rb else fill)
             if rb is not None:
                 tf.update(fill_status="elapsed", fill_estimate="elapsed", fill_label=f"Entry: ₹{_px(lv['entry_price'])} ({_dm(rb['date'])} close); last close ₹{_px(b.c[j])} ({100.0 * (float(b.c[j]) / lv['entry_price'] - 1.0):+.1f}%)")
+            late_f = {}
+            if arm is not None and arm.get("setup_state") == "late" and trig["status"] == "ready" and arm.get("pullback_retest_zone") and V3.resolve("late") == "on":
+                tf, tc, late_f = late_card(b, j, trig, lv, arm["pullback_retest_zone"], hn, tf)
             tt_f = {}
             if tt is not None:
                 tt_f = {"trigger_type": tt["trigger_type"] if tt_on else "legacy_52w_breakout", "trigger_group": tt["trigger_group"] if tt_on else "legacy_52w_breakout",
@@ -543,7 +573,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 d1c["tier_c_lifted"] += lifted
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
-                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_entry_fields(trig, {**lv, "entry_price": float(b.c[j])} if rb is not None else lv), **({"levels_basis": "breakout_day", "breakout_close": _r(rb["entry"])} if rb is not None else {}), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
+                         "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_f, **late_entry_fields(trig, {**lv, "entry_price": float(b.c[j])} if rb is not None else lv), **({"levels_basis": "breakout_day", "breakout_close": _r(rb["entry"])} if rb is not None else {}), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
                          "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
