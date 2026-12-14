@@ -139,6 +139,17 @@ class UpstoxCredentials:
     redirect_uri: str
 
 
+ANALYTICS_ENV = "UPSTOX_ANALYTICS_TOKEN"
+
+
+def analytics_token() -> str | None:
+    """The Upstox Analytics Token from the Railway variable (read-only, one year, GET only), or None when unset or blank.
+    Never logged, never written to the store file."""
+    value = os.environ.get(ANALYTICS_ENV, "")
+    value = value.strip() if isinstance(value, str) else ""
+    return value or None
+
+
 class TokenStore:
     def __init__(self, path: str | Path | None = None):
         self.path = Path(path or os.environ.get("TOKEN_STORE_PATH", "/data/upstox_token.json"))
@@ -161,7 +172,8 @@ class TokenStore:
             "expires_at": next_expiry_ist(issued).isoformat(),
         }))
 
-    def valid_token(self, margin=timedelta(minutes=10)) -> str | None:
+    def daily_token(self, margin=timedelta(minutes=10)) -> str | None:
+        """The daily-login token from the store file; None when absent or past its 03:30 IST wall."""
         row = self.read()
         token, expires = row.get("access_token"), row.get("expires_at")
         if not token or not expires:
@@ -169,6 +181,17 @@ class TokenStore:
         if datetime.fromisoformat(expires) - margin <= datetime.now(IST):
             return None
         return token
+
+    def valid_token(self, margin=timedelta(minutes=10)) -> str | None:
+        """The token to use now: the one-year Analytics Token when the variable is set (read-only, GET only),
+        otherwise the daily-login token. A rejected Analytics Token falls back per request in UpstoxClient._get."""
+        return analytics_token() or self.daily_token(margin)
+
+    def source(self, margin=timedelta(minutes=10)) -> str:
+        """analytics | daily_login | none - which token valid_token() would hand out right now."""
+        if analytics_token():
+            return "analytics"
+        return "daily_login" if self.daily_token(margin) else "none"
 
 
 def exchange_auth_code(creds: UpstoxCredentials, code: str) -> str:
@@ -323,6 +346,19 @@ class InstrumentMaster:
 # ---------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------
+_REJECTED_LOGGED: set[str] = set()
+
+
+def _log_analytics_rejected(path: str, status: int, fell_back: bool) -> None:
+    """One ERROR line per endpoint path per process: the Analytics Token was refused. Never logs a token or a query string."""
+    key = str(path).split("?")[0]
+    if key in _REJECTED_LOGGED:
+        return
+    _REJECTED_LOGGED.add(key)
+    log.error("UPSTOX|TOKEN|ANALYTICS_REJECTED|path=%s|status=%s|fallback=%s", key, status,
+              "daily_login" if fell_back else "none (no valid daily login)")
+
+
 class UpstoxClient:
 
     def __init__(self, creds: UpstoxCredentials | None = None,
@@ -336,14 +372,16 @@ class UpstoxClient:
         tok = self.store.valid_token()
         if not tok:
             raise TokenExpired(
-                "No valid Upstox access token. Tokens expire at 03:30 IST daily "
-                "and cannot be refreshed — a new authorisation is required. "
+                "No valid Upstox access token (no Analytics Token variable and no unexpired daily login). "
+                "Daily tokens expire at 03:30 IST and cannot be refreshed — a new authorisation is required. "
                 "Scan aborted rather than run on stale data."
             )
         return tok
 
     def _get(self, path: str, params: dict | None = None) -> dict:
-        headers = {"Authorization": f"Bearer {self.token()}", "Accept": "application/json"}
+        tok = self.token()
+        used_analytics = bool(analytics_token()) and tok == analytics_token()
+        headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
 
         for attempt in range(4):
             self.limiter.acquire()
@@ -357,6 +395,13 @@ class UpstoxClient:
                 continue
 
             if resp.status_code in (401, 403):
+                if used_analytics:                              # defensive: the Analytics Token was rejected here; try the daily login for this request
+                    daily = getattr(self.store, "daily_token", lambda: None)()
+                    _log_analytics_rejected(path, resp.status_code, daily is not None)
+                    if daily:
+                        used_analytics = False
+                        headers = {"Authorization": f"Bearer {daily}", "Accept": "application/json"}
+                        continue
                 raise TokenExpired(f"Upstox rejected the token on {path} ({resp.status_code})")
 
             try:

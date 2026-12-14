@@ -132,7 +132,7 @@ try:
     check("scheduler.start starts the diagnostic after the SURGE|SWITCHES line, inside its own try/except", src.find("SURGE|SWITCHES") < i and "start_background" in src and "could not start (scheduler unaffected)" in src)
 except ModuleNotFoundError as exc:
     check("scheduler wiring test needs apscheduler", False, str(exc))
-check("nothing else in the engine reads the variable", all("UPSTOX_ANALYTICS_TOKEN" not in open(f).read() for f in os.listdir(".") if f.endswith(".py") and not f.startswith("test_") and f not in ("surge_token_diag.py",)))
+check("nothing else in the engine reads the variable (only this diagnostic and upstox_client, the token store of 14 Dec evening, R-66)", all("UPSTOX_ANALYTICS_TOKEN" not in open(f).read() for f in os.listdir(".") if f.endswith(".py") and not f.startswith("test_") and f not in ("surge_token_diag.py", "upstox_client.py")))
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
