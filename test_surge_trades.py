@@ -483,7 +483,7 @@ _now = datetime(2026, 12, 15, 11, 0, tzinfo=TR.IST)
 _c = TR.card_fields(_t, _ev, _now)
 check("a fresh trade: original levels kept, stop 'initial, not trailed', no rung, next threshold +2R at entry + 2R", _c["original_entry"] == 1006.1 and _c["original_stop"] == 968.9 and _c["stop_note"] == "initial, not trailed"
       and _c["trail_rung"] == 0 and _c["next_trail_threshold"] == 2.0 and abs(_c["next_trail_price"] - (1006.1 + 2 * 37.2)) < 0.06, str(_c))
-check("a fresh trade: first session pending note, 0/40 time stop with 40 left, risk % and R:R from the original levels", _c["first_session_pending"] and "first full session pending" in _c["r_now_note"]
+check("a fresh trade: first session pending note, 0/40 time stop with 40 left, risk % and R:R from the original levels", _c["first_session_pending"] and _c["r_now_note"] == "first full session pending"
       and _c["time_stop"]["sessions"] == 0 and _c["time_stop"]["limit"] == 40 and _c["time_stop"]["remaining"] == 40 and abs(_c["risk_pct"] - 3.7) < 0.05 and abs(_c["rr_to_t1"] - 2.56) < 0.02, str(_c))
 check("the five rungs are listed with prices and none is hit", [x["r"] for x in _c["trail_rungs"]] == [2.0, 3.0, 5.0, 10.0, 20.0] and not any(x["hit"] for x in _c["trail_rungs"]))
 check("market is open at 11:00 on a weekday, closed at 17:00 and on a Sunday", _c["market_open"] and not TR.card_fields(_t, _ev, datetime(2026, 12, 15, 17, 0, tzinfo=TR.IST))["market_open"]
@@ -503,6 +503,8 @@ check("the last rung leaves no next threshold", TR.card_fields(dict(_t, rung=5),
 _snap = TR.snapshot_of({"symbol": "SONACOMS", "tier": "B", "score": 71.2, "coverage_pct": 92, "range_band": "mid", "size_multiple": 1.0, "layer_breakdown": {"rs": 80}, "junk": "x", "key_thesis": "t"}, "2026-12-14")
 check("the snapshot keeps the card keys, drops the rest, and says which report it came from; none for a missing row", _snap["tier"] == "B" and "junk" not in _snap and _snap["report_as_of"] == "2026-12-14"
       and _snap["layer_breakdown"] == {"rs": 80} and TR.snapshot_of(None) is None)
+_cap = TR.snapshot_of({"symbol": "X", "tier": "A", "size_multiple": 0.25, "size_state": "pre_trigger_cap", "on_trigger_size": 0.75, "tier_label": "A: 0.25R (converted WATCHLIST - pre-trigger...)", "score": 66.0}, "2026-12-14")
+check("a snapshot of a pre-trigger-capped row shows the natural size (the trade is past its trigger) and drops the pre-trigger label", _cap["size_multiple"] == 0.75 and "tier_label" not in _cap and "Natural size 0.75R" in _cap["size_note"], str(_cap))
 check("the new fields are all additive: no existing trade column is overwritten", not (set(_c) & set(TR._COLS)))
 
 print(f"\n{PASS} passed, {FAIL} failed")

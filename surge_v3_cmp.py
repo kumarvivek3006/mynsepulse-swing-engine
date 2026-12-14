@@ -107,7 +107,7 @@ def compare_report(ctx, on_out: dict, prog=None, is_holiday=None) -> dict | None
         tot["ready_added"] += len(set(x["ready_phase1"]) - set(x["ready_79e24f4"]))
         tot["levels_moved"] += len(x["levels_moved"])
         tot["tier_changed"] += sum(1 for c in x["tier_score_status_changed"] if "tier" in c)
-    emit("REPORTSUM", {"d": d, **tot, "modes": {c: V3.resolve(c) for c in V3.COMPONENTS}})
+    emit("REPORTSUM", {"d": d, **tot, "modes": {c: V3.effective(c) for c in V3.COMPONENTS}})
     return {"off_out": off_out, **tot}
 
 

@@ -64,6 +64,14 @@ def resolve_shadow_default(component: str, env=None) -> str:
     return _clean(COMPONENTS[component], raw)
 
 
+SHADOW_DEFAULT = ("coiling",)                                                  # components that never go `on` by following the master (see resolve_shadow_default)
+
+
+def effective(component: str, env=None) -> str:
+    """The mode a component really runs in: resolve_shadow_default for the shadow-default components, resolve for the rest. Use this for any log or report of switch states."""
+    return resolve_shadow_default(component, env) if component in SHADOW_DEFAULT else resolve(component, env)
+
+
 def log_only(mode: str) -> str:
     """A component with no live effect (D1, D2): `on` runs as shadow."""
     return "shadow" if mode in ("shadow", "on") else "off"

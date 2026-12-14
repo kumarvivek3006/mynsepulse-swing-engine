@@ -582,6 +582,10 @@ def snapshot_of(row: dict | None, as_of=None) -> dict | None:
     if not row:
         return None
     snap = {k: row[k] for k in SNAPSHOT_KEYS if k in row}
+    if row.get("size_state") == "pre_trigger_cap" and row.get("on_trigger_size") is not None:   # R-71: a trade is past its trigger, so the card shows the natural size, not the pre-trigger cap
+        snap["size_multiple"] = row["on_trigger_size"]
+        snap["size_note"] = f"Natural size {row['on_trigger_size']:g}R (the report row said {row.get('size_multiple'):g}R while it was a pre-trigger WATCHLIST row)"
+        snap.pop("tier_label", None)
     snap["report_as_of"] = as_of
     snap["report_status"] = row.get("status")
     return snap
@@ -644,7 +648,7 @@ def card_fields(tr: dict, events: list[dict], now: datetime | None = None) -> di
         "as_of": last_d.isoformat() if last_d else None,
         "stale_sessions": None,
         "first_session_pending": bool(tr.get("last_close") is None and not closed),
-        "r_now_note": "R now: first full session pending" if (tr.get("last_close") is None and not closed) else None,
+        "r_now_note": "first full session pending" if (tr.get("last_close") is None and not closed) else None,
         "market_open": bool(now.weekday() < 5 and 9 * 60 + 15 <= now.hour * 60 + now.minute <= 15 * 60 + 30),
         "alerts": {"stop_near": None, "t1_hit": bool(tr.get("t1_hit"))},
     }
