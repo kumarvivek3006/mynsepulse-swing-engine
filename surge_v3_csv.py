@@ -98,7 +98,7 @@ def load_ctx(directory: str, since: str | None = None):
     if q3 is not None and len(q3):
         for s_, g in q3.dropna(subset=["delivery_pct"]).groupby("symbol"):
             g = g.sort_values("trade_date")
-            delivery[s_] = (np.array(g["trade_date"].dt.date.astype("datetime64[D]")), g["delivery_pct"].astype(float).to_numpy())
+            delivery[s_] = (np.array(g["trade_date"].dt.date.to_numpy(), dtype="datetime64[D]"), g["delivery_pct"].astype(float).to_numpy())
     return SD.SurgeCtx(panels=panels, data=data, fund=fund, share=share, delivery=delivery)
 
 
