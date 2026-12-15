@@ -49,12 +49,18 @@ print("2. the criteria")
 m, miss, d = TR.criteria(row("B"), "watchlist")
 check("Natural Tier B (not converted, Stage 2) is Core: label 'Natural Tier B'", m == [("natural_ab", "Natural Tier B")] and d == 5.0, str(m))
 check("Natural Tier C with no technical state is Background, and says what it lacks", TR.criteria(row("C"), "watchlist")[0] == [] and any("Tier C" in x for x in TR.criteria(row("C"), "watchlist")[1]))
-check("ARMED and WATCHING promote at any tier; COILING only when it is enabled and within 10%", [k for k, _ in TR.criteria(row("C", ss="armed"), "watchlist")[0]] == ["armed"] and [k for k, _ in TR.criteria(row("C", ss="watching"), "watchlist")[0]] == ["watching"]
-      and TR.criteria(row("C", v3_coiling=True), "watchlist", coil_on=True)[0][0][0] == "coiling" and TR.criteria(row("C", v3_coiling=True), "watchlist", coil_on=False)[0] == []
-      and TR.criteria(row("C", v3_coiling=True, trigger_price=120.0), "watchlist", coil_on=True)[0] == [])
+check("ARMED and WATCHING promote at any tier and any distance (by definition)", [k for k, _ in TR.criteria(row("C", ss="armed"), "watchlist")[0]] == ["armed"] and [k for k, _ in TR.criteria(row("C", ss="watching"), "watchlist")[0]] == ["watching"]
+      and [k for k, _ in TR.criteria(row("C", ss="watching", trig=125.0), "watchlist")[0]] == ["watching"])
+check("R-80: the COILING 6-of-8 criterion is REMOVED: a COILING row is Core only on its own merits, and TR no longer takes a coil switch", TR.criteria(row("C", v3_coiling=True), "watchlist")[0] == [] and TR.criteria(row("C", v3_coiling=True, trig=101.0), "watchlist")[0] == []
+      and "coil_on" not in TR.criteria.__code__.co_varnames and "coil_on" not in TR.decide.__code__.co_varnames and "coil_on" not in TR.apply.__code__.co_varnames and not hasattr(TR, "COIL_NEAR_PCT"))
 check("a READY or LATE row is Core by status", TR.criteria(row("C", status="ready"), "ready")[0][0] == ("ready", "READY") and TR.criteria(row("C", ss="late"), "ready")[0][0] == ("ready", "LATE"))
-check("converted Tier B within 5% of the trigger is Core; at 6% it is not; converted Tier C never", [k for k, _ in TR.criteria(row("B", conv=["not_actionable"]), "watchlist")[0]] == ["converted_near"]
-      and TR.criteria(row("B", conv=["not_actionable"], trig=106.0), "watchlist")[0] == [] and TR.criteria(row("C", conv=["below_tier_cut"]), "watchlist")[0] == [])
+check("R-80: converted Tier B within 3% of the trigger is Core ('within 3%'); at 3.5% it is Background", [k for k, _ in TR.criteria(row("B", conv=["not_actionable"], trig=103.0), "watchlist")[0]] == ["converted_near"]
+      and TR.criteria(row("B", conv=["not_actionable"], trig=103.0), "watchlist")[0][0][1] == "Tier B within 3% of the trigger" and TR.criteria(row("B", conv=["not_actionable"], trig=103.5), "watchlist")[0] == [] and TR.criteria(row("C", conv=["below_tier_cut"], trig=101.0), "watchlist")[0] == [])
+check("R-80: at exactly 5% the row still carries the CLOSE_TO_TRIGGER badge; at 5.5% it does not; natural rows and Tier C never", TR.close_to_trigger(row("B", conv=["x"]), 3.5) and TR.close_to_trigger(row("A", conv=["x"]), 5.0) and not TR.close_to_trigger(row("B", conv=["x"]), 5.5)
+      and not TR.close_to_trigger(row("B", conv=["x"]), 3.0) and not TR.close_to_trigger(row("B"), 4.0) and not TR.close_to_trigger(row("C", conv=["x"]), 4.0) and not TR.close_to_trigger(row("B", conv=["x"], far_from_trigger=True), 4.0)
+      and any(x.startswith("CLOSE_TO_TRIGGER") for x in TR.criteria(row("B", conv=["x"], trig=104.0), "watchlist")[1]))
+check("R-80: a natural Tier A/B row is Core to 8% and Background only beyond it (the study: beyond 8% hurts); the message says so", [k for k, _ in TR.criteria(row("B", trig=108.0), "watchlist")[0]] == ["natural_ab"] and TR.criteria(row("B", trig=108.5), "watchlist")[0] == []
+      and "Background only" in TR.criteria(row("A", trig=112.0), "watchlist")[1][0] and [k for k, _ in TR.criteria(row("B", trig=None), "watchlist")[0]] == ["natural_ab"])
 check("a converted row is never 'Natural'", "natural_ab" not in [k for k, _ in TR.criteria(row("A", conv=["stage_graduate_to_core"], trig=120.0), "watchlist")[0]])
 check("far_from_trigger (R-77) is Background whatever else is true, ARMED and Tier A included", TR.criteria(row("A", ss="armed", far_from_trigger=True), "watchlist")[0] == [] and "far from trigger" in TR.criteria(row("A", far_from_trigger=True), "watchlist")[1][0])
 check("distance: 0 when the price is at or above the trigger; None without a trigger", TR.trigger_distance_pct(row(trig=99.0)) == 0.0 and TR.trigger_distance_pct({"last_close": 10.0}) is None)
@@ -64,27 +70,27 @@ d1 = TR.decide(row("B"), "watchlist", None, D0)
 check("one passing session promotes: state core, event promote with the criteria and previous 'none'", d1["state"] == "core" and d1["event"]["kind"] == "promote" and d1["event"]["previous"] == "none" and d1["reason"] == "Natural Tier B" and d1["sessions_in_core"] == 1)
 
 
-def step(prior, r, status="watchlist", day=0, coil_on=False):
-    d = TR.decide(r, status, prior, D0 + timedelta(days=day + 1), coil_on)
+def step(prior, r, status="watchlist", day=0):
+    d = TR.decide(r, status, prior, D0 + timedelta(days=day + 1))
     return d, {"state": d["state"], "reason": d.get("reason"), "fail_streak": d["fail_streak"], "below_b_streak": d["below_b_streak"], "sessions_in_core": d["sessions_in_core"], "promoted_on": d["promoted_on"],
                "dist_at_promo": d["dist_at_promo"], "block": d["block"]}
 
 
 failing = row("B", conv=["not_actionable"], trig=130.0)                                 # Tier B, but 30% from its trigger: no criterion passes
-_, p = step(None, row("B", conv=["not_actionable"]), day=0)
-check("setup: a converted Tier B within 5% is Core", p["state"] == "core")
+_, p = step(None, row("B", conv=["not_actionable"], trig=102.0), day=0)
+check("setup: a converted Tier B within 3% is Core", p["state"] == "core")
 d, p = step(p, failing, day=1)
 check("session 1 of failing: HELD in Core (not demoted yet), fail streak 1", d["state"] == "core" and d["held"] and d["fail_streak"] == 1 and d["event"] is None)
 d, p = step(p, failing, day=2)
 check("session 2 of failing: still held, streak 2", d["state"] == "core" and d["held"] and d["fail_streak"] == 2)
-d, p = step(p, row("B", conv=["not_actionable"]), day=3)
+d, p = step(p, row("B", conv=["not_actionable"], trig=102.0), day=3)
 check("a passing session in between resets the streak (hysteresis)", d["state"] == "core" and d["fail_streak"] == 0 and not d["held"] and d["event"] is None)
 d, p = step(p, failing, day=4)
 d, p = step(p, failing, day=5)
 d, p = step(p, failing, day=6)
 check("3 CONSECUTIVE failing sessions demote to Background (event demote, sessions in Core recorded), no cooldown", d["state"] == "background" and d["event"]["kind"] == "demote" and "3 consecutive" in d["event"]["why"][0]
       and d["event"]["sessions_in_core"] >= 3 and d["block"] is None, str(d["event"]))
-d, p = step(p, row("B", conv=["not_actionable"]), day=7)
+d, p = step(p, row("B", conv=["not_actionable"], trig=102.0), day=7)
 check("promotable again the next session the criteria pass (no cooldown after a plain demotion)", d["state"] == "core" and d["event"]["kind"] == "promote" and d["event"]["previous"] == "background")
 
 # conviction below Tier B for 3 sessions: a WATCHING row stays Core on its state, then the conviction rule demotes it, with a cooldown
@@ -161,6 +167,10 @@ check("on: counts follow the lists, the summary is recomputed, Core is far small
 check("on: watch_groups lists only Core symbols; the first scan logs a promotion for every Core row", all(set(s for syms in h["watch_groups"].values() for s in syms) == {r["symbol"] for r in h["watchlist"]} for h in on["horizons"].values())
       and all(len([e for e in h["triage_events"] if e["kind"] == "promote"]) >= len(h["watchlist"]) for h in on["horizons"].values()))
 check("on: the report names the tiers", on["triage"]["mode"] == "on" and set(on["triage"]["tiers"]) == {"near", "medium", "long"})
+check("R-80 on the report: every Background row carries `badge` (CLOSE_TO_TRIGGER or None) and only converted Tier A/B at 3-5% have it; no Core row is a converted row beyond 3%", all("badge" in r["triage"] for h in on["horizons"].values() for r in h["background"])
+      and all((r["triage"]["badge"] == "CLOSE_TO_TRIGGER") == TR.close_to_trigger(r, r["triage"]["distance_to_trigger_pct"]) for h in on["horizons"].values() for r in h["background"])
+      and all(not (r.get("d1_converted") and r["triage"]["reason"] and "within" in r["triage"]["reason"] and (r["triage"]["distance_to_trigger_pct"] or 0) > 3.0) for h in on["horizons"].values() for r in h["watchlist"]))
+check("R-80 on the report: no natural Tier A/B Core row is more than 8% from its trigger unless it is ARMED / WATCHING", all((r["triage"]["distance_to_trigger_pct"] or 0) <= 8.0 or r.get("setup_state") in ("armed", "watching") or r.get("d1_converted") for h in on["horizons"].values() for r in h["watchlist"]))
 off2 = copy.deepcopy(rep)
 TR.apply(None, off2, m="off", prior={}, persist=False)
 check("off: the module changes nothing", dump(off2) == dump(off))

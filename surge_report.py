@@ -494,7 +494,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                     ce = coil_get(s, res, b, j, st)
                     coil_assessed += 1
                     if ce is not None and ce[0]["ok"]:
-                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "stage_1", "stage": st})
+                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "stage_1", "stage": st, "atr20": ce[0].get("atr20")})
                         if coil_on:
                             coil_stage[s] = ce[0]
                             admitted = True
@@ -530,7 +530,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                     ce = coil_get(s, res, b, j, st) if trig["status"] != "ready" else None
                     coil_assessed += ce is not None
                     if ce is not None and ce[0]["ok"]:                                   # COILING: kept regardless of the conviction cut (Tier C label, provisional coil size)
-                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "below_tier_cut", "stage": st})
+                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "below_tier_cut", "stage": st, "atr20": ce[0].get("atr20")})
                         if coil_on:
                             coil_a = ce[0]
                             coil_via.append("below_tier_cut")
@@ -549,7 +549,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                     coil_assessed += ce is not None
                     kept = False
                     if ce is not None and ce[0]["ok"]:                                   # COILING: an un-broken base under its pivot is kept as a WATCHLIST row with its distance below the high
-                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "not_actionable", "stage": st})
+                        coil_log.append({"symbol": s, "score": ce[0]["score"], "dist": ce[0]["values"]["distance_to_pivot_pct"], "via": "not_actionable", "stage": st, "atr20": ce[0].get("atr20")})
                         if coil_on:
                             coil_a = ce[0]
                             coil_via.append("not_actionable")
@@ -869,7 +869,7 @@ def run(conn=None, trigger: str = "manual") -> dict:
             log.exception("SURGE|LEVELS|ERROR annotate (the report is stored without the level annotations)")
         if TRI.mode() != "off":                                                        # the three tiers (owner 15 Dec 04:12 IST); never able to fail the report: on an error the report is stored with every row in `watchlist`
             try:
-                TRI.apply(conn, out, coil_on=V3.resolve_shadow_default("coiling") == "on")
+                TRI.apply(conn, out)
                 if TRI.mode() == "on":
                     out["summary"] = summary(out)
             except Exception:                                                          # noqa: BLE001

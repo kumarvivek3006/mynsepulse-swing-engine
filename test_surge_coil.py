@@ -105,6 +105,7 @@ rf = C.row_fields(a, ["not_actionable"])
 check("row fields are all v3_* (the comparator allows additive v3_ keys) and carry the reasons", all(k.startswith("v3_") for k in rf) and rf["v3_coil_admitted_via"] == ["not_actionable"])
 
 print("arming knobs (defaults are the old behaviour)")
+check("R-79: COIL_MAX_DIST default is 5 (was 8), ATR<=20 is a separate shadow flag that is not in the criteria or the score", C.COIL_MAX_DIST == 5.0 and C.COIL_ATR20_PCTL == 20.0 and "atr20" in a and "atr20" not in a["criteria"] and a["score"] == sum(a["criteria"].values()) and len(a["criteria"]) == 8)
 check("defaults: RS mode 'high' and ARMED needs 8", AR.RS_MODE == "high" and AR.ARMED_MIN == 8)
 mm = {"rs_percentile": 88, "rs_at_high": False, "rs_at_high_63": True, "rs_rising_20": False}
 check("rs_leading: the old rule says no, pct85 and the interim rule say yes", not AR.rs_leading_from(mm, "high") and AR.rs_leading_from(mm, "pct85") and AR.rs_leading_from(mm, "interim") and AR.rs_leading_from(mm, "high63"))

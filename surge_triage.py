@@ -10,8 +10,9 @@ THE THREE TIERS (per symbol AND horizon: a symbol can be Core at near and Backgr
   SKIPPED     the report's `excluded` / `skipped_exhausted` lists, unchanged: INVALIDATED (structural), exhausted, hard-zero, surveillance. Never hidden.
 
 PROMOTION (any one; deterministic; promote on ONE session of the criteria passing)
-  READY / LATE (status ready) · ARMED · WATCHING (current technical states) · COILING (when SURGE_V3_COILING is on: within 10% of the pivot, 6+ of 8) · Natural Tier A/B (not converted by D1, Stage 2) ·
-  Converted Tier A/B within 5% of the trigger · intraday trigger fire (surge_triggers.merge). A row flagged `far_from_trigger` (SURGE_INVALID_CAP=off: its cap-derived stop is above the close) is BACKGROUND whatever
+  READY / LATE (status ready) · ARMED · WATCHING (current technical states, by definition) · Natural Tier A/B (not converted by D1, Stage 2) while the trigger is within 8% (beyond 8%: Background only) ·
+  Converted Tier A/B within 3% of the trigger (3-5%: Background with the CLOSE_TO_TRIGGER badge) · intraday trigger fire (surge_triggers.merge). The COILING 6-of-8 criterion was REMOVED on 15 Dec (R-80: the
+  calibration study found no edge). A row flagged `far_from_trigger` (SURGE_INVALID_CAP=off: its cap-derived stop is above the close) is BACKGROUND whatever
   else is true; it is promotable when a later scan no longer flags it.
 DEMOTION (hysteresis: structural = immediate, everything else needs consecutive sessions)
   structural invalidation → immediately, the row leaves for SKIPPED: INVALIDATED (surge_legs; logged here as a demotion to INVALIDATED)
@@ -57,8 +58,11 @@ create table if not exists {TABLE} (
 create index if not exists {TABLE}_lookup on {TABLE} (symbol, horizon, as_of desc);
 alter table {TABLE} enable row level security;
 """
-CONV_NEAR_PCT = float(os.environ.get("SURGE_TRIAGE_CONV_NEAR_PCT", "5"))
-COIL_NEAR_PCT = float(os.environ.get("SURGE_TRIAGE_COIL_NEAR_PCT", "10"))
+# R-80 (owner, 15 Dec, after the COILING study): PROXIMITY is the signal. A converted Tier A/B is Core within CONV_NEAR_PCT (3%: 76% of Stage 2 setups within 3% of the pivot broke out inside 20 sessions vs 45% for the rest);
+# 3-5% is Background with the CLOSE_TO_TRIGGER badge (promotable the session the trigger is within 3%); beyond FAR_PCT (8%: the study says it hurts) a Tier A/B row is Background only. The COILING 6-of-8 criterion is REMOVED (no edge).
+CONV_NEAR_PCT = float(os.environ.get("SURGE_TRIAGE_CONV_NEAR_PCT", "3"))
+CLOSE_PCT = float(os.environ.get("SURGE_TRIAGE_CLOSE_PCT", "5"))
+FAR_PCT = float(os.environ.get("SURGE_TRIAGE_FAR_PCT", "8"))
 FAIL_SESSIONS = int(os.environ.get("SURGE_TRIAGE_FAIL_SESSIONS", "3"))
 STALE_SESSIONS = int(os.environ.get("SURGE_TRIAGE_STALE_SESSIONS", "10"))
 PRIOR_DAYS = 10
@@ -87,10 +91,17 @@ def trigger_distance_pct(row: dict) -> float | None:
     return round(max(0.0, 100.0 * (tp / close - 1.0)), 2)
 
 
-def criteria(row: dict, status: str, coil_on: bool = False, conv_pct: float | None = None, coil_pct: float | None = None) -> tuple[list[tuple[str, str]], list[str], float | None]:
+def close_to_trigger(row: dict, dist: float | None, conv_pct: float | None = None, close_pct: float | None = None) -> bool:
+    """R-80: a converted Tier A/B 3-5% from its trigger: Background with the CLOSE_TO_TRIGGER badge."""
+    conv_pct = CONV_NEAR_PCT if conv_pct is None else conv_pct
+    close_pct = CLOSE_PCT if close_pct is None else close_pct
+    return bool(row.get("d1_converted") and row.get("tier") in ("A", "B") and dist is not None and conv_pct < dist <= close_pct and not row.get("far_from_trigger"))
+
+
+def criteria(row: dict, status: str, conv_pct: float | None = None, far_pct: float | None = None) -> tuple[list[tuple[str, str]], list[str], float | None]:
     """(met [(key, label)] in priority order, missing [text], distance %). `missing` is what a Background row lacks, in the owner's words."""
     conv_pct = CONV_NEAR_PCT if conv_pct is None else conv_pct
-    coil_pct = COIL_NEAR_PCT if coil_pct is None else coil_pct
+    far_pct = FAR_PCT if far_pct is None else far_pct
     dist = 0.0 if status == "ready" else trigger_distance_pct(row)
     tier, ss = row.get("tier"), row.get("setup_state")
     conv = bool(row.get("d1_converted"))
@@ -104,35 +115,37 @@ def criteria(row: dict, status: str, coil_on: bool = False, conv_pct: float | No
         met.append(("armed", "ARMED"))
     if ss == "watching":
         met.append(("watching", "WATCHING"))
-    if coil_on and row.get("v3_coiling") and dist is not None and dist <= coil_pct:
-        met.append(("coiling", "COILING"))
-    elif not coil_on and row.get("v3_coiling"):
-        missing.append("COILING is not enabled (shadow)")
     if not conv and tier in ("A", "B") and row.get("stage") in (2, None):
-        met.append(("natural_ab", f"Natural Tier {tier}"))
+        if dist is not None and dist > far_pct:
+            missing.append(f"natural Tier {tier} but {dist}% from its trigger (more than {far_pct:g}%: Background only; Core when the trigger is within {far_pct:g}%)")
+        else:
+            met.append(("natural_ab", f"Natural Tier {tier}"))
     if conv and tier in ("A", "B") and dist is not None and dist <= conv_pct:
         met.append(("converted_near", f"Tier {tier} within {conv_pct:g}% of the trigger"))
     if not met:
         if tier not in ("A", "B"):
             missing.append(f"conviction Tier {tier or '?'} (Core needs Tier A/B, or an ARMED / WATCHING / READY state)")
+        elif conv and close_to_trigger(row, dist):
+            missing.append(f"CLOSE_TO_TRIGGER: converted Tier {tier}, {dist}% from its trigger (Core at {conv_pct:g}% or less)")
         elif conv:
-            missing.append(f"converted row {dist if dist is not None else '?'}% from its trigger (needs 5% or less)")
+            missing.append(f"converted row {dist if dist is not None else '?'}% from its trigger (needs {conv_pct:g}% or less)")
         if ss not in ("armed", "watching", "fresh", "late"):
             missing.append(f"setup state {ss or 'none'} (not ARMED or WATCHING)")
     return met, missing, dist
 
 
-def decide(row: dict, status: str, prior: dict | None, today: date, coil_on: bool = False) -> dict:
+def decide(row: dict, status: str, prior: dict | None, today: date) -> dict:
     """One row's tier for `today` and the event, from its criteria and its prior state. Pure. Returns {state, reason, reasons, missing, fail_streak, below_b_streak, sessions_in_core, promoted_on, dist_at_promo, block,
     dist_pct, held, event}; `event` is None, or {kind: promote | demote, why, previous}."""
-    met, missing, dist = criteria(row, status, coil_on)
+    met, missing, dist = criteria(row, status)
+    close = close_to_trigger(row, dist) and not met
     p = prior or {}
     was_core = p.get("state") == "core"
     tier = row.get("tier")
     below_b = tier not in ("A", "B")
     exempt = status == "ready" or row.get("setup_state") in ACTION_STATES
     block = p.get("block") if p.get("state") == "background" else None
-    out = {"dist_pct": dist, "missing": missing, "event": None, "held": False, "block": block}
+    out = {"dist_pct": dist, "missing": missing, "event": None, "held": False, "block": block, "badge": None}
     # the cooldown a conviction / staleness demotion left behind: promotion waits for the thing that went wrong to be fixed
     if met and block and not exempt:
         if block.get("kind") == "tier" and below_b:
@@ -156,7 +169,7 @@ def decide(row: dict, status: str, prior: dict | None, today: date, coil_on: boo
         return out
 
     def background(why, kind=None, new_block=None):
-        out.update(state="background", reason=None, reasons=[], fail_streak=0, below_b_streak=0, sessions_in_core=0, promoted_on=None, dist_at_promo=None, block=new_block if new_block is not None else out["block"])
+        out.update(state="background", reason=None, reasons=[], fail_streak=0, below_b_streak=0, sessions_in_core=0, promoted_on=None, dist_at_promo=None, block=new_block if new_block is not None else out["block"], badge="CLOSE_TO_TRIGGER" if close else None)
         if was_core:
             out["event"] = {"kind": "demote", "why": [why], "previous": "core", "sessions_in_core": int(p.get("sessions_in_core") or 0), "to": "background"}
         return out
@@ -233,11 +246,11 @@ def badge(d: dict, row: dict) -> dict:
     if d["state"] == "core":
         b.update({"promoted_on": str(d["promoted_on"]) if d.get("promoted_on") else None, "sessions_in_core": d.get("sessions_in_core"), "criteria_failing_sessions": d.get("fail_streak", 0), "held": bool(d.get("held"))})
     else:
-        b.update({"missing": d.get("missing") or [], "blocked": d.get("block")})
+        b.update({"missing": d.get("missing") or [], "blocked": d.get("block"), "badge": d.get("badge")})
     return b
 
 
-def apply(conn, out: dict, coil_on: bool = False, m: str | None = None, prior: dict | None = None, persist: bool = True) -> dict:
+def apply(conn, out: dict, m: str | None = None, prior: dict | None = None, persist: bool = True) -> dict:
     """Splits every horizon's WATCHLIST into Core (`watchlist`) and Background (`background`), adds `triage` to READY / Core / Background rows, `triage_events`, counts. `prior` and `persist=False` serve the tests.
     Never raises into the caller's report (the caller wraps it)."""
     m = m or mode()
@@ -257,7 +270,7 @@ def apply(conn, out: dict, coil_on: bool = False, m: str | None = None, prior: d
             for r in rows:
                 sym = r.get("symbol")
                 seen.add(sym)
-                d = decide(r, status, prior.get((sym, hn)), today, coil_on)
+                d = decide(r, status, prior.get((sym, hn)), today)
                 r["triage"] = badge(d, r)
                 recs.append({"symbol": sym, "horizon": hn, "tier": r.get("tier"), **d})
                 if d["event"]:

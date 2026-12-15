@@ -12,7 +12,7 @@ LOGS it (`SURGE|V3|COIL|...`), the report is byte-identical. ON admits the rows,
 
 THE EIGHT CRITERIA (hand-set interim values, NOT backtested; each an env switch SURGE_COIL_*; the extended-history study `surge_coil_study.py` calibrates them):
   base         Stage 1, or Stage 2 reached within the last 40 sessions (early Stage 2)
-  distance     price 0 to COIL_MAX_DIST (8.0)% under the 52-week high (the pivot): the precondition, always true on an assessed row
+  distance     price 0 to COIL_MAX_DIST (5.0)% under the 52-week high (the pivot): the precondition, always true on an assessed row
   atr          ATR% in the lowest COIL_ATR_PCTL (40) percent of its last 60 sessions
   flow         the last 40 sessions' up-day volume is at least the down-day volume (ratio >= 1.0) AND OBV is higher than 20 sessions ago (or a delivery accumulation reading)
   lows         the last two swing lows are flat or rising (within 1.5%), else the 20-session low holds above the prior 20-session low
@@ -50,7 +50,8 @@ def _f(k: str, d: str) -> float:
     return float(os.environ.get(k, d))
 
 
-COIL_MAX_DIST = _f("SURGE_COIL_MAX_DIST", "8.0")
+COIL_MAX_DIST = _f("SURGE_COIL_MAX_DIST", "5.0")                      # was 8.0; R-79 (owner, 15 Dec, after the calibration study: proximity beyond 8% hurts, 3-5% moderate)
+COIL_ATR20_PCTL = _f("SURGE_COIL_ATR20_PCTL", "20")                   # R-79: the one ingredient worth testing next (study: ATR percentile <= 20, +0.59 pts, the only one positive in both halves); a SEPARATE shadow flag, never in the score
 COIL_ATR_PCTL = _f("SURGE_COIL_ATR_PCTL", "40")
 COIL_MIN = int(_f("SURGE_COIL_MIN", "6"))
 COIL_UDV_MIN = _f("SURGE_COIL_UDV_MIN", "1.0")
@@ -322,7 +323,8 @@ def assess(b, j: int, stage, early_stage2: bool, measure: dict, rs_hist=None, dv
     score = sum(crit.values())
     ok = bool(crit["distance"] and score >= COIL_MIN and stage in (1, 2))
     size = COIL_SIZE_HIGH if score >= COIL_HIGH_SCORE else COIL_SIZE_BASE
-    return {"ok": ok, "score": score, "total": len(CRITERIA), "criteria": crit, "values": val, "size": size}
+    atr20 = bool(a is not None and a <= COIL_ATR20_PCTL)                       # shadow flag only: not a criterion, not in the score, not on a row; logged in the SURGE|V3|COIL| line
+    return {"ok": ok, "score": score, "total": len(CRITERIA), "criteria": crit, "values": val, "size": size, "atr20": atr20}
 
 
 def row_fields(a: dict, admitted_via: list | None) -> dict:
@@ -334,5 +336,5 @@ def row_fields(a: dict, admitted_via: list | None) -> dict:
 def log_shadow(hn: str, assessed: int, rows: list) -> None:
     """One summary line per horizon (the rows are the best-scoring COILING candidates that the live funnel dropped or ranked outside the first 100)."""
     payload = {"h": hn, "assessed": assessed, "coiling": len(rows),
-               "rows": [{"s": r["symbol"], "score": r["score"], "dist": r["dist"], "via": r["via"], "stage": r["stage"]} for r in sorted(rows, key=lambda r: -r["score"])[:60]]}
+               "rows": [{"s": r["symbol"], "score": r["score"], "dist": r["dist"], "via": r["via"], "stage": r["stage"], "atr20": r.get("atr20")} for r in sorted(rows, key=lambda r: -r["score"])[:60]]}
     log.info("%s%s", LOG_PREFIX, json.dumps(payload, default=str, separators=(",", ":"), sort_keys=True))
