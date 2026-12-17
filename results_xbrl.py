@@ -159,12 +159,14 @@ def parse_xbrl(data: bytes | str) -> dict:
         raise ValueError(f"xml: {exc}") from exc
     ctx: dict[str, tuple[date, date] | None] = {}
     raw_ctx: dict[str, tuple] = {}
+    ctx_el: dict = {}
     ctx_samples: list = []
     names: set[str] = set()
     for el in root.iter():
         if _local(el.tag) != "context":
             continue
         cid = el.get("id")
+        ctx_el.setdefault(cid, el)
         sd = ed = None
         dim = False
         dims: list = []
@@ -189,12 +191,16 @@ def parse_xbrl(data: bytes | str) -> dict:
         raw_ctx[cid] = (sd, ed, dims)
     facts = []
     eps_raw: list = []
+    eps_probe: list = []
     for el in root.iter():
         ref = el.get("contextRef")
         if ref is None:
             continue
         name = _local(el.tag)
         names.add(name)
+        if "PerShare" in name and not eps_probe:                                  # discovery: the exact context element of the first EPS fact, and whether the parser knows its id
+            el_c = ctx_el.get(ref)
+            eps_probe.append({"ref": ref, "in_raw_ctx": ref in raw_ctx, "ctx_ids_total": len(ctx_el), "text": re.sub(r"\s+", " ", ET.tostring(el_c, encoding="unicode"))[:420] if el_c is not None else None})
         if "PerShare" in name and len(eps_raw) < 14:                                # discovery only: how the EPS facts are placed (period and dimensions), values included (public company figures)
             rc = raw_ctx.get(ref) or (None, None, [])
             eps_raw.append((name[:48], ref[:18], str(rc[0]), str(rc[1]), rc[2][:3], (el.text or "").strip()[:12]))
@@ -209,7 +215,7 @@ def parse_xbrl(data: bytes | str) -> dict:
             continue
         sd, ed = ctx[ref]
         facts.append((name, sd, ed, v))
-    return {"facts": facts, "names": sorted(names), "contexts": len(ctx), "eps_raw": eps_raw, "ctx_samples": ctx_samples, "ctx_ids": sorted(k for k in raw_ctx if k)[:8]}
+    return {"facts": facts, "names": sorted(names), "contexts": len(ctx), "eps_raw": eps_raw, "ctx_samples": ctx_samples, "ctx_ids": sorted(k for k in raw_ctx if k)[:8], "eps_probe": eps_probe}
 
 
 def url_of(x: str) -> str | None:
@@ -315,6 +321,7 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
                 if shown < 6 or (not p["facts"] and shown < 14):                    # discovery: what the first files contain, and the first files from which nothing was kept
                     shown += 1
                     log.info("XBRL|DISCOVERY %s %s url=%s bytes=%d contexts=%d facts_kept=%d eps_facts=%s", sym, seq, url[:90], len(r.content), p["contexts"], len(p["facts"]), p["eps_raw"][:10])
+                    log.info("XBRL|DISCOVERY|PROBE %s %s %s", sym, seq, p["eps_probe"])
                     if p["ctx_samples"]:
                         log.info("XBRL|DISCOVERY|CTX %s %s ids=%s sample=%s", sym, seq, p["ctx_ids"], p["ctx_samples"])
                 p["facts"] = slim(p["facts"])
@@ -366,7 +373,7 @@ def run_job() -> dict:
                 conn.commit()
             cli = NSEClient()
             start = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
-            list_filings(conn, cli, start, date.today(), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "600") or 600))
+            list_filings(conn, cli, start, date.today(), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "300") or 300))
             fetch_pending(conn, cli.session)
             c = coverage(conn)
             log.info("XBRL|COVERAGE %s", ";".join(f"{k}={v}" for k, v in c.items()))
