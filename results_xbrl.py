@@ -215,6 +215,13 @@ def parse_xbrl(data: bytes | str) -> dict:
             continue
         sd, ed = ctx[ref]
         facts.append((name, sd, ed, v))
+    refs: dict = {}
+    for el in root.iter():
+        r_ = el.get("contextRef")
+        nm = _local(el.tag)
+        if r_ is not None and nm.startswith("Basic") and "PerShare" in nm and (el.text or "").strip():
+            refs.setdefault(nm.replace("EarningsLossPerShare", "ELPS").replace("EarningsPerShare", "EPS")[:44], {})[r_[:14]] = (el.text or "").strip()[:10]
+    eps_probe.append({"basic_eps_by_ref": refs})
     raw = data if isinstance(data, bytes) else data.encode("utf-8")
     ix = raw.find(b'id="OneD"')
     if ix < 0:
