@@ -768,6 +768,18 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("min15_store not scheduled (live scheduler unaffected)")
 
+    try:                                              # 17 Dec 2026 (R-100): quarterly results XBRL -> EPS facts for the seasonal random-walk SUE; nothing in the live report reads it; XBRL_FETCH=off disables
+        import results_xbrl
+        results_xbrl.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("results_xbrl not scheduled (live scheduler unaffected)")
+
+    try:                                              # 17 Dec 2026 (R-97): survivor-free price history from the NSE bhavcopy archive (whole months, arrays per security); nothing in the live report reads it; BHAV_ARCHIVE=off disables
+        import bhav_archive
+        bhav_archive.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("bhav_archive not scheduled (live scheduler unaffected)")
+
     try:                                              # Phase 3 data reachability probe (17 Dec 2026): status codes and field names only, once after start; DATA_PROBE=off disables
         import data_probe
         data_probe.schedule(_scheduler, _guarded, IST)

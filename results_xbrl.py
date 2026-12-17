@@ -1,0 +1,324 @@
+"""
+RESULTS XBRL -> QUARTERLY EPS (owner's order of 17 Dec 2026 22:07 IST, second paste: the seasonal random-walk SUE pipeline, R-100).
+
+NSE lists every quarterly financial-results filing with a link to its XBRL file (`/api/corporates-financial-results`, fields incl. symbol, period, relatingTo, fromDate, toDate, consolidated, cumulative,
+audited, filingDate, broadCastDate, seqNumber, xbrl). This module (1) lists the filings in 31-day windows into `results_filings`, (2) fetches the XBRL of one filing per (symbol, quarter end) - the
+CONSOLIDATED one when it exists, else the standalone one - and (3) stores every non-dimensional EPS / profit / revenue fact with its period in `results_eps`. It interprets nothing: the SUE is computed
+from these facts in SQL (the EPS of the quarter and, from the SAME filing, the comparative of the same quarter a year earlier, so a split between the two years cannot corrupt the difference).
+
+Politeness / safety: one request at a time, XBRL_SLEEP (default 0.4 s) between requests, at most XBRL_MAX_REQUESTS (default 2500) XBRL files per run, a run stops after 8 consecutive 403 / 429 / network
+errors (logged, retried next slot). No credential of any kind. Reads nothing from the live report; writes only its two tables (self-creating, RLS on).
+Run: once ~10 minutes after start and daily 21:45, 22:45, 23:45, 00:45, 01:45, 02:45 IST (XBRL_SLOTS to change; each run resumes where the last stopped). XBRL_FETCH=off disables.
+Logs: XBRL|LIST (per run), XBRL|DISCOVERY (the first XBRL files: element names and context counts, no values), XBRL|SUMMARY, XBRL|ERROR.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+import xml.etree.ElementTree as ET
+from datetime import date, datetime, timedelta
+
+log = logging.getLogger("xbrl")
+ARC = "https://nsearchives.nseindia.com"
+_lock = threading.Lock()
+
+DDL = ["""create table if not exists results_filings (
+            symbol text not null, seq_number text not null, period_from date, period_to date, relating_to text, financial_year text, consolidated boolean, cumulative text, audited text,
+            filing_date date, broadcast_date text, xbrl_url text, isin text, ind_as text, fetch_status text, fetched_at timestamptz, listed_at timestamptz not null default now(),
+            primary key (symbol, seq_number))""",
+       "create index if not exists results_filings_q on results_filings (symbol, period_to)",
+       """create table if not exists results_eps (
+            symbol text not null, seq_number text not null, fact text not null, ctx_from date not null, ctx_to date not null, value numeric,
+            primary key (symbol, seq_number, fact, ctx_from, ctx_to))""",
+       "alter table results_filings enable row level security", "alter table results_eps enable row level security"]
+
+KEEP = re.compile(r"(EarningsLossPerShare|EarningsPerShare|^ProfitLossForPeriod$|^ProfitLoss$|^ProfitLossFromContinuingOperations$|^RevenueFromOperations$|^Income$|^OtherIncome$|^ProfitBeforeTax$|^ProfitLossBeforeTax$)")
+
+
+def enabled(env=None) -> bool:
+    return ((os.environ if env is None else env).get("XBRL_FETCH", "on") or "on").strip().lower() != "off"
+
+
+def ensure_schema(conn) -> None:
+    with conn.cursor() as cur:
+        for s in DDL:
+            cur.execute(s)
+    conn.commit()
+
+
+def _d(raw) -> date | None:
+    s = str(raw or "").strip()
+    for fmt, n in (("%Y-%m-%d", 10), ("%d-%b-%Y", 11), ("%d-%m-%Y", 10)):
+        try:
+            return datetime.strptime(s[:n], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- 1. the filing list
+def parse_list(payload) -> tuple[list[dict], int, list]:
+    """(filings, records seen, first record's keys). A record without a symbol, a period end or a sequence number is counted in `seen` only."""
+    rows = payload if isinstance(payload, list) else (payload.get("data") if isinstance(payload, dict) else None) or []
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        sym = str(r.get("symbol") or "").strip().upper()
+        pt = _d(r.get("toDate"))
+        seq = str(r.get("seqNumber") or "").strip() or (str(r.get("xbrl") or "").strip()[-60:])
+        if not (sym and pt and seq):
+            continue
+        cons = str(r.get("consolidated") or "").strip().lower()
+        out.append({"symbol": sym, "seq": seq, "period_from": _d(r.get("fromDate")), "period_to": pt, "relating_to": str(r.get("relatingTo") or "")[:20], "fy": str(r.get("financialYear") or "")[:20],
+                    "consolidated": cons.startswith("consolidated"), "cumulative": str(r.get("cumulative") or "")[:30], "audited": str(r.get("audited") or "")[:30], "filing_date": _d(r.get("filingDate")),
+                    "broadcast": str(r.get("broadCastDate") or "")[:30], "xbrl": str(r.get("xbrl") or "").strip(), "isin": str(r.get("isin") or "")[:20], "ind_as": str(r.get("indAs") or "")[:10]})
+    return out, len(rows), sorted(rows[0].keys()) if rows and isinstance(rows[0], dict) else []
+
+
+def write_list(conn, filings: list[dict]) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("select symbol from symbols")
+        known = {r[0] for r in cur.fetchall()}
+        w = unk = 0
+        for f in filings:
+            if f["symbol"] not in known:
+                unk += 1
+                continue
+            cur.execute("""insert into results_filings (symbol, seq_number, period_from, period_to, relating_to, financial_year, consolidated, cumulative, audited, filing_date, broadcast_date, xbrl_url, isin, ind_as)
+                           values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict (symbol, seq_number) do nothing""",
+                        (f["symbol"], f["seq"], f["period_from"], f["period_to"], f["relating_to"], f["fy"], f["consolidated"], f["cumulative"], f["audited"], f["filing_date"], f["broadcast"], f["xbrl"], f["isin"], f["ind_as"]))
+            w += cur.rowcount
+    conn.commit()
+    return {"written": w, "unknown_symbol": unk}
+
+
+def list_filings(conn, nse, start: date, end: date, sleep: float = 1.0) -> dict:
+    tot = {"windows": 0, "seen": 0, "parsed": 0, "written": 0, "unknown_symbol": 0, "failed": 0}
+    cur_d = start
+    while cur_d <= end:
+        w_end = min(cur_d + timedelta(days=30), end)
+        tot["windows"] += 1
+        try:
+            payload = nse._get_json("/api/corporates-financial-results", {"index": "equities", "period": "Quarterly", "from_date": cur_d.strftime("%d-%m-%Y"), "to_date": w_end.strftime("%d-%m-%Y")})
+            fl, seen, keys = parse_list(payload)
+            tot["seen"] += seen
+            if seen and not fl:
+                log.error("XBRL|ERROR %s..%s: %d records, none usable; field names of the first record: %s", cur_d, w_end, seen, keys)
+                tot["failed"] += 1
+            else:
+                tot["parsed"] += len(fl)
+                w = write_list(conn, fl)
+                tot["written"] += w["written"]
+                tot["unknown_symbol"] += w["unknown_symbol"]
+        except Exception as exc:                                                    # noqa: BLE001
+            log.error("XBRL|ERROR list %s..%s: %s", cur_d, w_end, type(exc).__name__)
+            tot["failed"] += 1
+            try:
+                conn.rollback()
+            except Exception:                                                       # noqa: BLE001
+                pass
+        cur_d = w_end + timedelta(days=1)
+        time.sleep(sleep)
+    log.info("XBRL|LIST %s", ";".join(f"{k}={v}" for k, v in tot.items()))
+    return tot
+
+
+# ---------------------------------------------------------------------------------------------- 2. the XBRL parser
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag.rsplit(":", 1)[-1]
+
+
+def parse_xbrl(data: bytes | str) -> dict:
+    """{'facts': [(name, ctx_from, ctx_to, value)], 'names': sorted element names with a contextRef (for the discovery log), 'contexts': n}. Only NON-dimensional DURATION contexts count (a segment figure is
+    not the company's EPS); an element that is nil, empty or not a number is skipped. Raises ValueError on XML that does not parse."""
+    try:
+        root = ET.fromstring(data if isinstance(data, bytes) else data.encode("utf-8"))
+    except ET.ParseError as exc:
+        raise ValueError(f"xml: {exc}") from exc
+    ctx: dict[str, tuple[date, date] | None] = {}
+    names: set[str] = set()
+    for el in root.iter():
+        if _local(el.tag) != "context":
+            continue
+        cid = el.get("id")
+        sd = ed = None
+        dim = False
+        for ch in el.iter():
+            ln = _local(ch.tag)
+            if ln in ("explicitMember", "typedMember"):
+                dim = True
+            elif ln == "startDate":
+                sd = _d((ch.text or "").strip())
+            elif ln == "endDate":
+                ed = _d((ch.text or "").strip())
+        ctx[cid] = None if (dim or sd is None or ed is None) else (sd, ed)
+    facts = []
+    for el in root.iter():
+        ref = el.get("contextRef")
+        if ref is None:
+            continue
+        name = _local(el.tag)
+        names.add(name)
+        if not KEEP.search(name) or ctx.get(ref) is None:
+            continue
+        txt = (el.text or "").strip().replace(",", "")
+        if not txt or el.get("{http://www.w3.org/2001/XMLSchema-instance}nil") == "true":
+            continue
+        try:
+            v = float(txt)
+        except ValueError:
+            continue
+        sd, ed = ctx[ref]
+        facts.append((name, sd, ed, v))
+    return {"facts": facts, "names": sorted(names), "contexts": len(ctx)}
+
+
+def url_of(x: str) -> str | None:
+    x = (x or "").strip()
+    if not x or x in ("-", "NA", "null"):
+        return None
+    if x.startswith("http"):
+        return x
+    return ARC + (x if x.startswith("/") else "/" + x)
+
+
+# ---------------------------------------------------------------------------------------------- 3. the fetch loop
+PENDING = """select f.symbol, f.seq_number, f.xbrl_url from results_filings f
+             where f.fetch_status is null and f.xbrl_url is not null and f.xbrl_url not in ('', '-')
+               and (f.consolidated or not exists (select 1 from results_filings c where c.symbol = f.symbol and c.period_to = f.period_to and c.consolidated and c.xbrl_url is not null and c.xbrl_url not in ('', '-')))
+             order by f.consolidated desc, f.period_to desc, f.symbol limit %s"""
+
+
+def store_facts(conn, symbol: str, seq: str, facts: list) -> int:
+    n = 0
+    with conn.cursor() as cur:
+        for name, sd, ed, v in facts:
+            cur.execute("insert into results_eps (symbol, seq_number, fact, ctx_from, ctx_to, value) values (%s,%s,%s,%s,%s,%s) on conflict do nothing", (symbol, seq, name, sd, ed, v))
+            n += cur.rowcount
+    return n
+
+
+def mark(conn, symbol: str, seq: str, status: str) -> None:
+    with conn.cursor() as cur:
+        cur.execute("update results_filings set fetch_status=%s, fetched_at=now() where symbol=%s and seq_number=%s", (status, symbol, seq))
+    conn.commit()
+
+
+def fetch_pending(conn, session, max_requests: int | None = None, sleep: float | None = None) -> dict:
+    max_requests = int(os.environ.get("XBRL_MAX_REQUESTS", "2500")) if max_requests is None else max_requests
+    sleep = float(os.environ.get("XBRL_SLEEP", "0.4")) if sleep is None else sleep
+    with conn.cursor() as cur:
+        cur.execute(PENDING, (max_requests,))
+        todo = cur.fetchall()
+    st = {"todo": len(todo), "ok": 0, "no_eps": 0, "http_other": 0, "bad_xml": 0, "facts": 0, "stopped": None}
+    streak = 0
+    shown = 0
+    for sym, seq, raw in todo:
+        url = url_of(raw)
+        if url is None:
+            mark(conn, sym, seq, "no_url")
+            continue
+        try:
+            r = session.get(url, timeout=30)
+        except Exception as exc:                                                    # noqa: BLE001
+            streak += 1
+            log.error("XBRL|ERROR fetch %s %s: %s", sym, seq, type(exc).__name__)
+            if streak >= 8:
+                st["stopped"] = "8 consecutive network errors"
+                break
+            time.sleep(sleep)
+            continue
+        if r.status_code in (403, 429):
+            streak += 1
+            if streak >= 8:
+                st["stopped"] = f"8 consecutive {r.status_code}"
+                break
+            time.sleep(max(sleep, 2.0) * streak)
+            continue
+        streak = 0
+        if r.status_code == 404:
+            mark(conn, sym, seq, "http_404")
+            st["http_other"] += 1
+        elif r.status_code != 200:
+            mark(conn, sym, seq, f"http_{r.status_code}")
+            st["http_other"] += 1
+        else:
+            try:
+                p = parse_xbrl(r.content)
+            except ValueError:
+                mark(conn, sym, seq, "bad_xml")
+                st["bad_xml"] += 1
+                if st["bad_xml"] <= 3:
+                    log.error("XBRL|ERROR bad xml %s %s (first bytes: %r)", sym, seq, r.content[:60])
+            else:
+                if shown < 3:                                                       # discovery: what the first files contain (element names and counts, never a value)
+                    shown += 1
+                    log.info("XBRL|DISCOVERY %s %s url=%s bytes=%d contexts=%d eps_like_elements=%s facts_kept=%d", sym, seq, url[:90], len(r.content), p["contexts"],
+                             [n for n in p["names"] if "PerShare" in n][:8], len(p["facts"]))
+                eps = [f for f in p["facts"] if "PerShare" in f[0]]
+                if not eps:
+                    mark(conn, sym, seq, "no_eps")
+                    st["no_eps"] += 1
+                else:
+                    st["facts"] += store_facts(conn, sym, seq, p["facts"])
+                    mark(conn, sym, seq, "ok")
+                    st["ok"] += 1
+        time.sleep(sleep)
+    conn.commit()
+    log.info("XBRL|SUMMARY %s", ";".join(f"{k}={v}" for k, v in st.items()))
+    return st
+
+
+def coverage(conn) -> dict:
+    with conn.cursor() as cur:
+        cur.execute("select count(*), count(*) filter (where fetch_status='ok'), count(*) filter (where fetch_status is null), count(distinct symbol) filter (where fetch_status='ok') from results_filings")
+        a = cur.fetchone()
+    return {"filings": a[0], "parsed_ok": a[1], "pending": a[2], "symbols_ok": a[3]}
+
+
+def run_job() -> dict:
+    if not enabled():
+        return {"skipped": "XBRL_FETCH=off"}
+    if not _lock.acquire(blocking=False):
+        return {"skipped": "already running"}
+    try:
+        import ingest
+        from nse_client import NSEClient
+        conn = ingest.connect()
+        try:
+            ensure_schema(conn)
+            cli = NSEClient()
+            with conn.cursor() as cur:
+                cur.execute("select count(*), min(period_to) from results_filings")
+                n, lo = cur.fetchone()
+            start = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
+            if n and lo is not None and lo <= start + timedelta(days=120):        # the full list is already there: only the recent windows are refreshed
+                start = date.today() - timedelta(days=75)
+            list_filings(conn, cli, start, date.today())
+            fetch_pending(conn, cli.session)
+            c = coverage(conn)
+            log.info("XBRL|COVERAGE %s", ";".join(f"{k}={v}" for k, v in c.items()))
+            return c
+        finally:
+            conn.close()
+    finally:
+        _lock.release()
+
+
+def schedule(scheduler, guarded, ist) -> None:
+    if not enabled():
+        log.info("results_xbrl not scheduled (XBRL_FETCH=off)")
+        return
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.date import DateTrigger
+    scheduler.add_job(guarded, DateTrigger(run_date=datetime.now(ist) + timedelta(minutes=10), timezone=ist), args=["results_xbrl", run_job], id="results_xbrl_once", replace_existing=True, misfire_grace_time=600)
+    slots = [s.strip() for s in os.environ.get("XBRL_SLOTS", "21:45,22:45,23:45,0:45,1:45,2:45").split(",") if s.strip()]
+    for s in slots:
+        h, m = s.split(":")
+        scheduler.add_job(guarded, CronTrigger(hour=int(h), minute=int(m), timezone=ist), args=["results_xbrl", run_job], id=f"results_xbrl_{h}_{m}", replace_existing=True, misfire_grace_time=600)
+    log.info("Scheduled results_xbrl (XBRL_FETCH=on): once at start + daily %s IST", ", ".join(slots))
