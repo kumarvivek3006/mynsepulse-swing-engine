@@ -768,6 +768,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("min15_store not scheduled (live scheduler unaffected)")
 
+    try:                                              # Phase 3 data reachability probe (17 Dec 2026): status codes and field names only, once after start; DATA_PROBE=off disables
+        import data_probe
+        data_probe.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("data_probe not scheduled (live scheduler unaffected)")
+
     try:                                              # Surge shadow rows (SURGE_P0_PERSIST=on only): flush + 90-day cleanup; isolated like the others
         import surge_shadow_store
         surge_shadow_store.schedule(_scheduler, _guarded, IST)
