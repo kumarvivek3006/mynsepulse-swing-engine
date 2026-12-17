@@ -15,8 +15,9 @@ Prices are the adjusted series (adj_open / adj_close); volume is the raw volume.
 Table `pead_shadow` (self-creating, RLS on): symbol, results_date, react_date, signal_date (= r+2), entry_date, entry_open, abn4, relvol, tag, detected_on, late (true when the entry session had already happened at detection),
   ret20 / ret60 / ret120 / ret250 = close[entry+N] / entry_open - 1 (N sessions after the entry session) and ew20..ew250 = the equal-weight universe over close[entry-1] -> close[entry+N]; a mark is written once its session exists and never rewritten.
 Logs: PEAD|ROW|{json} for a new signal, PEAD|SUMMARY|{json} per run (counts and the mean mark and excess per horizon). Run: once 16 minutes after start and Mon-Fri 20:05 IST. PEAD_SHADOW=off disables;
-PEAD_LOOKBACK_DAYS (default 14) is how far back a results date is examined. The first run therefore picks up the last two weeks of signals (flagged `late` when the entry session had already passed); no history is back-filled
-(the history was measured offline, research_17dec/).
+PEAD_LOOKBACK_DAYS (default 75, set 17 Dec 23:35 IST after the first run found no results dates in the last 14 days: the Q2 season ended in November and Q3 starts mid-January) is how far back a results date is examined. The first run therefore
+picks up the Oct-Nov 2026 season; those rows are flagged `late` (the entry session had already passed at detection). The rule uses only data up to r+2, so a late row is not look-ahead, but it is not independent forward evidence: the report
+splits `late` rows from rows detected before their entry session. Nothing older is back-filled (the history was measured offline, research_17dec/).
 """
 from __future__ import annotations
 
@@ -136,7 +137,7 @@ def _ew_daily(conn, since) -> dict:
 
 def run(conn, today: date | None = None) -> dict:
     today = today or datetime.now().date()
-    look = int(os.environ.get("PEAD_LOOKBACK_DAYS", "14") or 14)
+    look = int(os.environ.get("PEAD_LOOKBACK_DAYS", "75") or 75)
     ensure_schema(conn)
     with conn.cursor() as cur:
         cur.execute("select symbol, event_date from events_calendar where event_type='results' and event_date between %s and %s", (today - timedelta(days=look), today))
