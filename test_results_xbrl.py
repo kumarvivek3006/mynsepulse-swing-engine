@@ -52,7 +52,7 @@ try:
 except ValueError:
     ok = True
 check("XML that does not parse raises ValueError (the filing is marked bad_xml, nothing is stored)", ok)
-check("url_of: absolute, archive-relative and empty", RX.url_of("https://x/y.xml") == "https://x/y.xml" and RX.url_of("/corporate/a.xml") == RX.ARC + "/corporate/a.xml" and RX.url_of("corporate/a.xml") == RX.ARC + "/corporate/a.xml" and RX.url_of("-") is None and RX.url_of("") is None)
+check("url_of: absolute, archive-relative and empty", RX.url_of("https://nsearchives.nseindia.com/y.xml") == "https://nsearchives.nseindia.com/y.xml" and RX.url_of("/corporate/a.xml") == RX.ARC + "/corporate/a.xml" and RX.url_of("corporate/a.xml") == RX.ARC + "/corporate/a.xml" and RX.url_of("-") is None and RX.url_of("") is None)
 
 print("2. the filing list")
 LST = [{"symbol": "AAA", "seqNumber": "101", "fromDate": "01-Jul-2026", "toDate": "30-Sep-2026", "relatingTo": "Q2", "financialYear": "2026-2027", "consolidated": "Consolidated", "cumulative": "Non-cumulative", "audited": "Unaudited", "filingDate": "12-Nov-2026", "broadCastDate": "12-Nov-2026 18:05:00", "xbrl": "https://nsearchives.nseindia.com/corporate/xbrl/101.xml", "isin": "INE0001", "indAs": "Ind-AS"},
@@ -113,5 +113,43 @@ check("XBRL_FETCH=off disables the job", RX.run_job() == {"skipped": "XBRL_FETCH
 os.environ.pop("XBRL_FETCH")
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scheduler.py")).read()
 check("scheduler.py schedules results_xbrl in its own try/except", "results_xbrl.schedule(_scheduler, _guarded, IST)" in src and "results_xbrl not scheduled (live scheduler unaffected)" in src)
+print("4. the resumable, time-boxed listing")
+from datetime import timedelta
+class FakeNSE:
+    def __init__(self): self.calls = []
+    def _get_json(self, path, params):
+        self.calls.append(params["from_date"])
+        return []
+with conn.cursor() as cur:
+    cur.execute("truncate results_filings, results_windows")
+conn.commit()
+nse = FakeNSE()
+t0 = date(2020, 1, 1); t1 = date(2020, 12, 31)
+a = RX.list_filings(conn, nse, t0, t1, sleep=0, max_seconds=None, recent_days=0)
+check("a first pass lists every 31-day window of the year (12) and records each in results_windows", a["windows"] == 12 and len(nse.calls) == 12, (a, len(nse.calls)))
+nse2 = FakeNSE()
+b2 = RX.list_filings(conn, nse2, t0, t1, sleep=0, max_seconds=None, recent_days=75)
+check("a second pass (as after a restart) skips the windows already listed and refreshes only those ending in the last 75 days", b2["skipped_done"] >= 9 and 1 <= b2["windows"] <= 3 and len(nse2.calls) == b2["windows"], (b2, nse2.calls))
+with conn.cursor() as cur:
+    cur.execute("truncate results_windows")
+conn.commit()
+nse3 = FakeNSE()
+c3 = RX.list_filings(conn, nse3, t0, t1, sleep=0.05, max_seconds=0.12, recent_days=0)
+check("the time box stops listing after max_seconds so the fetch phase is reached; the unlisted windows wait for the next run", c3["time_boxed"] == 1 and 1 <= c3["windows"] < 12, c3)
+d3 = RX.list_filings(conn, nse3, t0, t1, sleep=0, max_seconds=None, recent_days=0)
+check("the next run lists only what is left", c3["windows"] + d3["windows"] == 12 and d3["skipped_done"] == c3["windows"], (c3, d3))
+class Boom:
+    def _get_json(self, path, params): raise RuntimeError("blocked")
+with conn.cursor() as cur:
+    cur.execute("truncate results_windows")
+conn.commit()
+e3 = RX.list_filings(conn, Boom(), t0, date(2020, 2, 28), sleep=0, recent_days=0)
+with conn.cursor() as cur:
+    cur.execute("select count(*) from results_windows"); nw = cur.fetchone()[0]
+check("a window that failed is NOT recorded as listed (it is retried next run)", e3["failed"] == 2 and nw == 0, (e3, nw))
+check("url_of: a .nseindia.in archive URL is read from the .com host first, the .in original is the fallback; a host that is not NSE is refused",
+      RX.url_of("https://nsearchives.nseindia.in/corporate/xbrl/a.xml") == "https://nsearchives.nseindia.com/corporate/xbrl/a.xml" and RX.alt_url("https://nsearchives.nseindia.in/corporate/xbrl/a.xml") == "https://nsearchives.nseindia.in/corporate/xbrl/a.xml"
+      and RX.alt_url("https://nsearchives.nseindia.com/a.xml") is None and RX.url_of("https://evil.example.com/a.xml") is None)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

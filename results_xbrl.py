@@ -26,10 +26,12 @@ log = logging.getLogger("xbrl")
 ARC = "https://nsearchives.nseindia.com"
 _lock = threading.Lock()
 
-DDL = ["""create table if not exists results_filings (
+DDL = ["""create table if not exists results_windows (win_start date primary key, win_end date not null, seen int not null default 0, listed_at timestamptz not null default now())""",
+       """create table if not exists results_filings (
             symbol text not null, seq_number text not null, period_from date, period_to date, relating_to text, financial_year text, consolidated boolean, cumulative text, audited text,
             filing_date date, broadcast_date text, xbrl_url text, isin text, ind_as text, fetch_status text, fetched_at timestamptz, listed_at timestamptz not null default now(),
             primary key (symbol, seq_number))""",
+       "alter table results_windows enable row level security",
        "create index if not exists results_filings_q on results_filings (symbol, period_to)",
        """create table if not exists results_eps (
             symbol text not null, seq_number text not null, fact text not null, ctx_from date not null, ctx_to date not null, value numeric,
@@ -97,11 +99,25 @@ def write_list(conn, filings: list[dict]) -> dict:
     return {"written": w, "unknown_symbol": unk}
 
 
-def list_filings(conn, nse, start: date, end: date, sleep: float = 1.0) -> dict:
-    tot = {"windows": 0, "seen": 0, "parsed": 0, "written": 0, "unknown_symbol": 0, "failed": 0}
+def list_filings(conn, nse, start: date, end: date, sleep: float = 1.0, max_seconds: float | None = None, recent_days: int = 75) -> dict:
+    """List the 31-day windows from `start` to `end`. A window already in `results_windows` is skipped unless it ends within `recent_days` of `end` (late filings and restatements), so a restart or a time-boxed
+    run resumes where the last one stopped. `max_seconds` bounds one run's listing so the XBRL fetch phase is reached; the rest is listed in the next run."""
+    tot = {"windows": 0, "skipped_done": 0, "seen": 0, "parsed": 0, "written": 0, "unknown_symbol": 0, "failed": 0, "time_boxed": 0}
+    t0 = time.time()
+    with conn.cursor() as cur:
+        cur.execute("select win_start from results_windows")
+        done = {r[0] for r in cur.fetchall()}
     cur_d = start
     while cur_d <= end:
         w_end = min(cur_d + timedelta(days=30), end)
+        nxt = w_end + timedelta(days=1)
+        if cur_d in done and w_end < end - timedelta(days=recent_days):
+            tot["skipped_done"] += 1
+            cur_d = nxt
+            continue
+        if max_seconds is not None and time.time() - t0 > max_seconds:
+            tot["time_boxed"] = 1
+            break
         tot["windows"] += 1
         try:
             payload = nse._get_json("/api/corporates-financial-results", {"index": "equities", "period": "Quarterly", "from_date": cur_d.strftime("%d-%m-%Y"), "to_date": w_end.strftime("%d-%m-%Y")})
@@ -115,6 +131,9 @@ def list_filings(conn, nse, start: date, end: date, sleep: float = 1.0) -> dict:
                 w = write_list(conn, fl)
                 tot["written"] += w["written"]
                 tot["unknown_symbol"] += w["unknown_symbol"]
+                with conn.cursor() as cur:
+                    cur.execute("insert into results_windows (win_start, win_end, seen) values (%s,%s,%s) on conflict (win_start) do update set win_end = excluded.win_end, seen = excluded.seen, listed_at = now()", (cur_d, w_end, seen))
+                conn.commit()
         except Exception as exc:                                                    # noqa: BLE001
             log.error("XBRL|ERROR list %s..%s: %s", cur_d, w_end, type(exc).__name__)
             tot["failed"] += 1
@@ -122,13 +141,12 @@ def list_filings(conn, nse, start: date, end: date, sleep: float = 1.0) -> dict:
                 conn.rollback()
             except Exception:                                                       # noqa: BLE001
                 pass
-        cur_d = w_end + timedelta(days=1)
+        cur_d = nxt
         time.sleep(sleep)
     log.info("XBRL|LIST %s", ";".join(f"{k}={v}" for k, v in tot.items()))
     return tot
 
 
-# ---------------------------------------------------------------------------------------------- 2. the XBRL parser
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag.rsplit(":", 1)[-1]
 
@@ -179,12 +197,23 @@ def parse_xbrl(data: bytes | str) -> dict:
 
 
 def url_of(x: str) -> str | None:
+    """The archive URL of a filing. Only NSE hosts are fetched (the value comes from an API response, so it is data, not an instruction); a `.nseindia.in` host is read from the `.nseindia.com` archive first
+    (the host the 17 Dec probe proved reachable) and `alt_url` gives the original as a fallback."""
+    from urllib.parse import urlparse
     x = (x or "").strip()
     if not x or x in ("-", "NA", "null"):
         return None
     if x.startswith("http"):
-        return x
+        host = (urlparse(x).hostname or "").lower()
+        if not (host.endswith(".nseindia.com") or host.endswith(".nseindia.in")):
+            return None
+        return x.replace(".nseindia.in", ".nseindia.com", 1) if host.endswith(".nseindia.in") else x
     return ARC + (x if x.startswith("/") else "/" + x)
+
+
+def alt_url(raw: str) -> str | None:
+    x = (raw or "").strip()
+    return x if x.startswith("http") and ".nseindia.in" in x.split("/")[2].lower() else None
 
 
 # ---------------------------------------------------------------------------------------------- 3. the fetch loop
@@ -225,6 +254,8 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
             continue
         try:
             r = session.get(url, timeout=30)
+            if r.status_code == 404 and alt_url(raw):                               # the .com archive does not hold it: try the host the API named
+                r = session.get(alt_url(raw), timeout=30)
         except Exception as exc:                                                    # noqa: BLE001
             streak += 1
             log.error("XBRL|ERROR fetch %s %s: %s", sym, seq, type(exc).__name__)
@@ -293,13 +324,8 @@ def run_job() -> dict:
         try:
             ensure_schema(conn)
             cli = NSEClient()
-            with conn.cursor() as cur:
-                cur.execute("select count(*), min(period_to) from results_filings")
-                n, lo = cur.fetchone()
             start = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
-            if n and lo is not None and lo <= start + timedelta(days=120):        # the full list is already there: only the recent windows are refreshed
-                start = date.today() - timedelta(days=75)
-            list_filings(conn, cli, start, date.today())
+            list_filings(conn, cli, start, date.today(), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "600") or 600))
             fetch_pending(conn, cli.session)
             c = coverage(conn)
             log.info("XBRL|COVERAGE %s", ";".join(f"{k}={v}" for k, v in c.items()))
