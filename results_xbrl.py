@@ -215,6 +215,12 @@ def parse_xbrl(data: bytes | str) -> dict:
             continue
         sd, ed = ctx[ref]
         facts.append((name, sd, ed, v))
+    raw = data if isinstance(data, bytes) else data.encode("utf-8")
+    ix = raw.find(b'id="OneD"')
+    if ix < 0:
+        ix = raw.find(b"id='OneD'")
+    eps_probe.append({"id_OneD_at": ix, "around": re.sub(r"\s+", " ", raw[max(0, ix - 120):ix + 420].decode("utf-8", "replace")) if ix >= 0 else None,
+                      "tags": sorted({_local(e.tag) for e in root.iter()} & {"context", "period", "startDate", "endDate", "instant", "entity", "scenario"}), "root": _local(root.tag), "n_elements": sum(1 for _ in root.iter())})
     return {"facts": facts, "names": sorted(names), "contexts": len(ctx), "eps_raw": eps_raw, "ctx_samples": ctx_samples, "ctx_ids": sorted(k for k in raw_ctx if k)[:8], "eps_probe": eps_probe}
 
 
