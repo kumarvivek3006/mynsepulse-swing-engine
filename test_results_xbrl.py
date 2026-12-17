@@ -47,6 +47,18 @@ check("the six-month figure is kept with its own (longer) period, so the quarter
 check("a segment (dimensional) context is NOT a company figure: 99.9 is dropped", not any(v == 99.9 for v in f.values()))
 check("a number with a thousands comma is read, a nil fact and an unrelated element are skipped", f[("DilutedEarningsLossPerShareFromContinuingOperations", date(2026, 7, 1), date(2026, 9, 30))] == 12.4 and not any(k[0] in ("Assets", "DescriptionOfBasis") for k in f) and ("DilutedEarningsLossPerShareFromContinuingOperations", date(2025, 7, 1), date(2025, 9, 30)) not in f)
 check("profit and revenue facts are kept; the discovery lists element names and the context count", f[("ProfitLossForPeriod", date(2026, 7, 1), date(2026, 9, 30))] == 5000000 and f[("RevenueFromOperations", date(2026, 7, 1), date(2026, 9, 30))] == 9000000 and p["contexts"] == 5 and "Assets" in p["names"])
+XML2 = """<?xml version="1.0"?>
+<xbrl xmlns="http://www.xbrl.org/2003/instance" xmlns:in="http://x/in" xmlns:xbrldi="http://xbrl.org/2006/xbrldi">
+ <context id="OneOperatingExpenses01D"><entity><identifier scheme="s">AAA</identifier></entity><period><startDate>2021-04-01</startDate><endDate>2021-06-30</endDate></period><scenario><xbrldi:explicitMember dimension="in:A">in:B</xbrldi:explicitMember></scenario></context>
+ <context id="FourReportableSegmentResults01D"><entity><identifier scheme="s">AAA</identifier></entity><period><startDate>2020-04-01</startDate><endDate>2020-06-30</endDate></period><scenario><xbrldi:explicitMember dimension="in:A">in:B</xbrldi:explicitMember></scenario></context>
+ <in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations contextRef="OneD">3.59</in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations>
+ <in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations contextRef="FourD">3.86</in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations>
+ <in:BasicEarningsPerShareAfterExtraordinaryItems contextRef="OneD">7.1</in:BasicEarningsPerShareAfterExtraordinaryItems>
+ <in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations contextRef="NineD">9.9</in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations>
+</xbrl>"""
+q = RX.parse_xbrl(XML2); g = {(n, a, b): v for n, a, b, v in q["facts"]}
+check("contexts that the file references but never defines (OneD, FourD) are dated from its defined contexts with the same prefix; an undated prefix (NineD) is skipped", g.get(("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", date(2021, 4, 1), date(2021, 6, 30))) == 3.59 and g.get(("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", date(2020, 4, 1), date(2020, 6, 30))) == 3.86 and not any(v == 9.9 for v in g.values()), str(g))
+check("the bank EPS names are kept by slim", len(RX.slim(q["facts"])) == 3 and any(f[0] == "BasicEarningsPerShareAfterExtraordinaryItems" for f in RX.slim(q["facts"])), str(RX.slim(q["facts"])))
 try:
     RX.parse_xbrl(b"<not xml"); ok = False
 except ValueError:

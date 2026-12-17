@@ -150,6 +150,16 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1] if "}" in tag else tag.rsplit(":", 1)[-1]
 
 
+def prefix_period(ref: str, raw_ctx: dict):
+    """The (start, end) shared by the defined duration contexts whose id starts with the reference's prefix ('OneD' -> 'One...'); the most common pair wins; None if there is none."""
+    pre = ref[:-1] if ref.endswith("D") else ref
+    if not pre:
+        return None
+    from collections import Counter
+    c = Counter((v[0], v[1]) for k, v in raw_ctx.items() if k and k != ref and k.startswith(pre) and len(k) > len(pre) and k[len(pre)].isupper() and v[0] is not None and v[1] is not None)
+    return c.most_common(1)[0][0] if c else None
+
+
 def parse_xbrl(data: bytes | str) -> dict:
     """{'facts': [(name, ctx_from, ctx_to, value)], 'names': sorted element names with a contextRef (for the discovery log), 'contexts': n}. Only NON-dimensional DURATION contexts count (a segment figure is
     not the company's EPS); an element that is nil, empty or not a number is skipped. Raises ValueError on XML that does not parse."""
@@ -204,7 +214,14 @@ def parse_xbrl(data: bytes | str) -> dict:
         if "PerShare" in name and len(eps_raw) < 14:                                # discovery only: how the EPS facts are placed (period and dimensions), values included (public company figures)
             rc = raw_ctx.get(ref) or (None, None, [])
             eps_raw.append((name[:48], ref[:18], str(rc[0]), str(rc[1]), rc[2][:3], (el.text or "").strip()[:12]))
-        if not KEEP.search(name) or ctx.get(ref) is None:
+        if not KEEP.search(name):
+            continue
+        if ref not in ctx:                                                          # NSE files reference OneD / FourD without defining them: take the period from the file's own defined duration contexts that share the prefix
+            per = prefix_period(ref, raw_ctx)                                        # (OneOperatingExpenses01D ... -> 'One'); a ref whose prefix has no dated context is skipped, never guessed
+            if per is None:
+                continue
+            ctx[ref] = per
+        if ctx.get(ref) is None:
             continue
         txt = (el.text or "").strip().replace(",", "")
         if not txt or el.get("{http://www.w3.org/2001/XMLSchema-instance}nil") == "true":
@@ -258,7 +275,8 @@ PENDING = """select f.symbol, f.seq_number, f.xbrl_url from results_filings f
              order by (exists (select 1 from symbols k where k.symbol = f.symbol)) desc, f.consolidated desc, f.period_to desc, f.symbol limit %s"""
 
 
-SLIM_NAMES = ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", "BasicEarningsLossPerShareFromContinuingOperations", "DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations")
+SLIM_NAMES = ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", "BasicEarningsLossPerShareFromContinuingOperations", "DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
+              "BasicEarningsPerShareAfterExtraordinaryItems", "BasicEarningsPerShareBeforeExtraordinaryItems", "DilutedEarningsPerShareAfterExtraordinaryItems")
 
 
 def slim(facts: list) -> list:
