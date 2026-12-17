@@ -159,6 +159,7 @@ def parse_xbrl(data: bytes | str) -> dict:
         raise ValueError(f"xml: {exc}") from exc
     ctx: dict[str, tuple[date, date] | None] = {}
     raw_ctx: dict[str, tuple] = {}
+    ctx_samples: list = []
     names: set[str] = set()
     for el in root.iter():
         if _local(el.tag) != "context":
@@ -172,10 +173,18 @@ def parse_xbrl(data: bytes | str) -> dict:
             if ln in ("explicitMember", "typedMember"):
                 dim = True
                 dims.append(f"{(ch.get('dimension') or '').rsplit(':', 1)[-1]}={(ch.text or '').strip().rsplit(':', 1)[-1]}")
-            elif ln == "startDate":
+            elif ln.lower() == "startdate":
                 sd = _d((ch.text or "").strip())
-            elif ln == "endDate":
+            elif ln.lower() == "enddate":
                 ed = _d((ch.text or "").strip())
+        if sd is None or ed is None or not ctx_samples:
+            txt = ET.tostring(el, encoding="unicode")
+            if sd is None or ed is None:                                            # the tag names were not the expected ones: take the first two ISO dates found anywhere in the context
+                iso = re.findall(r"\d{4}-\d{2}-\d{2}", txt)
+                if len(iso) >= 2:
+                    sd, ed = _d(iso[0]), _d(iso[1])
+            if len(ctx_samples) < 2 and (sd is None or ed is None or not ctx_samples):
+                ctx_samples.append(re.sub(r"\s+", " ", txt)[:320])
         ctx[cid] = None if (dim or sd is None or ed is None) else (sd, ed)
         raw_ctx[cid] = (sd, ed, dims)
     facts = []
@@ -200,7 +209,7 @@ def parse_xbrl(data: bytes | str) -> dict:
             continue
         sd, ed = ctx[ref]
         facts.append((name, sd, ed, v))
-    return {"facts": facts, "names": sorted(names), "contexts": len(ctx), "eps_raw": eps_raw}
+    return {"facts": facts, "names": sorted(names), "contexts": len(ctx), "eps_raw": eps_raw, "ctx_samples": ctx_samples, "ctx_ids": sorted(k for k in raw_ctx if k)[:8]}
 
 
 def url_of(x: str) -> str | None:
@@ -297,6 +306,8 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
                 if shown < 6 or (not p["facts"] and shown < 14):                    # discovery: what the first files contain, and the first files from which nothing was kept
                     shown += 1
                     log.info("XBRL|DISCOVERY %s %s url=%s bytes=%d contexts=%d facts_kept=%d eps_facts=%s", sym, seq, url[:90], len(r.content), p["contexts"], len(p["facts"]), p["eps_raw"][:10])
+                    if p["ctx_samples"]:
+                        log.info("XBRL|DISCOVERY|CTX %s %s ids=%s sample=%s", sym, seq, p["ctx_ids"], p["ctx_samples"])
                 eps = [f for f in p["facts"] if "PerShare" in f[0]]
                 if not eps:
                     mark(conn, sym, seq, "no_eps")
