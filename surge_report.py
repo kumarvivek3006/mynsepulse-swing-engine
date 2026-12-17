@@ -39,6 +39,7 @@ import surge_layers_a as LA
 import surge_p0_size as SZ                                                          # D2 shadow (SURGE_P0_SIZINGV2): log lines only
 import surge_v3 as V3
 import surge_v3_hooks as V3H
+import surge_v3c as V3C                                                             # v3 COMPLETE (17 Dec): the diagnosed logic gaps in SHADOW (SURGE_V3C off | shadow; default off = the report without this module)
 import surge_levels as LV                                                          # Item 9a: original vs current levels (SURGE_V3_LEVELS; off = 2c5b677)
 import surge_shadow_store  # noqa: F401  (installs the capture handler only when SURGE_P0_PERSIST=on)
 import surge_p0 as P0                                                              # D1 shadow (SURGE_P0_HARDZERO): passive notes and log lines only, no live effect
@@ -417,6 +418,9 @@ def _coil_eval(ctx, P, i: int, s: str, res: dict, b, j: int, st):
 def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
     v3m = apply_v3_modes()                                                              # Phase 1 component modes (all off = 79e24f4)
     v3_any = V3H.any_active(v3m)
+    v3c_m = V3C.modes()                                                                 # v3 complete: item modes (all off = the report without this module; shadow never changes a row)
+    v3c_on = V3C.any_active(v3c_m)
+    V3C.begin()
     lv_on = LV.mode() == "on"                                                           # Item 9a: LATE rows keep the breakout-day levels (off = 2c5b677)
     d1m = D1L.modes()                                                                   # D1-LIVE: which eliminations become modifiers (all False = the report without this module)
     d1_any = any(d1m.values())
@@ -594,6 +598,13 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 continue
             if lvi["fallback"]:
                 c["l13_fallback"] += 1
+            if v3c_on and lv["risk_pct"] > RISK_CAP[hn]:                                  # v3 shadow: the row the live cap rejects, with its v3 plan (the size-down / raised cap counterfactual)
+                try:
+                    V3C.annotate({"symbol": s, "status": trig["status"], "score": _r(score, 1), "tier": tier, "entry_price": lv["entry_price"], "stop_price": lv["stop_price"], "t1_price": lv.get("t1_price"),
+                                  "t2_price": lv.get("t2_price"), "trigger_type": (tt or {}).get("trigger_group") if tt_on else None}, res, ctx, i, hn, b, j, entry, st, bool(res["stage"].detail.get("early_stage2")),
+                                 (res["rs"].detail.get("parts") or {}).get("universe"), RISK_CAP, live_reject=True, m=v3c_m)
+                except Exception:                                                        # noqa: BLE001
+                    log.exception("SURGE|V3C|ERROR|reject %s/%s", s, hn)
             if lv["risk_pct"] > RISK_CAP[hn]:
                 rejects.append({"symbol": s, "horizon": hn, "status": trig["status"], "reason": "risk_pct_exceeds_cap", "risk_pct_cap_violated": True, "risk_pct": lv["risk_pct"], "cap_pct": RISK_CAP[hn],
                                 "stop_basis": lv["stop_basis"], "stop_atr": lv["stop_atr"], "atr14": lv["atr14"], "entry_price": lv["entry_price"], "score": _r(score, 1), "tier": tier,
@@ -668,6 +679,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                     V3H.annotate(rows[-1], res, ctx, i, hn, b, j, entry, st, bool(res["stage"].detail.get("early_stage2")), (res["rs"].detail.get("parts") or {}).get("universe"), v3m)
                 except Exception:                                                        # noqa: BLE001
                     log.exception("SURGE|V3|ERROR|annotate %s/%s", s, hn)
+            if v3c_on:                                                                   # v3 complete (shadow): the v3 record of this row; the row is not changed (only SURGE_V3C_CARD=on rewrites its text)
+                try:
+                    V3C.annotate(rows[-1], res, ctx, i, hn, b, j, entry, st, bool(res["stage"].detail.get("early_stage2")), (res["rs"].detail.get("parts") or {}).get("universe"), RISK_CAP, m=v3c_m)
+                except Exception:                                                        # noqa: BLE001
+                    log.exception("SURGE|V3C|ERROR|annotate %s/%s", s, hn)
             if prog and len(rows) % 20 == 0:
                 prog(f"{hn}: {len(rows)} rows")
         band_counts = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows if r["status"] == "watchlist")      # every un-broken row that survived the risk cap, before any exclusion
@@ -747,6 +763,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 log.exception("SURGE|V3|ERROR|shadow_weighting %s", hn)
         d1_recs = P0.shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, {r["symbol"] for r in rows}, counts)    # shadow log lines only; never raises, never touches `out`
         SZ.shadow_horizon(ctx, hn, i, as_of, cand, rows, skipped, d1_recs)                              # D2 sizing v2 shadow (SURGE_P0_SIZINGV2): log lines only
+    if v3c_on:                                                                           # v3 complete: conviction thirds, the final v3 size, the day's summary line (log only)
+        try:
+            V3C.finish(out, v3c_m)
+        except Exception:                                                                # noqa: BLE001
+            log.exception("SURGE|V3C|ERROR|finish")
     out["summary"] = summary(out)
     return out
 
