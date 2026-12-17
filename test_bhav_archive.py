@@ -5,6 +5,7 @@ Owner order 17 Dec 2026 22:07 IST (R-97).
 from __future__ import annotations
 import io, logging, os, sys, zipfile
 from datetime import date
+os.environ["BHAV_MIN_TURNOVER_CR"] = "0"          # the section 2 securities trade almost nothing; the filter has its own section
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/eng")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ingest
@@ -69,6 +70,27 @@ check("March 2019 is stored once: 19 sessions (21 weekdays less two holidays), t
 check("holidays cost two requests (both sources tried), the other days one; a 404 on both is a holiday, not an error", st["holidays"] == 2 and st["requests"] == 19 + 2 * 2, str(st))
 check("a second run has nothing to do (the month is done) and makes no request", BA.run_months(conn, Sess(serve), date(2019, 3, 1), today=date(2019, 4, 15), sleep=0)["months_todo"] == 0)
 check("the current month is never fetched (only whole months)", BA.todo_months(conn, date(2019, 3, 1), date(2019, 3, 20)) == [])
+
+print("2b. the storage guards")
+os.environ["BHAV_MIN_TURNOVER_CR"] = "1.0"
+with conn.cursor() as cur:
+    cur.execute("truncate bhav_px, bhav_months")
+def serve_liq(url):
+    for d in BA.month_days(date(2019, 3, 1)):
+        if url == BA.url_old(d) and d not in HOL:
+            return Resp(200, zip_day([("BIG", "EQ", 100, 101, 99, 100, 99, 2_000_000, "INE010"), ("THIN", "EQ", 10, 11, 9, 10, 10, 1000, "INE011")]))
+    return Resp(404)
+st2 = BA.run_months(conn, Sess(serve_liq), date(2019, 3, 1), today=date(2019, 4, 15), sleep=0)
+with conn.cursor() as cur:
+    cur.execute("select symbol, array_length(h,1), array_length(c,1) from bhav_px order by key"); r2 = cur.fetchall()
+check("a security under Rs 1 crore a day (10 x 1000 shares) is not stored; the liquid one (100 x 2,000,000 = Rs 20 Cr) is, without its high / low arrays", r2 == [("BIG", None, 19)] and st2["rows"] == 1, (r2, st2))
+check("a BHAV|FILTER line records what was kept and what was dropped", any("BHAV|FILTER" in x and "kept=1 of 2" in x for x in cap.lines), cap.lines[-4:])
+with conn.cursor() as cur:
+    cur.execute("truncate bhav_px, bhav_months")
+os.environ["BHAV_MAX_DB_MB"] = "1"
+st3 = BA.run_months(conn, Sess(serve_liq), date(2019, 3, 1), today=date(2019, 4, 15), sleep=0)
+check("the run stops before fetching when the database is over BHAV_MAX_DB_MB, and says so", st3["months_done"] == 0 and st3["requests"] == 0 and "BHAV_MAX_DB_MB" in str(st3["stopped"]) and any("storage guard" in x for x in cap.lines), st3)
+os.environ.pop("BHAV_MAX_DB_MB"); os.environ["BHAV_MIN_TURNOVER_CR"] = "0"
 
 print("3. failure behaviour")
 def serve403(url): return Resp(403)
