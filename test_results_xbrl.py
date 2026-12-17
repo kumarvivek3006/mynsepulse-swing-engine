@@ -84,7 +84,7 @@ check("five records seen, four usable (one without a date is counted only); cons
 conn = ingest.connect()
 with conn.cursor() as cur:
     cur.execute("truncate symbols cascade")
-    cur.execute("drop table if exists results_eps, results_filings")
+    cur.execute("drop table if exists results_eps, results_filings cascade")
     for s in ("AAA", "BBB"):
         cur.execute("insert into symbols (symbol, is_active, series) values (%s, true, 'EQ')", (s,))
 conn.commit()
@@ -219,6 +219,33 @@ cap.lines.clear()
 r3 = RX.record_db_size(conn)
 os.environ.pop("XBRL_ALERT_DB_MB", None)
 check("a database over XBRL_ALERT_DB_MB raises DBSIZE|ALERT at error level", r3["level"] == "ALERT" and any(l.startswith("ERROR|DBSIZE|ALERT") for l in cap.lines), cap.lines)
+
+print("7. the SUE view")
+with conn.cursor() as cur:
+    cur.execute("truncate results_eps"); cur.execute("truncate results_filings")
+    from datetime import timedelta as _td
+    base = date(2022, 3, 31)
+    qe = [date(2022 + k // 4, [3, 6, 9, 12][k % 4], [31, 30, 30, 31][k % 4]) for k in range(12)]      # 12 quarter ends from 2022-03-31
+    eps_s = [10, 11, 12, 13, 12, 14, 15, 15, 18, 17, 19, 30]
+    for k, (d_, e_) in enumerate(zip(qe, eps_s)):
+        seq = f"s{k}"
+        cur.execute("insert into results_filings (symbol, seq_number, period_from, period_to, consolidated, filing_date, xbrl_url, fetch_status) values ('SSS', %s, %s, %s, true, %s, 'u', 'ok')", (seq, d_ - _td(days=89), d_, d_ + _td(days=40)))
+        cur.execute("insert into results_eps values ('SSS', %s, 'BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations', %s, %s, %s)", (seq, d_ - _td(days=89), d_, e_))
+    cur.execute("insert into results_filings (symbol, seq_number, period_from, period_to, consolidated, filing_date, xbrl_url, fetch_status) values ('SSS', 'standalone', %s, %s, false, %s, 'u', 'ok')", (qe[11] - _td(days=89), qe[11], qe[11] + _td(days=41)))
+    cur.execute("insert into results_eps values ('SSS', 'standalone', 'BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations', %s, %s, 99)", (qe[11] - _td(days=89), qe[11]))
+conn.commit()
+with conn.cursor() as cur:
+    cur.execute("select quarter_end, eps, eps_prev, prev_src, surprise, std4, sue, sue_flag, consolidated from sue_quarterly where symbol = 'SSS' order by quarter_end")
+    rows = cur.fetchall()
+last = rows[-1]
+import statistics as _st
+sur = [float(r[4]) if r[4] is not None else None for r in rows]
+exp_std = _st.stdev(sur[-5:-1]); exp_sue = sur[-1] / exp_std
+check("one row per (symbol, quarter), consolidated preferred over the standalone one (EPS 30, not 99)", len(rows) == 12 and float(last[1]) == 30.0 and last[8] is True, (len(rows), last))
+check("surprise = EPS(t) - EPS(t-4) from the filing four quarters earlier; the first four quarters have no previous EPS", float(last[4]) == 30 - 15 and all(r[4] is None for r in rows[:4]) and last[3] == "filing_4q_earlier", (last, rows[:5]))
+check("SUE = surprise / sample std of the PRIOR four surprises; history shorter than four surprises is flagged, not computed", abs(float(last[6]) - exp_sue) < 1e-9 and rows[5][7] == "history_short" and rows[5][6] is None and rows[10][7] == "ok", (last, exp_sue, [r[7] for r in rows]))
+sc = RX.sue_coverage(conn)
+check("the coverage gate counts SUE rows over the symbol-quarters NSE listed, and is not evaluated while the listing ledger does not span the period", sc["with_sue"] == 4 and sc["listed_symbol_quarters"] >= 12 and sc["listing_complete"] is False and sc["gate"] is None, sc)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

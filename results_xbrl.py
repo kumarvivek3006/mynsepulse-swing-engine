@@ -39,6 +39,25 @@ DDL = ["""create table if not exists results_windows (win_start date primary key
        "alter table results_filings enable row level security", "alter table results_eps enable row level security"]
 
 PARSER_VERSION = "3"                                                                     # 1 = contexts by id only; 2 = OneD/FourD dated by prefix; 3 = + the listing's quarter when the file defines no context, one basic fact per quarter
+SUE_VIEW = """create or replace view sue_quarterly as
+with fil as (                                                                      -- one filing per (symbol, quarter end): consolidated first, then the earliest filed
+  select distinct on (f.symbol, f.period_to) f.symbol, f.seq_number, f.period_to, f.filing_date, f.broadcast_date, f.consolidated
+  from results_filings f where f.fetch_status = 'ok' order by f.symbol, f.period_to, f.consolidated desc nulls last, f.filing_date),
+cur as (select fil.*, e.value as eps from fil join results_eps e on e.symbol = fil.symbol and e.seq_number = fil.seq_number and e.ctx_to = fil.period_to and e.ctx_to - e.ctx_from between 80 and 100),
+j as (
+  select c.*, ec.value as eps_same_filing, p.eps as eps_older_filing,
+         coalesce(ec.value, p.eps) as eps_prev, case when ec.value is not null then 'same_filing' when p.eps is not null then 'filing_4q_earlier' end as prev_src
+  from cur c
+  left join lateral (select value from results_eps e2 where e2.symbol = c.symbol and e2.seq_number = c.seq_number and e2.ctx_to between c.period_to - 380 and c.period_to - 350 and e2.ctx_to - e2.ctx_from between 80 and 100 limit 1) ec on true
+  left join lateral (select eps from cur c2 where c2.symbol = c.symbol and c2.period_to between c.period_to - 380 and c.period_to - 350 order by c2.period_to desc limit 1) p on true),
+s as (select j.*, eps - eps_prev as surprise from j),
+w as (select s.*, stddev_samp(surprise) over (partition by symbol order by period_to rows between 4 preceding and 1 preceding) as std4,
+             count(surprise) over (partition by symbol order by period_to rows between 4 preceding and 1 preceding) as n_prior,
+             lag(period_to, 4) over (partition by symbol order by period_to) as q_minus4 from s)
+select symbol, period_to as quarter_end, filing_date, broadcast_date, consolidated, eps, eps_prev, prev_src, surprise, std4, n_prior,
+       case when n_prior = 4 and q_minus4 between period_to - 400 and period_to - 340 and std4 is not null and std4 > 0 and surprise is not null then surprise / std4 end as sue,
+       case when surprise is null then 'no_prev_eps' when n_prior < 4 or q_minus4 is null or q_minus4 not between period_to - 400 and period_to - 340 then 'history_short' when std4 is null or std4 = 0 then 'std_zero' else 'ok' end as sue_flag
+from w"""
 KEEP = re.compile(r"(EarningsLossPerShare|EarningsPerShare|^ProfitLossForPeriod$|^ProfitLoss$|^ProfitLossFromContinuingOperations$|^RevenueFromOperations$|^Income$|^OtherIncome$|^ProfitBeforeTax$|^ProfitLossBeforeTax$)")
 
 
@@ -50,6 +69,7 @@ def ensure_schema(conn) -> None:
     with conn.cursor() as cur:
         for s in DDL:
             cur.execute(s)
+        cur.execute(SUE_VIEW)
     conn.commit()
 
 
@@ -423,6 +443,31 @@ def coverage(conn) -> dict:
     return {"filings": a[0], "parsed_ok": a[1], "pending": a[2], "symbols_ok": a[3]}
 
 
+def sue_coverage(conn) -> dict:
+    """The SUE coverage gate (owner order 18 Dec: interim test at 50 %, final at 80 %). Denominator = distinct (symbol, quarter end) NSE listed with a quarter-length period (80-100 days) in the listing so far, over
+    ALL symbols and over the current 533-name universe; numerator = rows of `sue_quarterly` with a computed SUE. `listing_complete` is true when the listing ledger spans XBRL_BACK_FROM..today: before that the
+    percentage is of an incomplete denominator and the gate is NOT evaluated."""
+    with conn.cursor() as cur:
+        cur.execute("""select count(*), count(*) filter (where k.symbol is not null) from (select distinct symbol, period_to from results_filings where period_to - period_from between 80 and 100) q
+                       left join symbols k on k.symbol = q.symbol""")
+        n_all, n_uni = cur.fetchone()
+        cur.execute("select count(*), count(*) filter (where sue_flag = 'ok'), count(*) filter (where eps is not null) from sue_quarterly")
+        n_q, n_sue, n_eps = cur.fetchone()
+        cur.execute("""select count(*) filter (where k.symbol is not null) from sue_quarterly s left join symbols k on k.symbol = s.symbol where s.sue_flag = 'ok'""")
+        n_sue_uni = cur.fetchone()[0]
+        cur.execute("select min(win_start), max(win_end), count(*) from results_windows")
+        w0, w1, nw = cur.fetchone()
+    back = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
+    complete = bool(w0 and w1 and w0 <= back + timedelta(days=31) and w1 >= date.today() - timedelta(days=31))
+    pct_all = round(100.0 * n_sue / n_all, 1) if n_all else 0.0
+    pct_uni = round(100.0 * n_sue_uni / n_uni, 1) if n_uni else 0.0
+    gate = None if not complete else ("final_80" if min(pct_all, pct_uni) >= 80 else "interim_50" if min(pct_all, pct_uni) >= 50 else "below_50")
+    out = {"listed_symbol_quarters": n_all, "listed_universe": n_uni, "with_eps": n_eps, "with_sue": n_sue, "with_sue_universe": n_sue_uni, "pct_all": pct_all, "pct_universe": pct_uni,
+           "listing_complete": complete, "listing_span": f"{w0}..{w1}", "gate": gate}
+    log.info("SUE|COVERAGE %s", json.dumps(out, default=str, separators=(",", ":")))
+    return out
+
+
 def run_job() -> dict:
     if not enabled():
         return {"skipped": "XBRL_FETCH=off"}
@@ -468,6 +513,11 @@ def run_job() -> dict:
             fetch_pending(conn, cli.session)
             c = coverage(conn)
             log.info("XBRL|COVERAGE %s", ";".join(f"{k}={v}" for k, v in c.items()))
+            try:
+                c["sue"] = sue_coverage(conn)
+            except Exception as exc:                                                # noqa: BLE001
+                conn.rollback()
+                log.error("XBRL|ERROR sue coverage: %s: %s", type(exc).__name__, str(exc)[:160])
             return c
         finally:
             conn.close()
