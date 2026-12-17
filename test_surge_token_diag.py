@@ -134,5 +134,30 @@ except ModuleNotFoundError as exc:
     check("scheduler wiring test needs apscheduler", False, str(exc))
 check("nothing else in the engine reads the variable (only this diagnostic and upstox_client, the token store of 14 Dec evening, R-66)", all("UPSTOX_ANALYTICS_TOKEN" not in open(f).read() for f in os.listdir(".") if f.endswith(".py") and not f.startswith("test_") and f not in ("surge_token_diag.py", "upstox_client.py")))
 
+print("6. Phase 3 item 3 (17 Dec): the two 15-minute history probes, separate from the three of R-65")
+fresh()
+calls6 = []
+check("unset: run_min15 and start_background_min15 do nothing", TD.run_min15({}, lambda u, h: calls6.append(u)) is None and TD.start_background_min15({}, lambda u, h: calls6.append(u)) is None and not calls6 and not cap.lines)
+fresh()
+seen6 = []
+lines6 = TD.run_min15({"UPSTOX_ANALYTICS_TOKEN": TOKEN}, lambda url, headers: seen6.append(url) or R(200, '{"status":"success","data":{"candles":[]}}'))
+check("two GETs on the minutes/15 V3 endpoint (the last ten days and February 2022), tags MIN15_RECENT and MIN15_2022",
+      seen6 == ["https://api.upstox.com/v3/historical-candle/NSE_EQ%7CINE002A01018/minutes/15/2026-12-11/2026-12-01", "https://api.upstox.com/v3/historical-candle/NSE_EQ%7CINE002A01018/minutes/15/2022-02-28/2022-02-01"]
+      and [l.split("|")[2] for l in lines6] == ["MIN15_RECENT", "MIN15_2022"], str(seen6))
+check("once per process: a second run_min15 makes no call", TD.run_min15({"UPSTOX_ANALYTICS_TOKEN": TOKEN}, lambda u, h: seen6.append(u) or R(200, "{}")) is None and len(seen6) == 2)
+fresh()
+lines6b = TD.run_min15({"UPSTOX_ANALYTICS_TOKEN": TOKEN}, lambda url, headers: R(403, "x" * 50 + TOKEN))
+check("the token never reaches a log line and a 403 is a logged status", all(TOKEN not in l and "|status=403|" in l for l in lines6b), str(lines6b))
+fresh()
+
+
+def boom6(url, headers):
+    raise RuntimeError("down")
+
+
+th6 = TD.start_background_min15({"UPSTOX_ANALYTICS_TOKEN": TOKEN}, boom6)
+th6.join(5)
+check("a failing probe is a status=error line, the thread ends cleanly, and the R-65 run() is unaffected (still three calls)", not th6.is_alive() and len(cap.lines) == 2 and all("status=error" in l for l in cap.lines) and len(TD.ENDPOINTS) == 3)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

@@ -34,8 +34,17 @@ ENDPOINTS = (
     ("INTRADAY", f"/v3/historical-candle/intraday/{KEY}/days/1"),
 )
 
+# PHASE 3 ITEM 3 (owner order 17 Dec 2026): does the Analytics Token read 15-minute HISTORICAL candles (the intraday store behind Layer 12's U-curve, the event-desk 15-minute high and the ORB tests)?
+# Two read-only GETs, once per process, separate from the three above (R-65 stays exactly three calls): the last ten days, and one month of early 2022 (Upstox documents minute data from
+# January 2022, one month per request for 1 to 15 minute intervals). Log tags SURGE|TOKEN|MIN15_RECENT and SURGE|TOKEN|MIN15_2022; status and the first 100 characters only.
+MIN15_ENDPOINTS = (
+    ("MIN15_RECENT", f"/v3/historical-candle/{KEY}/minutes/15/2026-12-11/2026-12-01"),
+    ("MIN15_2022", f"/v3/historical-candle/{KEY}/minutes/15/2022-02-28/2022-02-01"),
+)
+
 _lock = threading.Lock()
 _done = False
+_done_min15 = False
 
 
 def token(env=None) -> str | None:
@@ -89,6 +98,46 @@ def run(env=None, get=None) -> list[str] | None:
     return lines
 
 
+def run_min15(env=None, get=None) -> list[str] | None:
+    """The two 15-minute history probes (see MIN15_ENDPOINTS). Same rules as run(): no token = nothing, once per process, every failure is a result."""
+    global _done_min15
+    tok = token(env)
+    if tok is None:
+        return None
+    with _lock:
+        if _done_min15:
+            return None
+        _done_min15 = True
+    get = get or _default_get
+    headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+    lines = []
+    for tag, path in MIN15_ENDPOINTS:
+        try:
+            resp = get(f"{BASE}{path}", headers)
+            line = f"SURGE|TOKEN|{tag}|status={resp.status_code}|body_prefix={_prefix(getattr(resp, 'text', ''), tok)}"
+        except Exception as exc:                                  # noqa: BLE001
+            line = f"SURGE|TOKEN|{tag}|status=error|body_prefix={type(exc).__name__}"
+        lines.append(line)
+        log.info("%s", line)
+    return lines
+
+
+def start_background_min15(env=None, get=None) -> threading.Thread | None:
+    """Daemon thread for run_min15; None when the variable is unset."""
+    if token(env) is None:
+        return None
+    t = threading.Thread(target=_safe_run_min15, args=(env, get), name="surge-token-diag-min15", daemon=True)
+    t.start()
+    return t
+
+
+def _safe_run_min15(env, get) -> None:
+    try:
+        run_min15(env, get)
+    except Exception:                                             # noqa: BLE001
+        log.exception("SURGE|TOKEN|MIN15 probe failed (scanner unaffected)")
+
+
 def start_background(env=None, get=None) -> threading.Thread | None:
     """Start the diagnostic in a daemon thread; None when the variable is unset (no thread, no calls, no log lines)."""
     if token(env) is None:
@@ -106,6 +155,7 @@ def _safe_run(env, get) -> None:
 
 
 def _reset_for_tests() -> None:
-    global _done
+    global _done, _done_min15
     with _lock:
         _done = False
+        _done_min15 = False

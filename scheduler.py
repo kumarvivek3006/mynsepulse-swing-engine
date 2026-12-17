@@ -649,6 +649,7 @@ def start() -> BackgroundScheduler | None:
     try:                                              # Analytics Token diagnostic (R-65): only when the Analytics Token variable is set; three read-only GETs once per process in a daemon thread
         import surge_token_diag
         surge_token_diag.start_background()
+        surge_token_diag.start_background_min15()                 # Phase 3 item 3 (17 Dec): two read-only 15-minute history probes, once per process
     except Exception:                                 # noqa: BLE001
         log.exception("SURGE|TOKEN diagnostic could not start (scheduler unaffected)")
     for slot, (hhmm, fn) in SLOTS.items():
@@ -748,6 +749,18 @@ def start() -> BackgroundScheduler | None:
         data_integrity.schedule_extend(_scheduler, _guarded, IST)      # only with DQ_EXTEND_HISTORY=on
     except Exception:                                 # noqa: BLE001
         log.exception("adjustment_check not scheduled (live scheduler unaffected)")
+
+    try:                                              # Phase 3 item 1 (17 Dec 2026): one-shot ISIN / instrument-key repair for a symbol whose key died at a face-value split (JSWDULUX); SYMBOL_REPAIR=off disables
+        import symbol_repair
+        symbol_repair.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("symbol_repair not scheduled (live scheduler unaffected)")
+
+    try:                                              # Phase 3 item 2 (17 Dec 2026): events calendar (NSE board meetings = earnings dates); nothing in the live report reads it; EVENTS_SYNC=off disables
+        import events_calendar
+        events_calendar.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("events_calendar not scheduled (live scheduler unaffected)")
 
     try:                                              # Surge shadow rows (SURGE_P0_PERSIST=on only): flush + 90-day cleanup; isolated like the others
         import surge_shadow_store
