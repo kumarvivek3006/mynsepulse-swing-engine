@@ -20,6 +20,7 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 
 log = logging.getLogger("xbrl")
@@ -366,13 +367,138 @@ def mark(conn, symbol: str, seq: str, status: str) -> None:
     conn.commit()
 
 
-def fetch_pending(conn, session, max_requests: int | None = None, sleep: float | None = None) -> dict:
+class _Gate:
+    """One shared request-spacing gate for every fetch worker: request STARTS are at least `gap` seconds apart (XBRL_MAX_RPS caps the combined rate, whatever the worker count)."""
+
+    def __init__(self, gap: float):
+        self.gap, self.lock, self.next = max(0.0, gap), threading.Lock(), 0.0
+
+    def wait(self) -> None:
+        with self.lock:
+            now = time.monotonic()
+            t = max(now, self.next)
+            self.next = t + self.gap
+        if t > now:
+            time.sleep(t - now)
+
+
+def _fetch_one(item, session, gate, ctl, sleep):
+    """One filing, in a worker thread: the HTTP fetch and the in-memory parse ONLY (no database access). Returns (symbol, seq, status, facts); a status of retry / throttled / skipped means 'leave it pending'."""
+    sym, seq, raw, pfrom, pto = item
+    if ctl["stop"].is_set():
+        return sym, seq, "skipped", None
+    url = url_of(raw)
+    if url is None:
+        return sym, seq, "no_url", None
+    try:
+        gate.wait()
+        r = session.get(url, timeout=30)
+        if r.status_code == 404 and alt_url(raw):
+            gate.wait()
+            r = session.get(alt_url(raw), timeout=30)
+    except Exception as exc:                                                        # noqa: BLE001
+        with ctl["lock"]:
+            ctl["bad"] += 1
+            bad = ctl["bad"]
+        log.error("XBRL|ERROR fetch %s %s: %s", sym, seq, type(exc).__name__)
+        if bad >= 8:
+            ctl["why"] = "8 consecutive network errors"
+            ctl["stop"].set()
+        time.sleep(sleep)
+        return sym, seq, "retry", None
+    if r.status_code in (403, 429):
+        with ctl["lock"]:
+            ctl["bad"] += 1
+            bad = ctl["bad"]
+        if bad >= 8:
+            ctl["why"] = f"8 consecutive {r.status_code}"
+            ctl["stop"].set()
+        time.sleep(max(sleep, 2.0) * min(bad, 5))
+        return sym, seq, "throttled", None
+    with ctl["lock"]:
+        ctl["bad"] = 0
+    if r.status_code == 404:
+        return sym, seq, "http_404", None
+    if r.status_code != 200:
+        return sym, seq, f"http_{r.status_code}", None
+    try:
+        p = parse_xbrl(r.content, (pfrom, pto))
+    except ValueError:
+        return sym, seq, "bad_xml", None
+    facts = slim(p["facts"])
+    if not [f for f in facts if "PerShare" in f[0]]:
+        return sym, seq, "no_eps", None
+    time.sleep(sleep)
+    return sym, seq, "ok", facts
+
+
+def _db_mb(conn) -> float:
+    with conn.cursor() as cur:
+        cur.execute("select pg_database_size(current_database()) / 1048576.0")
+        v = float(cur.fetchone()[0])
+    conn.commit()
+    return v
+
+
+def _fetch_parallel(conn, session, todo: list, workers: int, workers_rest: int, sleep: float, st: dict) -> list:
+    """Owner-approved (18 Dec 2026): 2-3 parallel fetch workers, universe first. Workers fetch and parse; THIS thread does every database write. Conditions: the combined request rate stays under XBRL_MAX_RPS (default 2.0 a second);
+    the 533-name universe is fetched before the other symbols (the queue order of PENDING; `workers_rest` workers for the rest); the database size is read every chunk, and above XBRL_PARALLEL_MAX_DB_MB (440) the run drops to
+    the single sequential worker (and XBRL_MAX_DB_MB 450 stops fetching altogether). Returns the items still to do sequentially (empty unless the size pause fired)."""
+    try:
+        gap = 1.0 / max(0.1, float(os.environ.get("XBRL_MAX_RPS", "2.0") or 2.0))
+    except ValueError:
+        gap = 0.5
+    pause_mb = float(os.environ.get("XBRL_PARALLEL_MAX_DB_MB", "440") or 0)
+    with conn.cursor() as cur:
+        cur.execute("select symbol from symbols")
+        uni = {r[0] for r in cur.fetchall()}
+    conn.commit()
+    gate = _Gate(gap)
+    ctl = {"stop": threading.Event(), "lock": threading.Lock(), "bad": 0, "why": None}
+    chunk, i, n_uni = 120, 0, sum(1 for t in todo if t[0] in uni)
+    log.info("XBRL|PARALLEL start: %d to do (%d in the universe), workers %d (universe) / %d (rest), at most %.1f requests a second", len(todo), n_uni, workers, workers_rest, 1.0 / gap if gap else 0)
+    while i < len(todo):
+        w = workers if i < n_uni else workers_rest
+        part = todo[i:i + chunk] if i >= n_uni or i + chunk <= n_uni else todo[i:n_uni]
+        if w <= 1:
+            return todo[i:]                                                         # the rest runs through the sequential loop at its normal rate
+        if pause_mb and _db_mb(conn) > pause_mb:
+            log.error("XBRL|PARALLEL|PAUSED database over XBRL_PARALLEL_MAX_DB_MB=%.0f: the remaining %d filings run at the normal single-worker rate", pause_mb, len(todo) - i)
+            st["parallel_paused"] = True
+            return todo[i:]
+        with ThreadPoolExecutor(max_workers=w) as ex:
+            results = list(ex.map(lambda it: _fetch_one(it, session, gate, ctl, sleep), part))
+        for sym, seq, status, facts in results:
+            if status in ("retry", "throttled", "skipped"):
+                continue
+            if status == "ok":
+                st["facts"] += store_facts(conn, sym, seq, facts)
+                st["ok"] += 1
+            elif status == "no_eps":
+                st["no_eps"] += 1
+            elif status == "bad_xml":
+                st["bad_xml"] += 1
+            elif status.startswith("http_"):
+                st["http_other"] += 1
+            mark(conn, sym, seq, status)
+        i += len(part)
+        if ctl["stop"].is_set():
+            st["stopped"] = ctl["why"] or "stopped"
+            return []
+    return []
+
+
+def fetch_pending(conn, session, max_requests: int | None = None, sleep: float | None = None, workers: int | None = None) -> dict:
     max_requests = int(os.environ.get("XBRL_MAX_REQUESTS", "2500")) if max_requests is None else max_requests
     sleep = float(os.environ.get("XBRL_SLEEP", "0.4")) if sleep is None else sleep
     with conn.cursor() as cur:
         cur.execute(PENDING, (max_requests,))
         todo = cur.fetchall()
     st = {"todo": len(todo), "ok": 0, "no_eps": 0, "http_other": 0, "bad_xml": 0, "facts": 0, "stopped": None}
+    workers = int(os.environ.get("XBRL_WORKERS", "3") or 1) if workers is None else workers
+    if workers > 1 and todo:
+        rest = int(os.environ.get("XBRL_WORKERS_REST", str(workers)) or workers)
+        todo = _fetch_parallel(conn, session, todo, min(workers, 4), min(rest, 4), sleep, st)
     streak = 0
     shown = 0
     for sym, seq, raw, pfrom, pto in todo:

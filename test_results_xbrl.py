@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging, os, sys
 from datetime import date
 os.environ.setdefault("DATABASE_URL", "postgresql://postgres@127.0.0.1:55432/eng")
+os.environ["XBRL_WORKERS"] = "1"                    # the sequential checks below run the single-worker path; the parallel path is section 3b
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ingest
 import results_xbrl as RX
@@ -128,6 +129,54 @@ st4 = RX.fetch_pending(conn, S403(), max_requests=20, sleep=0)
 check("a wall of 403s stops the run too", st4["stopped"] and "403" in st4["stopped"])
 cv = RX.coverage(conn)
 check("coverage reports filings / ok / pending / symbols", cv["filings"] == 16 and cv["parsed_ok"] == 0 and cv["pending"] >= 1, str(cv))
+print("3b. parallel fetch workers (owner-approved 18 Dec: 2-3 workers, universe first, rate-capped, paused by database size)")
+import threading as _th, time as _tm
+from datetime import date as _date
+with conn.cursor() as cur:
+    cur.execute("update results_filings set fetch_status = 'skip' where fetch_status is null")
+    cur.execute("delete from results_filings where symbol like 'P%' or symbol like 'Q%'")
+    for i in range(18):
+        cur.execute("insert into symbols (symbol, is_active, series) values (%s, true, 'EQ') on conflict do nothing", (f"P{i}",))
+        cur.execute("insert into results_filings (symbol, seq_number, period_from, period_to, consolidated, xbrl_url) values (%s,'1','2026-07-01','2026-09-30',true,%s)", (f"P{i}", f"/c/P{i}.xml"))
+    for i in range(6):
+        cur.execute("insert into results_filings (symbol, seq_number, period_from, period_to, consolidated, xbrl_url) values (%s,'1','2026-07-01','2026-09-30',true,%s)", (f"Q{i}", f"/c/Q{i}.xml"))
+conn.commit()
+class PSess:
+    def __init__(self, code=200): self.calls, self.lock, self.code, self.main = [], _th.Lock(), code, _th.get_ident(); self.threads = set()
+    def get(self, url, timeout=None):
+        with self.lock: self.calls.append((_tm.monotonic(), url)); self.threads.add(_th.get_ident())
+        return Resp(self.code, XML3.encode() if self.code == 200 else b"")
+os.environ["XBRL_MAX_RPS"] = "50"
+P = PSess(); cap.lines.clear()
+stp = RX.fetch_pending(conn, P, max_requests=100, sleep=0, workers=3)
+order = [u.split("/")[-1] for _, u in sorted(P.calls)]
+with conn.cursor() as cur:
+    cur.execute("select count(*) filter (where fetch_status='ok'), count(*) filter (where fetch_status is null) from results_filings where symbol like 'P%' or symbol like 'Q%'"); n_ok, n_null = cur.fetchone()
+    cur.execute("select count(*) from results_eps where symbol like 'P%' or symbol like 'Q%'"); n_eps = cur.fetchone()[0]
+check("three workers fetched and stored all 24 filings (18 universe + 6 outside), one EPS fact each, nothing left pending", stp["ok"] == 24 and n_ok == 24 and n_null == 0 and n_eps == 24 and stp["stopped"] is None, str((stp, n_ok, n_null, n_eps)))
+check("more than one thread fetched, and the universe is fetched BEFORE the symbols outside it", len(P.threads) > 1 and max(i for i, n in enumerate(order) if n.startswith("P")) < min(i for i, n in enumerate(order) if n.startswith("Q")), str(order))
+with conn.cursor() as cur:
+    cur.execute("update results_filings set fetch_status = null where symbol like 'P%' or symbol like 'Q%'"); cur.execute("delete from results_eps where symbol like 'P%' or symbol like 'Q%'")
+conn.commit()
+os.environ["XBRL_MAX_RPS"] = "20"
+P2 = PSess(); RX.fetch_pending(conn, P2, max_requests=100, sleep=0, workers=3)
+ts = sorted(t for t, _ in P2.calls); gaps = [b - a for a, b in zip(ts, ts[1:])]
+check("the shared gate holds the combined request rate: every request starts at least 1/XBRL_MAX_RPS (50 ms, minus timer slack) after the previous", len(ts) == 24 and min(gaps) >= 0.04, str(min(gaps)))
+with conn.cursor() as cur:
+    cur.execute("update results_filings set fetch_status = null where symbol like 'P%' or symbol like 'Q%'"); cur.execute("delete from results_eps where symbol like 'P%' or symbol like 'Q%'")
+conn.commit()
+P3 = PSess(403); cap.lines.clear()
+st5 = RX.fetch_pending(conn, P3, max_requests=100, sleep=0, workers=3)
+with conn.cursor() as cur:
+    cur.execute("select count(*) from results_filings where (symbol like 'P%' or symbol like 'Q%') and fetch_status is not null"); n_marked = cur.fetchone()[0]
+check("a wall of 403s stops the parallel run, marks nothing, and says why", st5["stopped"] and "403" in st5["stopped"] and n_marked == 0, str((st5["stopped"], n_marked)))
+os.environ["XBRL_PARALLEL_MAX_DB_MB"] = "1"
+P4 = PSess(); cap.lines.clear()
+st6 = RX.fetch_pending(conn, P4, max_requests=100, sleep=0, workers=3)
+check("above XBRL_PARALLEL_MAX_DB_MB the parallel workers pause (error log) and the run finishes on the single sequential worker, all filings done", st6.get("parallel_paused") is True and st6["ok"] == 24 and len(P4.threads) == 1 and any("XBRL|PARALLEL|PAUSED" in x for x in cap.lines), str((st6, len(P4.threads))))
+os.environ.pop("XBRL_PARALLEL_MAX_DB_MB"); os.environ.pop("XBRL_MAX_RPS")
+os.environ["XBRL_WORKERS"] = "1"
+check("workers default to 3 when XBRL_WORKERS is unset, and XBRL_WORKERS=1 is the old single-worker path", "XBRL_WORKERS\", \"3\"" in open(RX.__file__).read())
 os.environ["XBRL_FETCH"] = "off"
 check("XBRL_FETCH=off disables the job", RX.run_job() == {"skipped": "XBRL_FETCH=off"})
 os.environ.pop("XBRL_FETCH")
