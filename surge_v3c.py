@@ -633,7 +633,9 @@ def _d(x):
 def persist_event_tags(conn, out: dict) -> int:
     """One row per (as_of, symbol, horizon) for every surfaced Event-desk row of this report, self-creating. Never raises into the report."""
     rows = [(k, r) for k, r in COLLECT.items() if k[2] == "row" and r.get("earnings_tag")]
-    if not rows:
+    if not rows:                                                                        # a day with no Event-desk row is a result, not a failure: say so, so the log can tell the two apart
+        if earn_tag_on() and any_active():
+            log.info("%sEARN|SUMMARY|%s", LOG_PREFIX, json.dumps({"as_of": out.get("as_of"), "event_desk_rows_tagged": 0, "symbols_with_events_loaded": len(EVENT_DATES)}, separators=(",", ":")))
         return 0
     n = 0
     for k, r in rows:

@@ -38,6 +38,7 @@ DDL = ["""create table if not exists results_windows (win_start date primary key
             primary key (symbol, seq_number, fact, ctx_from, ctx_to))""",
        "alter table results_filings enable row level security", "alter table results_eps enable row level security"]
 
+PARSER_VERSION = "3"                                                                     # 1 = contexts by id only; 2 = OneD/FourD dated by prefix; 3 = + the listing's quarter when the file defines no context, one basic fact per quarter
 KEEP = re.compile(r"(EarningsLossPerShare|EarningsPerShare|^ProfitLossForPeriod$|^ProfitLoss$|^ProfitLossFromContinuingOperations$|^RevenueFromOperations$|^Income$|^OtherIncome$|^ProfitBeforeTax$|^ProfitLossBeforeTax$)")
 
 
@@ -160,7 +161,7 @@ def prefix_period(ref: str, raw_ctx: dict):
     return c.most_common(1)[0][0] if c else None
 
 
-def parse_xbrl(data: bytes | str) -> dict:
+def parse_xbrl(data: bytes | str, period: tuple | None = None) -> dict:
     """{'facts': [(name, ctx_from, ctx_to, value)], 'names': sorted element names with a contextRef (for the discovery log), 'contexts': n}. Only NON-dimensional DURATION contexts count (a segment figure is
     not the company's EPS); an element that is nil, empty or not a number is skipped. Raises ValueError on XML that does not parse."""
     try:
@@ -218,6 +219,8 @@ def parse_xbrl(data: bytes | str) -> dict:
             continue
         if ref not in ctx:                                                          # NSE files reference OneD / FourD without defining them: take the period from the file's own defined duration contexts that share the prefix
             per = prefix_period(ref, raw_ctx)                                        # (OneOperatingExpenses01D ... -> 'One'); a ref whose prefix has no dated context is skipped, never guessed
+            if per is None and ref == "OneD" and period and period[0] and period[1] and 80 <= (period[1] - period[0]).days <= 100:
+                per = (period[0], period[1])                                         # some files (Feb 2021 ones) define NO context at all: OneD is the filing's own quarter (the listing's fromDate..toDate); FourD stays undated and is skipped
             if per is None:
                 continue
             ctx[ref] = per
@@ -269,20 +272,63 @@ def alt_url(raw: str) -> str | None:
 
 
 # ---------------------------------------------------------------------------------------------- 3. the fetch loop
-PENDING = """select f.symbol, f.seq_number, f.xbrl_url from results_filings f
+PENDING = """select f.symbol, f.seq_number, f.xbrl_url, f.period_from, f.period_to from results_filings f
              where f.fetch_status is null and f.xbrl_url is not null and f.xbrl_url not in ('', '-')
                and (f.consolidated or not exists (select 1 from results_filings c where c.symbol = f.symbol and c.period_to = f.period_to and c.consolidated and c.xbrl_url is not null and c.xbrl_url not in ('', '-')))
              order by (exists (select 1 from symbols k where k.symbol = f.symbol)) desc, f.consolidated desc, f.period_to desc, f.symbol limit %s"""
 
 
-SLIM_NAMES = ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", "BasicEarningsLossPerShareFromContinuingOperations", "DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations",
-              "BasicEarningsPerShareAfterExtraordinaryItems", "BasicEarningsPerShareBeforeExtraordinaryItems", "DilutedEarningsPerShareAfterExtraordinaryItems")
+SLIM_NAMES = ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", "BasicEarningsPerShareAfterExtraordinaryItems", "BasicEarningsLossPerShareFromContinuingOperations", "BasicEarningsPerShareBeforeExtraordinaryItems")   # preference order
 
 
 def slim(facts: list) -> list:
-    """What the SUE needs and no more (the free database plan holds 500 MB): the three EPS names above, for QUARTER-length contexts only (80-100 days); the year, half-year and nine-month figures, profit and revenue
-    are not stored. The quarter and its year-earlier comparative are both in the same filing."""
-    return [f for f in facts if f[0] in SLIM_NAMES and 80 <= (f[2] - f[1]).days <= 100]
+    """What the SUE needs and no more (the free database plan holds 500 MB): ONE basic EPS per quarter-length context (80-100 days), the most inclusive name first (SLIM_NAMES order); diluted, the year,
+    half-year and nine-month figures, profit and revenue are not stored. Stored per context: the quarter, and the year-earlier comparative whenever the file dates it."""
+    best: dict = {}
+    for f in facts:
+        if f[0] in SLIM_NAMES and 80 <= (f[2] - f[1]).days <= 100:
+            k = (f[1], f[2])
+            if k not in best or SLIM_NAMES.index(f[0]) < SLIM_NAMES.index(best[k][0]):
+                best[k] = f
+    return list(best.values())
+
+
+def compact_eps(conn) -> int:
+    """One-time clean-up of rows stored before the one-fact-per-quarter rule: keep the preferred name per (filing, quarter), delete the rest. Idempotent."""
+    with conn.cursor() as cur:
+        cur.execute("""delete from results_eps where ctid in (
+                         select ctid from (select ctid, fact, row_number() over (partition by symbol, seq_number, ctx_from, ctx_to order by coalesce(array_position(%s::text[], fact), 99)) rn from results_eps) t
+                         where rn > 1 or fact <> all(%s::text[]))""", (list(SLIM_NAMES), list(SLIM_NAMES)))
+        n = cur.rowcount
+    conn.commit()
+    return n
+
+
+def record_db_size(conn) -> dict:
+    """The database size once per day (latest value of the day wins) with the five biggest tables, in `db_size_log`; warns at XBRL_WARN_DB_MB (425) and raises DBSIZE|ALERT at 450 MB (the free plan holds 500)."""
+    with conn.cursor() as cur:
+        cur.execute("create table if not exists db_size_log (day date primary key, mb numeric not null, top jsonb, eps_rows bigint, filings bigint, bhav_rows bigint, recorded_at timestamptz not null default now())")
+        cur.execute("alter table db_size_log enable row level security")
+        cur.execute("select pg_database_size(current_database()) / 1048576.0")
+        mb = float(cur.fetchone()[0])
+        cur.execute("""select jsonb_object_agg(relname, mb) from (select c.relname, round((pg_total_relation_size(c.oid) / 1048576.0)::numeric, 1) mb from pg_class c join pg_namespace n on n.oid = c.relnamespace
+                       where c.relkind = 'r' and n.nspname = current_schema() order by 2 desc limit 5) t""")
+        top = cur.fetchone()[0]
+        cnt = []
+        for t in ("results_eps", "results_filings", "bhav_px"):
+            try:
+                cur.execute(f"select count(*) from {t}")
+                cnt.append(cur.fetchone()[0])
+            except Exception:                                                       # noqa: BLE001
+                conn.rollback(); cnt.append(None)
+        cur.execute("""insert into db_size_log (day, mb, top, eps_rows, filings, bhav_rows) values ((now() at time zone 'Asia/Kolkata')::date, %s, %s::jsonb, %s, %s, %s)
+                       on conflict (day) do update set mb = excluded.mb, top = excluded.top, eps_rows = excluded.eps_rows, filings = excluded.filings, bhav_rows = excluded.bhav_rows, recorded_at = now()""",
+                    (round(mb, 1), json.dumps(top or {}), cnt[0], cnt[1], cnt[2]))
+    conn.commit()
+    warn, alert = float(os.environ.get("XBRL_WARN_DB_MB", "425") or 0), float(os.environ.get("XBRL_ALERT_DB_MB", "450") or 0)
+    lvl = "ALERT" if alert and mb >= alert else ("WARN" if warn and mb >= warn else "OK")
+    (log.error if lvl == "ALERT" else log.warning if lvl == "WARN" else log.info)("DBSIZE|%s %.0f MB of the 500 MB free plan; top=%s", lvl, mb, top)
+    return {"mb": round(mb, 1), "level": lvl}
 
 
 def store_facts(conn, symbol: str, seq: str, facts: list) -> int:
@@ -309,7 +355,7 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
     st = {"todo": len(todo), "ok": 0, "no_eps": 0, "http_other": 0, "bad_xml": 0, "facts": 0, "stopped": None}
     streak = 0
     shown = 0
-    for sym, seq, raw in todo:
+    for sym, seq, raw, pfrom, pto in todo:
         url = url_of(raw)
         if url is None:
             mark(conn, sym, seq, "no_url")
@@ -342,7 +388,7 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
             st["http_other"] += 1
         else:
             try:
-                p = parse_xbrl(r.content)
+                p = parse_xbrl(r.content, (pfrom, pto))
             except ValueError:
                 mark(conn, sym, seq, "bad_xml")
                 st["bad_xml"] += 1
@@ -388,6 +434,10 @@ def run_job() -> dict:
         conn = ingest.connect()
         try:
             ensure_schema(conn)
+            n_c = compact_eps(conn)
+            if n_c:
+                log.info("XBRL|COMPACT %d surplus EPS rows deleted (one basic fact per quarter is kept)", n_c)
+            record_db_size(conn)
             cap_mb = float(os.environ.get("XBRL_MAX_DB_MB", "450") or 0)
             with conn.cursor() as cur:
                 cur.execute("select pg_database_size(current_database()) / 1048576.0")
@@ -395,6 +445,16 @@ def run_job() -> dict:
             if cap_mb > 0 and size_mb > cap_mb:
                 log.error("XBRL|ERROR storage guard: database %.0f MB is over XBRL_MAX_DB_MB=%.0f (the free plan holds 500 MB); nothing fetched", size_mb, cap_mb)
                 return {"stopped": "storage guard", "db_mb": round(size_mb)}
+            with conn.cursor() as cur:                                              # a parser change re-queues the filings the OLD parser could not read (marked no_eps)
+                cur.execute("create table if not exists results_meta (k text primary key, v text)")
+                cur.execute("alter table results_meta enable row level security")
+                cur.execute("select v from results_meta where k = 'parser_version'")
+                got = cur.fetchone()
+                if not got or got[0] != PARSER_VERSION:
+                    cur.execute("update results_filings set fetch_status = null where fetch_status = 'no_eps'")
+                    log.info("XBRL|RESET parser version %s: %d no_eps filings queued again", PARSER_VERSION, cur.rowcount)
+                    cur.execute("insert into results_meta (k, v) values ('parser_version', %s) on conflict (k) do update set v = excluded.v", (PARSER_VERSION,))
+                conn.commit()
             with conn.cursor() as cur:                                              # nothing has ever parsed: the 'no_eps' marks come from a parser that did not work yet, so they are retried
                 cur.execute("select exists (select 1 from results_eps limit 1)")
                 if not cur.fetchone()[0]:

@@ -58,7 +58,14 @@ XML2 = """<?xml version="1.0"?>
 </xbrl>"""
 q = RX.parse_xbrl(XML2); g = {(n, a, b): v for n, a, b, v in q["facts"]}
 check("contexts that the file references but never defines (OneD, FourD) are dated from its defined contexts with the same prefix; an undated prefix (NineD) is skipped", g.get(("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", date(2021, 4, 1), date(2021, 6, 30))) == 3.59 and g.get(("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", date(2020, 4, 1), date(2020, 6, 30))) == 3.86 and not any(v == 9.9 for v in g.values()), str(g))
-check("the bank EPS names are kept by slim", len(RX.slim(q["facts"])) == 3 and any(f[0] == "BasicEarningsPerShareAfterExtraordinaryItems" for f in RX.slim(q["facts"])), str(RX.slim(q["facts"])))
+_b = [("BasicEarningsPerShareAfterExtraordinaryItems", date(2021, 4, 1), date(2021, 6, 30), 7.1), ("BasicEarningsPerShareBeforeExtraordinaryItems", date(2021, 4, 1), date(2021, 6, 30), 7.0), ("DilutedEarningsPerShareAfterExtraordinaryItems", date(2021, 4, 1), date(2021, 6, 30), 6.9)]
+check("the bank EPS names are kept by slim, and ONE basic fact per quarter (the most inclusive name; diluted and the lesser name are dropped)", RX.slim(_b) == [_b[0]] and len(RX.slim(q["facts"])) == 2, str(RX.slim(_b)))
+XML3 = """<?xml version="1.0"?><xbrl xmlns="http://www.xbrl.org/2003/instance" xmlns:in="http://x/in">
+ <in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations contextRef="OneD">2.03</in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations>
+ <in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations contextRef="FourD">4.56</in:BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations></xbrl>"""
+z1 = RX.parse_xbrl(XML3, (date(2020, 10, 1), date(2020, 12, 31))); z2 = RX.parse_xbrl(XML3, (date(2020, 4, 1), date(2020, 12, 31))); z3 = RX.parse_xbrl(XML3)
+check("a file with NO context at all: OneD takes the filing's own quarter from the listing, FourD stays undated (skipped); a nine-month or missing listing period gives nothing",
+      [(f[1], f[2], f[3]) for f in z1["facts"]] == [(date(2020, 10, 1), date(2020, 12, 31), 2.03)] and z2["facts"] == [] and z3["facts"] == [], (z1["facts"], z2["facts"]))
 try:
     RX.parse_xbrl(b"<not xml"); ok = False
 except ValueError:
@@ -188,6 +195,30 @@ finally:
 with conn.cursor() as cur:
     cur.execute("select fetch_status from results_filings where symbol = 'AAA' order by seq_number"); st_ = [r[0] for r in cur.fetchall()]
 check("while no EPS fact has ever been stored, filings marked no_eps are queued again by the next run (a bad parser must not poison them)", "no_eps" not in st_, st_)
+
+print("6. storage: one EPS per quarter, daily size log")
+with conn.cursor() as cur:
+    cur.execute("truncate results_eps")
+    for fct, v in (("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", 1.0), ("BasicEarningsLossPerShareFromContinuingOperations", 1.1), ("DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations", 0.9)):
+        cur.execute("insert into results_eps values ('AAA','101',%s,'2026-07-01','2026-09-30',%s)", (fct, v))
+    cur.execute("insert into results_eps values ('BBB','201','BasicEarningsPerShareBeforeExtraordinaryItems','2026-07-01','2026-09-30',2.0)")
+conn.commit()
+n = RX.compact_eps(conn)
+with conn.cursor() as cur:
+    cur.execute("select symbol, fact from results_eps order by 1")
+    left = cur.fetchall()
+check("compact_eps keeps one basic fact per filing quarter (the most inclusive name), a lone lesser name stays, diluted goes; a second call deletes nothing",
+      n == 2 and left == [("AAA", "BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations"), ("BBB", "BasicEarningsPerShareBeforeExtraordinaryItems")] and RX.compact_eps(conn) == 0, (n, left))
+cap.lines.clear()
+r = RX.record_db_size(conn); r2 = RX.record_db_size(conn)
+with conn.cursor() as cur:
+    cur.execute("select count(*), max(mb) from db_size_log"); nlog, mbx = cur.fetchone()
+check("record_db_size writes one row per day (the second call updates it), reports the level and logs a DBSIZE line", nlog == 1 and r["level"] in ("OK", "WARN", "ALERT") and float(mbx) > 0 and any("DBSIZE|" in l for l in cap.lines), (nlog, r, cap.lines))
+os.environ["XBRL_ALERT_DB_MB"] = "1"
+cap.lines.clear()
+r3 = RX.record_db_size(conn)
+os.environ.pop("XBRL_ALERT_DB_MB", None)
+check("a database over XBRL_ALERT_DB_MB raises DBSIZE|ALERT at error level", r3["level"] == "ALERT" and any(l.startswith("ERROR|DBSIZE|ALERT") for l in cap.lines), cap.lines)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
