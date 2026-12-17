@@ -1,10 +1,11 @@
 """
 surge_v3c.py — "v3 COMPLETE": the evidence-based logic gaps of the 17 Dec 2026 Phase 2 diagnosis, bridged in SHADOW (owner's order of 17 Dec 17:25 IST).
 
-MASTER SWITCH  SURGE_V3C = off | shadow   (default off).  `on` is REFUSED: it is logged at ERROR and treated as shadow.  There is no live effect in this module except the one explicit text
-switch SURGE_V3C_CARD=on (item k), which is never implied by the master and is off until the owner orders it.
+MASTER SWITCH  SURGE_V3C = off | shadow   (default off).  `on` is REFUSED: it is logged at ERROR and treated as shadow.  There are two live effects in this module, each only by its own explicit switch, never
+implied by the master: SURGE_V3C_CARD=on (item k, the card text) and SURGE_V3C_STOP=on (item a, owner's order of 17 Dec 22:07 IST: the wider stop and the cap fix, TREND DESK ONLY, see `live_stop`).
 Sub-switches (each off | shadow; unset follows the master):
-    a  SURGE_V3C_STOP    structural stop + a wider ATR buffer per desk (Event / Trend / Core); the cap reject becomes a size-down (or a raised cap): both outcomes are recorded
+    a  SURGE_V3C_STOP    structural stop + a wider ATR buffer per desk (Event / Trend / Core); the cap reject becomes a size-down (or a raised cap): both outcomes are recorded.  off | shadow | on:
+                         `on` applies it LIVE to Trend-desk rows only (Layer 13 stop - SURGE_V3C_STOP_K_TREND x ATR, the ladder re-based on the new R, no cap reject but a size-down)
     b  SURGE_V3C_REGIME  the regime playbook: risk-on breakout + pullback full; neutral pullback / reclaim only at 0.5-0.75R; risk-off cash (0.25R recorded as the alternative)
     c  SURGE_V3C_STAGE   stage-specific behaviour: Stage 1 small + wait for the 200-day reclaim; early Stage 2 full; late Stage 2 pullback, tighter targets, no chase; Stage 3 / 4 no long
     d  SURGE_V3C_ARCH    the setup tag drives the levels: A breakout, B pullback, C Wyckoff, D event gap, E pocket pivot, each with its own stop buffer and targets
@@ -75,11 +76,11 @@ def modes(env=None) -> dict:
     m = master(env)
     out = {}
     for k, name in ENV.items():
-        v = _clean(name, env.get(name), allow_on=(k == "card"))
+        v = _clean(name, env.get(name), allow_on=(k in ("card", "stop")))
         if k == "card":
             out[k] = v or ("shadow" if m == "shadow" else "off")
         else:
-            out[k] = v or m
+            out[k] = v or m                                                              # `on` is only ever an explicit sub-switch value (card, stop); an unset one follows the master (off | shadow)
     return out
 
 
@@ -132,6 +133,7 @@ COLLECT: dict = {}
 
 def begin() -> None:
     COLLECT.clear()
+    LIVE_COUNT.clear()
 
 
 def _put(rec: dict) -> None:
@@ -370,6 +372,85 @@ def cap_outcomes(plan: dict, hn: str, caps: dict) -> dict:
     return {"live_cap": cap, "over_live_cap": bool(risk > cap), "sizedown_factor": _r(min(1.0, cap / risk), 3), "raised_cap": raised, "over_raised_cap": bool(risk > raised)}
 
 
+# ---------------------------------------------------------------------------------------------- 1a LIVE (owner's order of 17 Dec 22:07 IST, SURGE_V3C_STOP=on, Trend desk only)
+LIVE_COUNT: dict = {}
+
+
+def live_desk(b, j: int, hn: str, caps: dict, stg, early: bool, rs_pct) -> str:
+    """The desk of a row, exactly as `annotate` reads it: the primary setup tag's archetype (A / B / E Trend, D Event, C Core); an untagged row is Trend (the 8,408 of 8,425 replayed trades)."""
+    import surge_taxonomy as TX
+    try:
+        tax = TX.assess(b, j, hn, caps, stg, early, rs_pct)
+    except Exception as exc:                                                            # noqa: BLE001
+        _err("taxonomy_live", "?", hn, exc)
+        return "trend"
+    tag = None if not tax or not tax["tags"] else tax["tags"][0]
+    return DESK_OF_ARCH.get(None if tag is None else tag["arch"]) or "trend"
+
+
+def widen_levels(lv: dict, b, j: int, hn: str, k: float) -> dict | None:
+    """The row's levels with the stop `k` ATR lower, as the replay did it (`variants`, k1.0): entry, T1 and T2 unchanged; the risk, R:R and the ladder rungs (which are multiples of R = entry - stop) re-based on the
+    new distance. The basis text carries no 'ATR' (surge_legs reads that word as 'a cap-derived stop'). None when the widened stop is not a valid level."""
+    atr = float(b.atr14[j])
+    entry, stop0 = float(lv["entry_price"]), float(lv["stop_price"])
+    t1, t2 = float(lv["t1_price"]), float(lv["t2_price"])
+    stop = _tick(stop0 - k * atr)
+    d = _tick(entry - stop)
+    if not (atr > 0 and stop > 0 and d > 0 and stop < stop0):
+        return None
+    out = dict(lv)
+    out.update(stop_price=stop, risk_pct=_r(100.0 * d / entry), rr_to_t1=_r((t1 - entry) / d), rr_to_t2=_r((t2 - entry) / d), stop_distance=_r(d), stop_atr=_r(d / atr),
+               stop_basis=f"{lv.get('stop_basis')} - {k:g} x buffer (v3c)")
+    if lv.get("trail_ladder") is not None:                                                # a structural (Layer 13) row: the ladder is built from R
+        import surge_layer13 as L13
+        lad = L13.trail_ladder(b, j, entry, d, hn)
+        out.update(trail_ladder=lad["steps"], trail_refs=lad["refs"], time_stop_sessions=lad["time_stop_sessions"], trail_plan_text=lad["text"])
+    return out
+
+
+def live_stop(lv: dict | None, b, j: int, hn: str, caps: dict, stg, early: bool, rs_pct, m: dict | None = None) -> tuple[dict | None, dict | None]:
+    """SURGE_V3C_STOP=on. (levels, info). Trend-desk rows only: the Layer 13 stop - STOP_K['trend'] x ATR (k = 1.0, the validated value); the live cap reject becomes a size-down (info['sizedown_factor'] =
+    min(1, live cap / new risk), applied to the row's size by `live_size`). A row of another desk, or one whose widened stop is invalid, is returned unchanged with info None. Never raises."""
+    m = modes() if m is None else m
+    if m.get("stop") != "on" or lv is None or any(lv.get(x) is None for x in ("entry_price", "stop_price", "t1_price", "t2_price")):
+        return lv, None
+    try:
+        desk = live_desk(b, j, hn, caps, stg, early, rs_pct)
+        if desk != "trend":
+            LIVE_COUNT["other_desk"] = LIVE_COUNT.get("other_desk", 0) + 1
+            return lv, None
+        k = STOP_K["trend"]
+        new = widen_levels(lv, b, j, hn, k)
+        if new is None:
+            LIVE_COUNT["invalid"] = LIVE_COUNT.get("invalid", 0) + 1
+            return lv, None
+        cap = caps.get(hn)
+        risk = float(new["risk_pct"])
+        factor = 1.0 if cap is None or risk <= 0 else min(1.0, float(cap) / risk)
+        info = {"k_atr": k, "desk": desk, "l13_stop": lv["stop_price"], "l13_risk_pct": lv.get("risk_pct"), "stop": new["stop_price"], "risk_pct": new["risk_pct"], "live_cap": cap,
+                "over_live_cap": bool(cap is not None and risk > float(cap)), "l13_over_cap": bool(cap is not None and lv.get("risk_pct") is not None and float(lv["risk_pct"]) > float(cap)),
+                "sizedown_factor": _r(factor, 3), "notional_x": _r(float(lv["risk_pct"]) / risk, 3) if risk > 0 and lv.get("risk_pct") else None}
+        LIVE_COUNT["applied"] = LIVE_COUNT.get("applied", 0) + 1
+        return new, info
+    except Exception as exc:                                                            # noqa: BLE001
+        _err("live_stop", "?", hn, exc)
+        LIVE_COUNT["error"] = LIVE_COUNT.get("error", 0) + 1
+        return lv, None
+
+
+def live_size(mult, info: dict | None):
+    """The row's R multiple after the cap size-down: mult x factor, but never taken under the floor (SIZE_FLOOR_R) by this step, and never raised."""
+    if info is None or mult is None or not _ok(mult) or float(mult) <= 0:
+        return mult
+    f = info.get("sizedown_factor")
+    if f is None or f >= 1.0:
+        return mult
+    new = float(mult) * float(f)
+    if new < SIZE_FLOOR_R:
+        new = min(float(mult), SIZE_FLOOR_R)
+    return round(new, 3)
+
+
 # ---------------------------------------------------------------------------------------------- the per-row annotation
 def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float, stg, early: bool, rs_pct, caps: dict, live_reject: bool = False, m: dict | None = None) -> dict | None:
     """The v3 shadow record of one surfaced row (or of a row the live risk cap rejected, `live_reject`). Logged compactly and collected; the row is never changed (except card = on)."""
@@ -394,7 +475,10 @@ def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float
     rec["desk"], rec["class"] = desk or "trend", klass
     try:                                                                                 # 1a + 1d levels and the cap
         if row.get("stop_price") is not None and row.get("entry_price") is not None and (m["stop"] != "off" or m["arch"] != "off"):
-            plan = plan_v3(row, b, j, desk, tag, m)
+            base_row = row
+            if row.get("v3c_live"):                                                         # the live stop is already applied to the row: the shadow plan starts from the Layer 13 stop, as validated
+                base_row = {**row, "stop_price": row["v3c_live"]["l13_stop"], "risk_pct": row["v3c_live"]["l13_risk_pct"]}
+            plan = plan_v3(base_row, b, j, desk, tag, m)
             rec["plan"] = plan
             if m["stop"] != "off":
                 rec["cap"] = cap_outcomes(plan, hn, caps)
@@ -477,6 +561,66 @@ def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float
 
 def _err(what: str, sym: str, hn: str, exc: Exception) -> None:
     log.error("%sERROR|%s %s/%s %s: %s", LOG_PREFIX, what, sym, hn, type(exc).__name__, str(exc)[:200])
+
+
+# ---------------------------------------------------------------------------------------------- the live stop's daily monitor (owner's week-1 monitoring plan)
+MON_TABLE = "surge_v3c_monitor"
+MON_DDL = f"""
+create table if not exists {MON_TABLE} (
+    as_of      date not null,
+    horizon    text not null,
+    stats      jsonb not null,
+    created_at timestamptz not null default now(),
+    primary key (as_of, horizon)
+);
+alter table {MON_TABLE} enable row level security;
+"""
+
+
+def live_stats(out: dict) -> dict:
+    """Per horizon, from the rows the report finally lists (ready, Core watchlist, background): how many carry the live stop, the risk distance before / after, the cap rejects avoided (rows the Layer 13 stop
+    would have had rejected today), the size-down, the notional ratio, and the heat (sum of the R multiples). Pure."""
+    res = {}
+    for hn, h in (out.get("horizons") or {}).items():
+        rows = [("ready", r) for r in (h.get("ready") or [])] + [("watchlist", r) for r in (h.get("watchlist") or [])] + [("background", r) for r in (h.get("background") or [])]
+        live = [(t, r) for t, r in rows if r.get("v3c_live")]
+
+        def med(xs):
+            xs = [float(x) for x in xs if x is not None]
+            return _r(float(np.median(xs)), 2) if xs else None
+        L = [r["v3c_live"] for _, r in live]
+        res[hn] = {"rows": len(rows), "live_rows": len(live), "not_trend_or_invalid": len(rows) - len(live), "ready": sum(1 for t, _ in rows if t == "ready"), "ready_live": sum(1 for t, _ in live if t == "ready"),
+                   "median_risk_pct_l13": med([x.get("l13_risk_pct") for x in L]), "median_risk_pct_live": med([x.get("risk_pct") for x in L]), "median_notional_x": med([x.get("notional_x") for x in L]),
+                   "cap_rejects_avoided": sum(1 for x in L if x.get("l13_over_cap")), "over_live_cap_sized_down": sum(1 for x in L if x.get("over_live_cap")),
+                   "mean_sizedown_factor": _r(float(np.mean([x["sizedown_factor"] for x in L])), 3) if L else None,
+                   "heat_r_ready": _r(sum(float(r.get("size_multiple") or 0) for t, r in rows if t == "ready"), 2), "heat_r_all": _r(sum(float(r.get("size_multiple") or 0) for _, r in rows), 2),
+                   "heat_r_ready_before_sizedown": _r(sum(float((r.get("v3c_live") or {}).get("size_before") or r.get("size_multiple") or 0) for t, r in rows if t == "ready"), 2)}
+    res["_counts"] = dict(LIVE_COUNT)
+    return res
+
+
+def live_monitor(conn, out: dict) -> dict | None:
+    """Log `SURGE|V3C|LIVE|{...}` and keep one row per (as_of, horizon) in surge_v3c_monitor (self-creating), only while SURGE_V3C_STOP=on. Never raises into the report."""
+    if modes().get("stop") != "on":
+        return None
+    st = live_stats(out)
+    log.info("%sLIVE|%s", LOG_PREFIX, json.dumps({"as_of": out.get("as_of"), **st}, sort_keys=True, separators=(",", ":"), default=str))
+    try:
+        if conn is not None and out.get("as_of"):
+            with conn.cursor() as cur:
+                cur.execute(MON_DDL)
+                for hn, v in st.items():
+                    if hn.startswith("_"):
+                        continue
+                    cur.execute(f"insert into {MON_TABLE} (as_of, horizon, stats) values (%s,%s,%s) on conflict (as_of, horizon) do update set stats = excluded.stats, created_at = now()", (out["as_of"], hn, json.dumps(v)))
+            conn.commit()
+    except Exception as exc:                                                            # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:                                                                # noqa: BLE001
+            pass
+        log.error("%sERROR|live monitor not stored: %s: %s", LOG_PREFIX, type(exc).__name__, str(exc)[:200])
+    return st
 
 
 # ---------------------------------------------------------------------------------------------- the day's batch step: allocation, final size, the summary line

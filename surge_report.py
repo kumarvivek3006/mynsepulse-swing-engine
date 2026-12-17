@@ -598,14 +598,20 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 continue
             if lvi["fallback"]:
                 c["l13_fallback"] += 1
-            if v3c_on and lv["risk_pct"] > RISK_CAP[hn]:                                  # v3 shadow: the row the live cap rejects, with its v3 plan (the size-down / raised cap counterfactual)
+            v3c_live = None
+            if v3c_m["stop"] == "on":                                                    # SURGE_V3C_STOP=on (owner 17 Dec 22:07 IST): Trend-desk rows take Layer 13 stop - k ATR; the cap reject becomes a size-down
+                lv_before = lv
+                lv, v3c_live = V3C.live_stop(lv, b, j, hn, RISK_CAP, st, bool(res["stage"].detail.get("early_stage2")), (res["rs"].detail.get("parts") or {}).get("universe"), v3c_m)
+                if v3c_live is not None:
+                    v3c_live["size_before"] = None
+            if v3c_on and v3c_live is None and lv["risk_pct"] > RISK_CAP[hn]:                                  # v3 shadow: the row the live cap rejects, with its v3 plan (the size-down / raised cap counterfactual)
                 try:
                     V3C.annotate({"symbol": s, "status": trig["status"], "score": _r(score, 1), "tier": tier, "entry_price": lv["entry_price"], "stop_price": lv["stop_price"], "t1_price": lv.get("t1_price"),
                                   "t2_price": lv.get("t2_price"), "trigger_type": (tt or {}).get("trigger_group") if tt_on else None}, res, ctx, i, hn, b, j, entry, st, bool(res["stage"].detail.get("early_stage2")),
                                  (res["rs"].detail.get("parts") or {}).get("universe"), RISK_CAP, live_reject=True, m=v3c_m)
                 except Exception:                                                        # noqa: BLE001
                     log.exception("SURGE|V3C|ERROR|reject %s/%s", s, hn)
-            if lv["risk_pct"] > RISK_CAP[hn]:
+            if v3c_live is None and lv["risk_pct"] > RISK_CAP[hn]:
                 rejects.append({"symbol": s, "horizon": hn, "status": trig["status"], "reason": "risk_pct_exceeds_cap", "risk_pct_cap_violated": True, "risk_pct": lv["risk_pct"], "cap_pct": RISK_CAP[hn],
                                 "stop_basis": lv["stop_basis"], "stop_atr": lv["stop_atr"], "atr14": lv["atr14"], "entry_price": lv["entry_price"], "score": _r(score, 1), "tier": tier,
                                 "would_pass_at": [h2 for h2 in S.HORIZONS if h2 != hn and (lv2 := levels_for(b, j, entry, h2, trig)[0]) is not None and lv2["risk_pct"] <= RISK_CAP[h2] and
@@ -647,26 +653,34 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 d1c["tier_c_lifted"] += lifted
             if coil_a is not None and (coil_via or conv):                                # COILING-admitted (or D1-converted and COILING) rows: the provisional coil size, never below the floor
                 mult = max(mult, coil_a["size"])
+            if v3c_live is not None:                                                     # SURGE_V3C_STOP=on: the cap size-down (the row is surfaced, never rejected, when its wider stop is over the live cap)
+                v3c_live["size_before"] = mult
+                mult = V3C.live_size(mult, v3c_live)
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
                          "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_f, **late_entry_fields(trig, {**lv, "entry_price": float(b.c[j])} if rb is not None else lv), **({"levels_basis": "breakout_day", "breakout_close": _r(rb["entry"])} if rb is not None else {}), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
                          "levels_method": lvi["method"], **({"phase1_levels": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")}} if lvi["method"] == "structural" else {}),
                          **({"l13": {k: v for k, v in lvi["l13"].items() if k not in ("entry_price",)}} if L13_MODE == "shadow" and lvi["l13"] else {}), "l13_fallback": lvi["fallback"],
-                         "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn],
+                         "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn], **({"v3c_live": v3c_live} if v3c_live is not None else {}),
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2),
                          **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted),
                          **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
             if conv:                                                                     # D1-LIVE sizing (owner's ruling 15 Dec 03:20 IST): a converted pre-trigger WATCHLIST row is sized at the floor, its natural size is `on_trigger_size`
                 D1L.cap_pre_trigger(rows[-1], mult_before, coil_a["size"] if (coil_a is not None and (coil_via or conv)) else None)
+                if v3c_live is not None and rows[-1].get("on_trigger_size") is not None:       # SURGE_V3C_STOP=on: the natural (on-trigger) size takes the same cap size-down
+                    rows[-1]["on_trigger_size"] = V3C.live_size(rows[-1]["on_trigger_size"], v3c_live)
             if inv_mode != "off" and trig["status"] == "watchlist":                      # R-72: each trigger leg carries its own levels and is checked against the close
                 try:
                     close_j = float(b.c[j])
                     first = "armed_buystop" if armed else (tt["trigger_group"] if tt_on and tt["trigger_group"] != "pullback_20ema" else "pivot_break" if tt_on else "legacy_52w_breakout")
-                    legs = [LEGS.make_leg(first, lv, close_j, RISK_CAP[hn], inv_cap)]
+                    leg_cap = RISK_CAP[hn] if v3c_live is None else 1e9                    # SURGE_V3C_STOP=on: no cap invalidation (a size-down instead)
+                    legs = [LEGS.make_leg(first, lv, close_j, leg_cap, inv_cap)]
                     if tt_on and tt.get("pullback_zone"):
                         lv_pb, _ = levels_for(b, j, float(tt["pullback_zone"]["reclaim"]), hn, trig)
-                        legs.append(LEGS.make_leg("pullback_reclaim", lv_pb, close_j, RISK_CAP[hn], inv_cap))
+                        if v3c_live is not None and lv_pb is not None:
+                            lv_pb = V3C.widen_levels(lv_pb, b, j, hn, v3c_live["k_atr"]) or lv_pb
+                        legs.append(LEGS.make_leg("pullback_reclaim", lv_pb, close_j, leg_cap, inv_cap))
                     if inv_mode == "on":
                         LEGS.apply(rows[-1], legs)
                     elif not any(g["valid"] for g in legs):
@@ -888,6 +902,11 @@ def run(conn=None, trigger: str = "manual") -> dict:
             LV.annotate_report(conn, out)
         except Exception:                                                              # noqa: BLE001
             log.exception("SURGE|LEVELS|ERROR annotate (the report is stored without the level annotations)")
+        try:                                                                           # 17 Dec (owner): WEAK_CONVICTION, the bottom third of the conviction ranking (SURGE_WEAK_CONV off | shadow | on); never able to fail the report
+            import surge_weak as WK
+            WK.apply(out)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|WEAK|ERROR (the report is stored without the weak-conviction marks)")
         if TRI.mode() != "off":                                                        # the three tiers (owner 15 Dec 04:12 IST); never able to fail the report: on an error the report is stored with every row in `watchlist`
             try:
                 TRI.apply(conn, out)
@@ -896,6 +915,10 @@ def run(conn=None, trigger: str = "manual") -> dict:
             except Exception:                                                          # noqa: BLE001
                 conn.rollback()
                 log.exception("SURGE|TRIAGE|ERROR (the report is stored without the three tiers)")
+        try:                                                                           # SURGE_V3C_STOP=on: the live stop's daily monitor (log + surge_v3c_monitor); never able to fail the report
+            V3C.live_monitor(conn, out)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|V3C|ERROR|live monitor")
         last = ctx.day(len(ctx.panels.cal) - 1)
         out["stale"] = (datetime.now(timezone.utc).date() - last).days > STALE_DAYS
         out["state"] = "done"

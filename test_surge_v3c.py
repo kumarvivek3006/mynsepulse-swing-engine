@@ -236,5 +236,56 @@ check("with the card in shadow the live text is unchanged and the corrected text
 for kk in list(os.environ):
     if kk.startswith("SURGE_V3C"):
         os.environ.pop(kk)
+
+print("5. SURGE_V3C_STOP=on: the live wider stop, Trend desk only (owner 17 Dec 22:07 IST)")
+for kk in list(os.environ):
+    if kk.startswith("SURGE_V3C"):
+        os.environ.pop(kk)
+check("STOP=on is accepted as its own sub-switch; the master `on` is still refused; the master alone never turns the stop on",
+      V.modes({"SURGE_V3C_STOP": "on"})["stop"] == "on" and V.modes({"SURGE_V3C": "on"})["stop"] == "shadow" and V.modes({"SURGE_V3C": "shadow"})["stop"] == "shadow" and V.modes({"SURGE_V3C": "shadow", "SURGE_V3C_STOP": "on"})["stop"] == "on")
+base_rows = {(hn, r["symbol"]): r for hn, h in R.compute(ctx70)["horizons"].items() for r in h["ready"] + h["watchlist"]}
+os.environ["SURGE_V3C_STOP"] = "on"
+cap.lines.clear()
+out_on = R.compute(ctx70)
+on_rows = {(hn, r["symbol"]): r for hn, h in out_on["horizons"].items() for r in h["ready"] + h["watchlist"]}
+live_rows = {k_: r for k_, r in on_rows.items() if r.get("v3c_live")}
+check("rows carry the live record; every row of the synthetic market is Trend desk", len(live_rows) == len(on_rows) > 0, f"{len(live_rows)} of {len(on_rows)}")
+check("no Trend row is lost: the set of surfaced rows is the same or larger", set(base_rows) <= set(on_rows))
+ok_levels = all(on_rows[k_]["stop_price"] < base_rows[k_]["stop_price"] and on_rows[k_]["entry_price"] == base_rows[k_]["entry_price"] and on_rows[k_]["t1_price"] == base_rows[k_]["t1_price"] and on_rows[k_]["t2_price"] == base_rows[k_]["t2_price"] for k_ in base_rows if k_ in on_rows)
+check("the stop is lower, the entry and both targets are unchanged", ok_levels)
+atr_ok = all(abs((base_rows[k_]["stop_price"] - on_rows[k_]["stop_price"]) - on_rows[k_]["atr14"]) <= 0.11 + 0.002 * on_rows[k_]["atr14"] for k_ in base_rows if k_ in on_rows)
+check("the stop moved by 1.0 ATR (to the tick)", atr_ok)
+rr_ok = all(abs(on_rows[k_]["risk_pct"] - 100.0 * (on_rows[k_]["entry_price"] - on_rows[k_]["stop_price"]) / on_rows[k_]["entry_price"]) < 0.02 for k_ in on_rows)
+check("risk_pct, rr_to_t1 and the ladder are re-based on the new stop distance", rr_ok and all(abs(on_rows[k_]["trail_ladder"][0]["trigger_price"] - (on_rows[k_]["entry_price"] + 2 * (on_rows[k_]["entry_price"] - on_rows[k_]["stop_price"]))) < 0.2 for k_ in on_rows if on_rows[k_].get("trail_ladder")), "")
+check("the basis text carries no 'ATR' (the cap-stop word) and says v3c", all("ATR" not in str(r["stop_basis"]) or "ATR" in str(base_rows[k_]["stop_basis"]) for k_, r in on_rows.items() if k_ in base_rows) and all("v3c" in r["stop_basis"] for r in live_rows.values()))
+check("size never rises, and falls only where the wider stop is over the live cap (never under the 0.25R floor by this step)",
+      all(on_rows[k_]["size_multiple"] <= base_rows[k_]["size_multiple"] + 1e-9 and (on_rows[k_]["size_multiple"] == base_rows[k_]["size_multiple"] or on_rows[k_]["v3c_live"]["over_live_cap"]) for k_ in base_rows if k_ in on_rows))
+check("a row over the live cap is surfaced, not rejected, and flagged not violated", all(r["risk_pct_cap_violated"] is False for r in on_rows.values()) and any(r["v3c_live"]["over_live_cap"] for r in on_rows.values()))
+check("the shadow plan starts from the Layer 13 stop (not the live one twice)", all(abs(V.COLLECT[(hn, s_, "row")]["plan"]["live_stop"] - V._tick(r["v3c_live"]["l13_stop"])) < 0.051 for (hn, s_), r in live_rows.items() if (hn, s_, "row") in V.COLLECT))
+out_on["as_of"] = out_on.get("as_of") or "2026-12-17"
+cap.lines.clear()
+V.live_monitor(None, out_on)
+check("the LIVE monitor line is logged with the stats (the report run calls it after triage); compute itself logged no ERROR", any("V3C|LIVE|" in x and '"live_rows"' in x for x in cap.lines) and not any("V3C|ERROR" in x for x in cap.lines))
+st_ = V.live_stats(out_on)
+check("the monitor counts the rows, the live rows, the notional ratio (about 0.6) and the heat", st_["near"]["live_rows"] > 0 and 0.4 < st_["near"]["median_notional_x"] < 0.9 and st_["near"]["heat_r_all"] is not None, str(st_["near"]))
+lvx = {"entry_price": 156.0, "stop_price": 150.0, "t1_price": 162.0, "t2_price": 168.0, "risk_pct": 3.85, "stop_basis": "swing low"}
+none_lv, none_info = V.live_stop(lvx, b, j, "near", CAPS, 2, False, 90.0, {"stop": "shadow"})
+check("with STOP=shadow or off, live_stop returns the levels untouched", none_lv is lvx and none_info is None)
+check("live_size: x factor, never under the floor by this step, never raised, 0 stays 0", V.live_size(1.0, {"sizedown_factor": 0.5}) == 0.5 and V.live_size(0.25, {"sizedown_factor": 0.5}) == 0.25 and V.live_size(0.4, {"sizedown_factor": 0.5}) == 0.25 and V.live_size(0.0, {"sizedown_factor": 0.5}) == 0.0 and V.live_size(1.0, None) == 1.0)
+os.environ.pop("SURGE_V3C_STOP")
+
+import surge_triggers as TG
+os.environ["SURGE_V3C_STOP"] = "on"
+it_live = {"horizon": "near", "row": {"trigger": {"status": "watchlist"}, "v3c_live": {"k_atr": 1.0}}}
+it_plain = {"horizon": "near", "row": {"trigger": {"status": "watchlist"}}}
+pk_live, note_live = TG.fire_levels(it_live, 156.0, b, j)
+pk_plain, note_plain = TG.fire_levels(it_plain, 156.0, b, j)
+check("the intraday fire of a row that carried the live stop gets the same buffer (stop lower by 1.0 ATR, targets as before) and no cap rejection",
+      pk_live is not None and pk_plain is not None and pk_live["lv"]["stop_price"] < pk_plain["lv"]["stop_price"] and abs((pk_plain["lv"]["stop_price"] - pk_live["lv"]["stop_price"]) - atr) <= 0.11 + 0.002 * atr
+      and pk_live["lv"]["t1_price"] == pk_plain["lv"]["t1_price"] and pk_live["v3c_live"]["at_fire"] and note_live is None, str((pk_live and pk_live["lv"]["stop_price"], pk_plain and pk_plain["lv"]["stop_price"], note_live)))
+check("a row without the live record is unchanged by the switch (the fire keeps the Layer 13 stop and the cap check)", pk_plain["v3c_live"] is None)
+os.environ.pop("SURGE_V3C_STOP")
+h_off = hashlib.sha256(json.dumps(R.compute(ctx70), default=str).encode()).hexdigest()
+check("with STOP unset again the report is the golden hash", h_off == GOLDEN, h_off)
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

@@ -174,6 +174,12 @@ def decide(row: dict, status: str, prior: dict | None, today: date) -> dict:
             out["event"] = {"kind": "demote", "why": [why], "previous": "core", "sessions_in_core": int(p.get("sessions_in_core") or 0), "to": "background"}
         return out
 
+    if status != "ready" and row.get("weak_conviction"):                               # 17 Dec (owner): the bottom third of conviction is never Core, even ARMED / WATCHING / near the trigger; at once, no hysteresis
+        out["missing"] = ["WEAK_CONVICTION: bottom third of today's conviction ranking (the bottom third earned 0.114R less than random stocks): Background only, not sized"] + list(missing)
+        out["would_be_core"] = bool(met)
+        r_ = background("weak conviction (bottom third of the conviction ranking)")
+        r_["badge"] = "WEAK_CONVICTION"
+        return r_
     if status == "ready":
         return core(met[0][1], [m[1] for m in met])
     if was_core and not exempt and bb >= FAIL_SESSIONS:
@@ -265,6 +271,7 @@ def apply(conn, out: dict, m: str | None = None, prior: dict | None = None, pers
     for hn, h in (out.get("horizons") or {}).items():
         events: list[dict] = []
         core_rows, bg_rows = [], []
+        weak_n = weak_would = weak_demoted = 0
         seen = set()
         for status, rows in (("ready", h.get("ready") or []), ("watchlist", h.get("watchlist") or [])):
             for r in rows:
@@ -273,6 +280,10 @@ def apply(conn, out: dict, m: str | None = None, prior: dict | None = None, pers
                 d = decide(r, status, prior.get((sym, hn)), today)
                 r["triage"] = badge(d, r)
                 recs.append({"symbol": sym, "horizon": hn, "tier": r.get("tier"), **d})
+                if status != "ready" and r.get("weak_conviction"):
+                    weak_n += 1
+                    weak_would += bool(d.get("would_be_core"))
+                    weak_demoted += bool(d.get("event"))
                 if d["event"]:
                     ev = {"symbol": sym, "horizon": hn, "as_of": str(today), **d["event"], "tier": r.get("tier"), "distance_to_trigger_pct": d["dist_pct"]}
                     events.append(ev)
@@ -292,6 +303,7 @@ def apply(conn, out: dict, m: str | None = None, prior: dict | None = None, pers
             log.info("SURGE|TRIAGE|DEMOTE|%s", json.dumps(ev, sort_keys=True, separators=(",", ":"), default=str))
         c = h.setdefault("counts", {})
         summ["horizons"][hn] = {"ready": len(h.get("ready") or []), "core": len(core_rows), "background": len(bg_rows), "promoted": sum(e["kind"] == "promote" for e in events), "demoted": sum(e["kind"] == "demote" for e in events),
+                                "weak_background": weak_n, "weak_would_have_been_core": weak_would, "weak_demoted_from_core": weak_demoted,
                                 "held": sum(1 for r in core_rows if r["triage"].get("held")), "by_reason": dict(Counter(r["triage"]["reason"] for r in core_rows)), "invalidated": (c.get("invalidated") or {}).get("rows", 0)}
         log.info("SURGE|TRIAGE|SUMMARY|%s", json.dumps({"h": hn, **summ["horizons"][hn]}, sort_keys=True, separators=(",", ":"), default=str))
         if m != "on":

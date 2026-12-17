@@ -132,7 +132,7 @@ try:
     check("scheduler.start starts the diagnostic after the SURGE|SWITCHES line, inside its own try/except", src.find("SURGE|SWITCHES") < i and "start_background" in src and "could not start (scheduler unaffected)" in src)
 except ModuleNotFoundError as exc:
     check("scheduler wiring test needs apscheduler", False, str(exc))
-check("nothing else in the engine reads the variable (only this diagnostic and upstox_client, the token store of 14 Dec evening, R-66)", all("UPSTOX_ANALYTICS_TOKEN" not in open(f).read() for f in os.listdir(".") if f.endswith(".py") and not f.startswith("test_") and f not in ("surge_token_diag.py", "upstox_client.py")))
+check("nothing else in the engine reads the variable (only this diagnostic, upstox_client and the 15-minute store min15_store.py (17 Dec), the token store of 14 Dec evening, R-66)", all("UPSTOX_ANALYTICS_TOKEN" not in open(f).read() for f in os.listdir(".") if f.endswith(".py") and not f.startswith("test_") and f not in ("surge_token_diag.py", "upstox_client.py", "min15_store.py")))
 
 print("6. Phase 3 item 3 (17 Dec): the two 15-minute history probes, separate from the three of R-65")
 fresh()

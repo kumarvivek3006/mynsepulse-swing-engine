@@ -246,9 +246,21 @@ def fire_levels(item: dict, entry: float, b, j) -> tuple[dict | None, str | None
     lv, lvi = R.levels_for(b, j, entry, hn, trig)
     if lv is None:
         return None, "no_levels_at_new_entry"
-    pack = _jsonable({"lv": lv, "method": lvi["method"], "fallback": lvi["fallback"],
+    live = None
+    rl = item["row"].get("v3c_live")
+    if rl:                                                                              # SURGE_V3C_STOP=on: the report row carried the wider Trend-desk stop, so the fire's levels get the same buffer (and the cap is a size-down)
+        import surge_v3c as V3C
+        if V3C.modes().get("stop") == "on":
+            w = V3C.widen_levels(lv, b, j, hn, float(rl.get("k_atr") or V3C.STOP_K["trend"]))
+            if w is not None:
+                cap = R.RISK_CAP[hn]
+                live = {**rl, "l13_stop": lv["stop_price"], "l13_risk_pct": lv.get("risk_pct"), "stop": w["stop_price"], "risk_pct": w["risk_pct"], "over_live_cap": bool(w["risk_pct"] > cap),
+                        "l13_over_cap": bool(lv.get("risk_pct") is not None and lv["risk_pct"] > cap), "sizedown_factor": round(min(1.0, cap / w["risk_pct"]), 3) if w["risk_pct"] else 1.0,
+                        "notional_x": round(float(lv["risk_pct"]) / w["risk_pct"], 3) if w["risk_pct"] and lv.get("risk_pct") else None, "at_fire": True}
+                lv = w
+    pack = _jsonable({"lv": lv, "v3c_live": live, "method": lvi["method"], "fallback": lvi["fallback"],
                       "phase1": {k: lvi["phase1"][k] for k in ("stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "stop_basis")} if lvi["method"] == "structural" and lvi["phase1"] else None})
-    if lv["risk_pct"] > R.RISK_CAP[hn]:
+    if live is None and lv["risk_pct"] > R.RISK_CAP[hn]:
         return pack, f"risk {lv['risk_pct']}% exceeds the {hn} cap of {R.RISK_CAP[hn]}% at the new entry"
     return pack, None
 
@@ -657,6 +669,8 @@ def promote(row: dict, st: dict, now: datetime) -> dict:
     pack = st["levels"]
     lv = pack["lv"]
     new = {**row, **lv}
+    if pack.get("v3c_live"):                                                            # SURGE_V3C_STOP=on: the fire's own widened levels replace the report-time record (the row's size is as the report sized it)
+        new["v3c_live"] = pack["v3c_live"]
     fired = _ist(st["trigger_fired_at"])
     entry, trig_px = st["entry_price"], st["trigger_price"]
     new["levels_method"] = pack["method"]
