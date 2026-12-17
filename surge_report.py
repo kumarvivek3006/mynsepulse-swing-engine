@@ -883,6 +883,10 @@ def run(conn=None, trigger: str = "manual") -> dict:
     out = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "trigger": trigger, "state": "running", "note": "End-of-day report on stored data. Not a trade signal."}
     try:
         ctx = SD.build_ctx(conn)
+        try:                                                                           # Event-desk earnings tag (shadow): results / board-event dates for the report's rows
+            V3C.load_events(conn)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|V3C|ERROR|load events")
 
         def is_holiday(d):                                                             # the fill date is an estimate: a failed calendar lookup falls back to weekdays only
             try:
@@ -919,6 +923,10 @@ def run(conn=None, trigger: str = "manual") -> dict:
             V3C.live_monitor(conn, out)
         except Exception:                                                              # noqa: BLE001
             log.exception("SURGE|V3C|ERROR|live monitor")
+        try:                                                                           # Event-desk earnings tag rows (shadow only); never able to fail the report
+            V3C.persist_event_tags(conn, out)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|V3C|ERROR|event tags")
         last = ctx.day(len(ctx.panels.cal) - 1)
         out["stale"] = (datetime.now(timezone.utc).date() - last).days > STALE_DAYS
         out["state"] = "done"

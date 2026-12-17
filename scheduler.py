@@ -774,6 +774,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("results_xbrl not scheduled (live scheduler unaffected)")
 
+    try:                                              # 17 Dec 2026 (R-96): PEAD shadow scanner on the reaction proxy (rows and forward marks only; every row tagged 'momentum proxy, not earnings surprise'); PEAD_SHADOW=off disables
+        import pead_scan
+        pead_scan.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("pead_scan not scheduled (live scheduler unaffected)")
+
     try:                                              # 17 Dec 2026 (R-97): survivor-free price history from the NSE bhavcopy archive (whole months, arrays per security); nothing in the live report reads it; BHAV_ARCHIVE=off disables
         import bhav_archive
         bhav_archive.schedule(_scheduler, _guarded, IST)

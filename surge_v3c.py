@@ -473,6 +473,13 @@ def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float
     desk = DESK_OF_ARCH.get(arch)
     klass = setup_class(arch, row.get("trigger_type"))
     rec["desk"], rec["class"] = desk or "trend", klass
+    if desk == "event" and earn_tag_on():                                                # shadow only: what an Event-desk row is (earnings / other / untagged), for the monthly report
+        try:
+            gd = _d(b.date[j])
+            et = earnings_tag(sym, gd, _d(b.date[j - 1]) if j > 0 else None)
+            rec["earnings_tag"] = {**et, "gap_day": gd.isoformat()}
+        except Exception as exc:                                                        # noqa: BLE001
+            _err("earn_tag", sym, hn, exc)
     try:                                                                                 # 1a + 1d levels and the cap
         if row.get("stop_price") is not None and row.get("entry_price") is not None and (m["stop"] != "off" or m["arch"] != "off"):
             base_row = row
@@ -564,6 +571,96 @@ def _err(what: str, sym: str, hn: str, exc: Exception) -> None:
 
 
 # ---------------------------------------------------------------------------------------------- the live stop's daily monitor (owner's week-1 monitoring plan)
+# ---------------------------------------------------------------------------------------------- earnings tag on the Event desk (owner ruling 5, R-99; SHADOW ONLY, reported monthly)
+EVENT_TAG_TABLE = "surge_event_tag"
+EVENT_TAG_DDL = f"""
+create table if not exists {EVENT_TAG_TABLE} (
+    as_of date not null, symbol text not null, horizon text not null, earnings_tag text not null, event_date date, gap_day date not null,
+    status text, score real, entry_price real, stop_price real, created_at timestamptz not null default now(), primary key (as_of, symbol, horizon));
+alter table {EVENT_TAG_TABLE} enable row level security;"""
+EVENT_DATES: dict = {}                                                                   # symbol -> {"results": [date], "other": [date]}; loaded once per report by load_events
+
+
+def earn_tag_on() -> bool:
+    """SURGE_V3C_EARNTAG (on | off, default on): the tag is only ever computed while the master is shadow, and only for Event-desk rows. It changes nothing on a row."""
+    return (os.environ.get("SURGE_V3C_EARNTAG", "on") or "on").strip().lower() != "off"
+
+
+def load_events(conn) -> int:
+    """results / other board-event dates of the last 60 days per symbol from events_calendar. Never raises (an empty map = every Event row is untagged-unknown)."""
+    EVENT_DATES.clear()
+    if conn is None or not earn_tag_on() or not any_active():
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select symbol, event_date, event_type from events_calendar where event_date >= current_date - 60")
+            n = 0
+            for sym, d, et in cur.fetchall():
+                EVENT_DATES.setdefault(sym, {"results": [], "other": []})["results" if et == "results" else "other"].append(d)
+                n += 1
+        return n
+    except Exception as exc:                                                            # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:                                                                # noqa: BLE001
+            pass
+        log.error("%sERROR|events not loaded for the earnings tag: %s: %s", LOG_PREFIX, type(exc).__name__, str(exc)[:200])
+        return 0
+
+
+def earnings_tag(sym: str, gap_day, prev_day) -> dict:
+    """The study's rule: `earnings` = a results event dated on the gap day or the trading day before it; `other` = no results event but another board event within 3 calendar days; else `untagged`.
+    `unknown` when the symbol has no event rows at all in the window (the calendar may simply not cover it) - reported separately, never counted as untagged."""
+    ev = EVENT_DATES.get(sym)
+    if not ev:
+        return {"tag": "unknown", "event_date": None}
+    for d in ev["results"]:
+        if d == gap_day or d == prev_day:
+            return {"tag": "earnings", "event_date": d.isoformat()}
+    for d in ev["other"]:
+        if abs((d - gap_day).days) <= 3:
+            return {"tag": "other", "event_date": d.isoformat()}
+    return {"tag": "untagged", "event_date": None}
+
+
+def _d(x):
+    try:
+        return x.astype("datetime64[D]").astype(object)
+    except AttributeError:
+        return x
+
+
+def persist_event_tags(conn, out: dict) -> int:
+    """One row per (as_of, symbol, horizon) for every surfaced Event-desk row of this report, self-creating. Never raises into the report."""
+    rows = [(k, r) for k, r in COLLECT.items() if k[2] == "row" and r.get("earnings_tag")]
+    if not rows:
+        return 0
+    n = 0
+    for k, r in rows:
+        et = r["earnings_tag"]
+        log.info("%sEARN|%s", LOG_PREFIX, json.dumps({"symbol": r["symbol"], "horizon": r["horizon"], "tag": et["tag"], "event_date": et["event_date"], "gap_day": et["gap_day"], "status": r.get("status")}, separators=(",", ":")))
+    try:
+        if conn is not None and out.get("as_of"):
+            with conn.cursor() as cur:
+                cur.execute(EVENT_TAG_DDL)
+                for k, r in rows:
+                    et = r["earnings_tag"]
+                    pl = r.get("plan") or {}
+                    cur.execute(f"""insert into {EVENT_TAG_TABLE} (as_of, symbol, horizon, earnings_tag, event_date, gap_day, status, score, entry_price, stop_price) values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                                    on conflict (as_of, symbol, horizon) do update set earnings_tag = excluded.earnings_tag, event_date = excluded.event_date, gap_day = excluded.gap_day, status = excluded.status,
+                                    score = excluded.score, entry_price = excluded.entry_price, stop_price = excluded.stop_price, created_at = now()""",
+                                (out["as_of"], r["symbol"], r["horizon"], et["tag"], et["event_date"], et["gap_day"], r.get("status"), r.get("score"), pl.get("v3_entry"), pl.get("v3_stop")))
+                    n += 1
+            conn.commit()
+    except Exception as exc:                                                            # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:                                                                # noqa: BLE001
+            pass
+        log.error("%sERROR|event tags not stored: %s: %s", LOG_PREFIX, type(exc).__name__, str(exc)[:200])
+    return n
+
+
 MON_TABLE = "surge_v3c_monitor"
 MON_DDL = f"""
 create table if not exists {MON_TABLE} (
