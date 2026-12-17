@@ -89,8 +89,7 @@ def write_list(conn, filings: list[dict]) -> dict:
         w = unk = 0
         for f in filings:
             if f["symbol"] not in known:
-                unk += 1
-                continue
+                unk += 1                                                            # counted, and STORED: delisted and small names are the survivor-free part (fetched after the current universe)
             cur.execute("""insert into results_filings (symbol, seq_number, period_from, period_to, relating_to, financial_year, consolidated, cumulative, audited, filing_date, broadcast_date, xbrl_url, isin, ind_as)
                            values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict (symbol, seq_number) do nothing""",
                         (f["symbol"], f["seq"], f["period_from"], f["period_to"], f["relating_to"], f["fy"], f["consolidated"], f["cumulative"], f["audited"], f["filing_date"], f["broadcast"], f["xbrl"], f["isin"], f["ind_as"]))
@@ -159,6 +158,7 @@ def parse_xbrl(data: bytes | str) -> dict:
     except ET.ParseError as exc:
         raise ValueError(f"xml: {exc}") from exc
     ctx: dict[str, tuple[date, date] | None] = {}
+    raw_ctx: dict[str, tuple] = {}
     names: set[str] = set()
     for el in root.iter():
         if _local(el.tag) != "context":
@@ -166,22 +166,29 @@ def parse_xbrl(data: bytes | str) -> dict:
         cid = el.get("id")
         sd = ed = None
         dim = False
+        dims: list = []
         for ch in el.iter():
             ln = _local(ch.tag)
             if ln in ("explicitMember", "typedMember"):
                 dim = True
+                dims.append(f"{(ch.get('dimension') or '').rsplit(':', 1)[-1]}={(ch.text or '').strip().rsplit(':', 1)[-1]}")
             elif ln == "startDate":
                 sd = _d((ch.text or "").strip())
             elif ln == "endDate":
                 ed = _d((ch.text or "").strip())
         ctx[cid] = None if (dim or sd is None or ed is None) else (sd, ed)
+        raw_ctx[cid] = (sd, ed, dims)
     facts = []
+    eps_raw: list = []
     for el in root.iter():
         ref = el.get("contextRef")
         if ref is None:
             continue
         name = _local(el.tag)
         names.add(name)
+        if "PerShare" in name and len(eps_raw) < 14:                                # discovery only: how the EPS facts are placed (period and dimensions), values included (public company figures)
+            rc = raw_ctx.get(ref) or (None, None, [])
+            eps_raw.append((name[:48], ref[:18], str(rc[0]), str(rc[1]), rc[2][:3], (el.text or "").strip()[:12]))
         if not KEEP.search(name) or ctx.get(ref) is None:
             continue
         txt = (el.text or "").strip().replace(",", "")
@@ -193,7 +200,7 @@ def parse_xbrl(data: bytes | str) -> dict:
             continue
         sd, ed = ctx[ref]
         facts.append((name, sd, ed, v))
-    return {"facts": facts, "names": sorted(names), "contexts": len(ctx)}
+    return {"facts": facts, "names": sorted(names), "contexts": len(ctx), "eps_raw": eps_raw}
 
 
 def url_of(x: str) -> str | None:
@@ -220,7 +227,7 @@ def alt_url(raw: str) -> str | None:
 PENDING = """select f.symbol, f.seq_number, f.xbrl_url from results_filings f
              where f.fetch_status is null and f.xbrl_url is not null and f.xbrl_url not in ('', '-')
                and (f.consolidated or not exists (select 1 from results_filings c where c.symbol = f.symbol and c.period_to = f.period_to and c.consolidated and c.xbrl_url is not null and c.xbrl_url not in ('', '-')))
-             order by f.consolidated desc, f.period_to desc, f.symbol limit %s"""
+             order by (exists (select 1 from symbols k where k.symbol = f.symbol)) desc, f.consolidated desc, f.period_to desc, f.symbol limit %s"""
 
 
 def store_facts(conn, symbol: str, seq: str, facts: list) -> int:
@@ -287,10 +294,9 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
                 if st["bad_xml"] <= 3:
                     log.error("XBRL|ERROR bad xml %s %s (first bytes: %r)", sym, seq, r.content[:60])
             else:
-                if shown < 3:                                                       # discovery: what the first files contain (element names and counts, never a value)
+                if shown < 6 or (not p["facts"] and shown < 14):                    # discovery: what the first files contain, and the first files from which nothing was kept
                     shown += 1
-                    log.info("XBRL|DISCOVERY %s %s url=%s bytes=%d contexts=%d eps_like_elements=%s facts_kept=%d", sym, seq, url[:90], len(r.content), p["contexts"],
-                             [n for n in p["names"] if "PerShare" in n][:8], len(p["facts"]))
+                    log.info("XBRL|DISCOVERY %s %s url=%s bytes=%d contexts=%d facts_kept=%d eps_facts=%s", sym, seq, url[:90], len(r.content), p["contexts"], len(p["facts"]), p["eps_raw"][:10])
                 eps = [f for f in p["facts"] if "PerShare" in f[0]]
                 if not eps:
                     mark(conn, sym, seq, "no_eps")
@@ -323,6 +329,13 @@ def run_job() -> dict:
         conn = ingest.connect()
         try:
             ensure_schema(conn)
+            cap_mb = float(os.environ.get("XBRL_MAX_DB_MB", "450") or 0)
+            with conn.cursor() as cur:
+                cur.execute("select pg_database_size(current_database()) / 1048576.0")
+                size_mb = float(cur.fetchone()[0])
+            if cap_mb > 0 and size_mb > cap_mb:
+                log.error("XBRL|ERROR storage guard: database %.0f MB is over XBRL_MAX_DB_MB=%.0f (the free plan holds 500 MB); nothing fetched", size_mb, cap_mb)
+                return {"stopped": "storage guard", "db_mb": round(size_mb)}
             cli = NSEClient()
             start = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
             list_filings(conn, cli, start, date.today(), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "600") or 600))

@@ -71,7 +71,7 @@ with conn.cursor() as cur:
 conn.commit()
 RX.ensure_schema(conn)
 w = RX.write_list(conn, fl); w2 = RX.write_list(conn, fl)
-check("three known-symbol filings are written, ZZZ counted as unknown, a second pass writes nothing", w == {"written": 3, "unknown_symbol": 1} and w2["written"] == 0, str((w, w2)))
+check("three known-symbol filings and the unknown ZZZ one are all written (ZZZ also counted as unknown), a second pass writes nothing", w == {"written": 4, "unknown_symbol": 1} and w2["written"] == 0, str((w, w2)))
 
 print("3. the fetch loop")
 class Resp:
@@ -85,12 +85,13 @@ class Sess:
 S = Sess({"https://nsearchives.nseindia.com/corporate/xbrl/101.xml": Resp(200, XML.encode()), RX.ARC + "/corporate/xbrl/201.xml": Resp(200, b"<xbrli:xbrl xmlns:xbrli='http://www.xbrl.org/2003/instance'/>")})
 cap.lines.clear()
 st = RX.fetch_pending(conn, S, max_requests=10, sleep=0)
-check("the standalone AAA filing is NOT fetched while a consolidated one exists; BBB (standalone only) is", RX.ARC + "/corporate/xbrl/102.xml" not in S.calls and RX.ARC + "/corporate/xbrl/201.xml" in S.calls and len(S.calls) == 2, str(S.calls))
+check("the standalone AAA filing is NOT fetched while a consolidated one exists; BBB (standalone only) is", RX.ARC + "/corporate/xbrl/102.xml" not in S.calls and RX.ARC + "/corporate/xbrl/201.xml" in S.calls and len(S.calls) == 3 and S.calls[-1].endswith("/c/301.xml"), str(S.calls))
+# (ZZZ is not in the current universe: it is stored, and fetched last)
 with conn.cursor() as cur:
     cur.execute("select symbol, seq_number, fetch_status from results_filings order by symbol, seq_number"); fs = cur.fetchall()
     cur.execute("select count(*) from results_eps where symbol='AAA' and seq_number='101'"); nf = cur.fetchone()[0]
-check("AAA 101 ok with its facts stored, BBB 201 marked no_eps, AAA 102 still pending", fs == [("AAA", "101", "ok"), ("AAA", "102", None), ("BBB", "201", "no_eps")] and nf == len(p["facts"]), str((fs, nf)))
-check("the first files are logged for discovery (element names, no values) and a SUMMARY line follows", any("XBRL|DISCOVERY AAA 101" in x and "BasicEarnings" in x and "12.5" not in x for x in cap.lines) and any("XBRL|SUMMARY" in x for x in cap.lines))
+check("AAA 101 ok with its facts stored, BBB 201 marked no_eps, AAA 102 still pending, the out-of-universe ZZZ fetched last (404 here)", fs == [("AAA", "101", "ok"), ("AAA", "102", None), ("BBB", "201", "no_eps"), ("ZZZ", "301", "http_404")] and nf == len(p["facts"]), str((fs, nf)))
+check("the first files are logged for discovery (the EPS facts with their period and dimensions) and a SUMMARY line follows", any("XBRL|DISCOVERY AAA 101" in x and "BasicEarnings" in x and "eps_facts=" in x for x in cap.lines) and any("XBRL|SUMMARY" in x for x in cap.lines))
 S2 = Sess({}); RX.fetch_pending(conn, S2, max_requests=10, sleep=0)
 check("a second run fetches nothing already marked", S2.calls == [])
 with conn.cursor() as cur:
@@ -107,7 +108,7 @@ class S403:
 st4 = RX.fetch_pending(conn, S403(), max_requests=20, sleep=0)
 check("a wall of 403s stops the run too", st4["stopped"] and "403" in st4["stopped"])
 cv = RX.coverage(conn)
-check("coverage reports filings / ok / pending / symbols", cv["filings"] == 15 and cv["parsed_ok"] == 0 and cv["pending"] >= 1, str(cv))
+check("coverage reports filings / ok / pending / symbols", cv["filings"] == 16 and cv["parsed_ok"] == 0 and cv["pending"] >= 1, str(cv))
 os.environ["XBRL_FETCH"] = "off"
 check("XBRL_FETCH=off disables the job", RX.run_job() == {"skipped": "XBRL_FETCH=off"})
 os.environ.pop("XBRL_FETCH")
