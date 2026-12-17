@@ -3,7 +3,7 @@ RESULTS XBRL -> QUARTERLY EPS (owner's order of 17 Dec 2026 22:07 IST, second pa
 
 NSE lists every quarterly financial-results filing with a link to its XBRL file (`/api/corporates-financial-results`, fields incl. symbol, period, relatingTo, fromDate, toDate, consolidated, cumulative,
 audited, filingDate, broadCastDate, seqNumber, xbrl). This module (1) lists the filings in 31-day windows into `results_filings`, (2) fetches the XBRL of one filing per (symbol, quarter end) - the
-CONSOLIDATED one when it exists, else the standalone one - and (3) stores every non-dimensional EPS / profit / revenue fact with its period in `results_eps`. It interprets nothing: the SUE is computed
+CONSOLIDATED one when it exists, else the standalone one - and (3) stores the basic / diluted EPS of QUARTER-length contexts (the quarter and its year-earlier comparative) in `results_eps` (profit, revenue and longer periods are not stored: 500 MB database). It interprets nothing: the SUE is computed
 from these facts in SQL (the EPS of the quarter and, from the SAME filing, the comparative of the same quarter a year earlier, so a split between the two years cannot corrupt the difference).
 
 Politeness / safety: one request at a time, XBRL_SLEEP (default 0.4 s) between requests, at most XBRL_MAX_REQUESTS (default 2500) XBRL files per run, a run stops after 8 consecutive 403 / 429 / network
@@ -239,6 +239,15 @@ PENDING = """select f.symbol, f.seq_number, f.xbrl_url from results_filings f
              order by (exists (select 1 from symbols k where k.symbol = f.symbol)) desc, f.consolidated desc, f.period_to desc, f.symbol limit %s"""
 
 
+SLIM_NAMES = ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", "BasicEarningsLossPerShareFromContinuingOperations", "DilutedEarningsLossPerShareFromContinuingAndDiscontinuedOperations")
+
+
+def slim(facts: list) -> list:
+    """What the SUE needs and no more (the free database plan holds 500 MB): the three EPS names above, for QUARTER-length contexts only (80-100 days); the year, half-year and nine-month figures, profit and revenue
+    are not stored. The quarter and its year-earlier comparative are both in the same filing."""
+    return [f for f in facts if f[0] in SLIM_NAMES and 80 <= (f[2] - f[1]).days <= 100]
+
+
 def store_facts(conn, symbol: str, seq: str, facts: list) -> int:
     n = 0
     with conn.cursor() as cur:
@@ -308,6 +317,7 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
                     log.info("XBRL|DISCOVERY %s %s url=%s bytes=%d contexts=%d facts_kept=%d eps_facts=%s", sym, seq, url[:90], len(r.content), p["contexts"], len(p["facts"]), p["eps_raw"][:10])
                     if p["ctx_samples"]:
                         log.info("XBRL|DISCOVERY|CTX %s %s ids=%s sample=%s", sym, seq, p["ctx_ids"], p["ctx_samples"])
+                p["facts"] = slim(p["facts"])
                 eps = [f for f in p["facts"] if "PerShare" in f[0]]
                 if not eps:
                     mark(conn, sym, seq, "no_eps")
@@ -347,6 +357,13 @@ def run_job() -> dict:
             if cap_mb > 0 and size_mb > cap_mb:
                 log.error("XBRL|ERROR storage guard: database %.0f MB is over XBRL_MAX_DB_MB=%.0f (the free plan holds 500 MB); nothing fetched", size_mb, cap_mb)
                 return {"stopped": "storage guard", "db_mb": round(size_mb)}
+            with conn.cursor() as cur:                                              # nothing has ever parsed: the 'no_eps' marks come from a parser that did not work yet, so they are retried
+                cur.execute("select exists (select 1 from results_eps limit 1)")
+                if not cur.fetchone()[0]:
+                    cur.execute("update results_filings set fetch_status = null where fetch_status = 'no_eps'")
+                    if cur.rowcount:
+                        log.info("XBRL|RESET %d filings marked no_eps while no EPS fact had ever been stored are queued again", cur.rowcount)
+                conn.commit()
             cli = NSEClient()
             start = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
             list_filings(conn, cli, start, date.today(), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "600") or 600))

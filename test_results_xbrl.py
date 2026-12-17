@@ -90,7 +90,7 @@ check("the standalone AAA filing is NOT fetched while a consolidated one exists;
 with conn.cursor() as cur:
     cur.execute("select symbol, seq_number, fetch_status from results_filings order by symbol, seq_number"); fs = cur.fetchall()
     cur.execute("select count(*) from results_eps where symbol='AAA' and seq_number='101'"); nf = cur.fetchone()[0]
-check("AAA 101 ok with its facts stored, BBB 201 marked no_eps, AAA 102 still pending, the out-of-universe ZZZ fetched last (404 here)", fs == [("AAA", "101", "ok"), ("AAA", "102", None), ("BBB", "201", "no_eps"), ("ZZZ", "301", "http_404")] and nf == len(p["facts"]), str((fs, nf)))
+check("AAA 101 ok with its facts stored, BBB 201 marked no_eps, AAA 102 still pending, the out-of-universe ZZZ fetched last (404 here)", fs == [("AAA", "101", "ok"), ("AAA", "102", None), ("BBB", "201", "no_eps"), ("ZZZ", "301", "http_404")] and nf == len(RX.slim(p["facts"])) and nf >= 2, str((fs, nf)))
 check("the first files are logged for discovery (the EPS facts with their period and dimensions) and a SUMMARY line follows", any("XBRL|DISCOVERY AAA 101" in x and "BasicEarnings" in x and "eps_facts=" in x for x in cap.lines) and any("XBRL|SUMMARY" in x for x in cap.lines))
 S2 = Sess({}); RX.fetch_pending(conn, S2, max_requests=10, sleep=0)
 check("a second run fetches nothing already marked", S2.calls == [])
@@ -151,6 +151,31 @@ check("a window that failed is NOT recorded as listed (it is retried next run)",
 check("url_of: a .nseindia.in archive URL is read from the .com host first, the .in original is the fallback; a host that is not NSE is refused",
       RX.url_of("https://nsearchives.nseindia.in/corporate/xbrl/a.xml") == "https://nsearchives.nseindia.com/corporate/xbrl/a.xml" and RX.alt_url("https://nsearchives.nseindia.in/corporate/xbrl/a.xml") == "https://nsearchives.nseindia.in/corporate/xbrl/a.xml"
       and RX.alt_url("https://nsearchives.nseindia.com/a.xml") is None and RX.url_of("https://evil.example.com/a.xml") is None)
+
+print("5. what is stored, and the retry of marks made by a parser that did not work")
+sl = RX.slim(p["facts"])
+check("slim keeps only the three EPS names for quarter-length contexts: the quarter and its year-earlier comparative, not the six months, profit or revenue",
+      {(x[0], x[1], x[2]) for x in sl} >= {("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", date(2026, 7, 1), date(2026, 9, 30)), ("BasicEarningsLossPerShareFromContinuingAndDiscontinuedOperations", date(2025, 7, 1), date(2025, 9, 30))}
+      and not any((x[2] - x[1]).days > 100 for x in sl) and not any(x[0] in ("ProfitLossForPeriod", "RevenueFromOperations") for x in sl), [(x[0][:20], str(x[1]), str(x[2])) for x in sl])
+with conn.cursor() as cur:
+    cur.execute("truncate results_eps"); cur.execute("update results_filings set fetch_status = 'no_eps' where symbol = 'AAA'")
+conn.commit()
+class NoNet:
+    def get(self, url, timeout=None): return Resp(404)
+import types as _t
+_orig_nse = None
+try:
+    import nse_client
+    _orig_nse = nse_client.NSEClient
+    nse_client.NSEClient = lambda: _t.SimpleNamespace(session=NoNet(), _get_json=lambda *a, **k: [])
+    os.environ["XBRL_BACK_FROM"] = date.today().isoformat()
+    RX.run_job()
+finally:
+    if _orig_nse: nse_client.NSEClient = _orig_nse
+    os.environ.pop("XBRL_BACK_FROM", None)
+with conn.cursor() as cur:
+    cur.execute("select fetch_status from results_filings where symbol = 'AAA' order by seq_number"); st_ = [r[0] for r in cur.fetchall()]
+check("while no EPS fact has ever been stored, filings marked no_eps are queued again by the next run (a bad parser must not poison them)", "no_eps" not in st_, st_)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

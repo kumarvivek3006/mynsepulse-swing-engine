@@ -10,7 +10,7 @@ Whole months only (the current month is never stored), one month written in one 
 Sources per day: date <= 2024-07-05 the cm zip `content/historical/EQUITIES/<YYYY>/<MON>/cm<DD><MON><YYYY>bhav.csv.zip`; later the full bhavcopy `products/content/sec_bhavdata_full_<DDMMYYYY>.csv`;
 the other one is tried when the first answers 404. Both 404 on a weekday = a market holiday. 403 / 429 / network errors stop the run (8 in a row); the month is retried next slot.
 Politeness: one request at a time, BHAV_SLEEP (0.5 s), at most BHAV_MAX_REQUESTS (900) requests per run. No credential. Writes only `bhav_months` and `bhav_px` (self-creating, RLS on).
-Storage (measured 17 Dec on the first month: 3,022 securities = 4.9 MB, i.e. ~460 MB for 2019-2026, far above the 110-125 MB first estimated): only securities averaging at least BHAV_MIN_TURNOVER_CR (default Rs 3.0 crore a day over the month; the first filter at 1.0 kept 1,700-1,800 of ~2,900 securities and cost ~1.7 MB a month) are kept and the high / low arrays are not stored; the run stops when the database passes BHAV_MAX_DB_MB (default 400; the Supabase free plan allows 500 MB, 290 MB were used).
+Storage (measured 17 Dec on the first month: 3,022 securities = 4.9 MB, i.e. ~460 MB for 2019-2026, far above the 110-125 MB first estimated): only securities averaging at least BHAV_MIN_TURNOVER_CR (default Rs 5.0 crore a day over the month; the first filter at 1.0 kept 1,700-1,800 of ~2,900 securities and cost ~1.7 MB a month) are kept and the high / low arrays are not stored; the run stops when the database passes BHAV_MAX_DB_MB (default 400; the Supabase free plan allows 500 MB, 290 MB were used).
 Run: once ~14 minutes after start and daily 20:35, 21:20, 22:20, 23:20 IST (BHAV_SLOTS). BHAV_ARCHIVE=off disables. BHAV_FROM (default 2019-01-01).
 Logs: BHAV|MONTH (per month), BHAV|SUMMARY, BHAV|ERROR.
 """
@@ -133,7 +133,7 @@ def write_month(conn, m: date, per_day: dict) -> int:
             a["d"].append(d.day)
             for k in ("o", "h", "l", "c", "pc", "v"):
                 a[k].append(r[k])
-    min_cr = float(os.environ.get("BHAV_MIN_TURNOVER_CR", "3.0") or 0)
+    min_cr = float(os.environ.get("BHAV_MIN_TURNOVER_CR", "5.0") or 0)
     seen = len(acc)
     for key in [k for k, a in acc.items() if min_cr > 0 and (sum(c * v for c, v in zip(a["c"], a["v"])) / max(1, len(a["c"])) / 1e7) < min_cr]:
         del acc[key]                                                                         # a security trading under BHAV_MIN_TURNOVER_CR (Rs crore a day, month average) is not a tradable name for any study here
