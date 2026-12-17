@@ -79,10 +79,28 @@ def _write(conn, rows: list[tuple], confirmed: bool = True) -> dict:
     return {"written": written, "unknown_symbol": unknown}
 
 
+def _effective_back(conn, today: date, back: int) -> int:
+    """A long EVENTS_BACK_DAYS is a one-off backfill. When the table already reaches back to within 60 days of the requested start (and holds a real history), only the last EVENTS_REFRESH_DAYS (default 120) are re-fetched, so a nine-year window is not pulled from NSE again on every restart and every weekday."""
+    refresh = int(os.environ.get("EVENTS_REFRESH_DAYS", "120"))
+    if back <= max(400, refresh + 30):
+        return back
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select min(event_date), count(*) from events_calendar")
+            lo, n = cur.fetchone()
+    except Exception:                                                             # noqa: BLE001
+        return back
+    if lo is not None and n and n > 1000 and lo <= today - timedelta(days=back - 60):
+        log.info("EVENTS|BACKFILL already complete (table starts %s, requested start %s): refreshing the last %d days only", lo, today - timedelta(days=back), refresh)
+        return refresh
+    return back
+
+
 def sync_nse(conn, nse, today: date | None = None, back_days: int | None = None, fwd_days: int | None = None) -> dict:
     today = today or date.today()
     back = back_days if back_days is not None else int(os.environ.get("EVENTS_BACK_DAYS", "400"))
     fwd = fwd_days if fwd_days is not None else int(os.environ.get("EVENTS_FWD_DAYS", "90"))
+    back = _effective_back(conn, today, back)
     cur_d, end = today - timedelta(days=back), today + timedelta(days=fwd)
     tot = {"windows": 0, "rows_seen": 0, "parsed": 0, "written": 0, "unknown_symbol": 0, "windows_failed": 0}
     while cur_d <= end:

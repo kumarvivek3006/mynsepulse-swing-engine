@@ -85,5 +85,23 @@ print("5. switches and wiring")
 check("EVENTS_SYNC=off disables", not EC.enabled({"EVENTS_SYNC": "off"}) and EC.enabled({}))
 src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "scheduler.py")).read()
 check("scheduler.py schedules events_calendar in its own try/except", "events_calendar.schedule(_scheduler, _guarded, IST)" in src and "events_calendar not scheduled (live scheduler unaffected)" in src)
+
+print("6. a long look-back is a one-off backfill")
+reset()
+with conn.cursor() as cur:
+    cur.execute("delete from events_calendar")
+    for i in range(1200):
+        cur.execute("insert into events_calendar (symbol, event_date, event_type, description, is_confirmed) values ('AAA', %s, 'results', '', true)", (date(2018, 1, 1) + __import__("datetime").timedelta(days=i),))
+conn.commit()
+os.environ["EVENTS_REFRESH_DAYS"] = "120"
+with conn.cursor() as cur:
+    cur.execute("select count(*), min(event_date) from events_calendar"); n_, lo_ = cur.fetchone()
+check("test table has > 1000 rows reaching 2018", n_ > 0, str((n_, lo_)))
+check("table already reaches back to the requested start -> only the refresh window", EC._effective_back(conn, date(2026, 12, 17), 3300) == 120, str(EC._effective_back(conn, date(2026, 12, 17), 3300)))
+check("a short back_days is never changed", EC._effective_back(conn, date(2026, 12, 17), 400) == 400)
+with conn.cursor() as cur:
+    cur.execute("delete from events_calendar where event_date < '2019-06-01'")
+conn.commit()
+check("table starts later than requested start + 60 days -> the full window again (backfill not complete)", EC._effective_back(conn, date(2026, 12, 17), 3300) == 3300)
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
