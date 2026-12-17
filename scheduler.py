@@ -762,6 +762,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("events_calendar not scheduled (live scheduler unaffected)")
 
+    try:                                              # Phase 3 item 3 (17 Dec 2026): the TARGETED 15-minute store (the sessions around the replayed signals); nothing in the live report path reads it
+        import min15_store
+        min15_store.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("min15_store not scheduled (live scheduler unaffected)")
+
     try:                                              # Surge shadow rows (SURGE_P0_PERSIST=on only): flush + 90-day cleanup; isolated like the others
         import surge_shadow_store
         surge_shadow_store.schedule(_scheduler, _guarded, IST)
