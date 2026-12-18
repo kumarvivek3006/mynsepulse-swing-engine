@@ -106,5 +106,20 @@ check("full pass: no weak row on the Core watchlist, all of them in Background w
 out2 = report()
 TRI.apply(None, out2, m="on", prior={}, persist=False)
 check("without the rule (off) the same rows reach Core as before: the rule alone moved them", len(out2["horizons"]["near"]["watchlist"]) > len(h["watchlist"]) and out2["horizons"]["near"]["counts"]["triage"]["weak_background"] == 0)
+# ---- owner's ruling of 18 Dec (R-105): the exclusion applies only where it was validated (near, medium); long is suspended
+def _three(h):
+    return {"ready": [row("RA", 10, status="ready", setup="late")], "watchlist": [row(f"X{i}", 80 - i) for i in range(5)], "counts": {}}
+rl = {"horizons": {"near": _three("near"), "medium": _three("medium"), "long": _three("long")}}
+cl = WK.apply(rl, "on")
+check("near and medium: the bottom third is zeroed as before", all(any(r.get("weak_conviction") for r in rl["horizons"][h]["ready"] + rl["horizons"][h]["watchlist"]) for h in ("near", "medium")))
+lg = rl["horizons"]["long"]
+check("long: nothing is marked, nothing is zeroed, the READY row keeps its D1 size", not any(r.get("weak_conviction") or r.get("conviction_flag") for r in lg["ready"] + lg["watchlist"]) and lg["ready"][0]["size_multiple"] == row("RA", 10, status="ready", setup="late")["size_multiple"] and "weak_conviction" not in lg.get("counts", {}))
+check("long is reported as suspended (counts still logged), near is not", cl["long"]["suspended"] is True and cl["near"]["suspended"] is False and rl["weak_conviction"]["horizons"]["long"]["suspended"] is True)
+os.environ["SURGE_WEAK_HORIZONS"] = "near,medium,long"
+rl2 = {"horizons": {"long": _three("long")}}
+WK.apply(rl2, "on")
+check("SURGE_WEAK_HORIZONS widens it again (the switch back)", any(r.get("weak_conviction") for r in rl2["horizons"]["long"]["ready"] + rl2["horizons"]["long"]["watchlist"]))
+os.environ.pop("SURGE_WEAK_HORIZONS")
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

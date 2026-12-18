@@ -34,6 +34,12 @@ def mode(env=None) -> str:
     return v if v in ("shadow", "on") else "off"
 
 
+def horizons(env=None) -> set:
+    """The horizons the exclusion may ZERO. Owner's ruling of 18 Dec 2026 (R-105): only where it was validated, near and medium; the CSV replay produces no long-horizon rows, so long is suspended (rows pass through at their D1 size) until validated. SURGE_WEAK_HORIZONS (comma list) widens or narrows it."""
+    v = str((env if env is not None else os.environ).get("SURGE_WEAK_HORIZONS", "near,medium"))
+    return {x.strip().lower() for x in v.split(",") if x.strip()}
+
+
 def third(n: int, rank: int) -> int:
     """0 top, 1 middle, 2 bottom (rank 0 = the best). The same as surge_v3c._thirds."""
     return min(2, (3 * rank) // max(n, 1))
@@ -45,6 +51,7 @@ def apply(out: dict, m: str | None = None) -> dict:
     res: dict = {}
     if m == "off":
         return res
+    allowed = horizons()
     for hn, h in (out.get("horizons") or {}).items():
         rows = [("ready", r) for r in (h.get("ready") or [])] + [("watchlist", r) for r in (h.get("watchlist") or [])]
         n = len(rows)
@@ -55,7 +62,9 @@ def apply(out: dict, m: str | None = None) -> dict:
         c = {"h": hn, "mode": m, "rows": n, "bottom_third": len(bottom), "ready": sum(1 for _, t, _ in bottom if t == "ready"), "watchlist": sum(1 for _, t, _ in bottom if t == "watchlist"),
              "d1_converted": len(conv), "tiers": dict(Counter(str(r.get("tier")) for _, _, r in bottom)), "setup_states": dict(Counter(str(r.get("setup_state")) for _, _, r in bottom)),
              "rank_cut_score": cut, "armed_or_watching_in_bottom": sum(1 for _, _, r in bottom if r.get("setup_state") in ("armed", "watching"))}
-        if m == "on":
+        act = hn in allowed
+        c["suspended"] = (m == "on" and not act)
+        if m == "on" and act:
             for rank, t, r in bottom:
                 r["weak_conviction"] = {"third": 3, "rank": rank + 1, "n": n, "score": r.get("score"), "text": TEXT}
                 r["conviction_flag"] = FLAG
@@ -70,5 +79,5 @@ def apply(out: dict, m: str | None = None) -> dict:
         res[hn] = c
         log.info("SURGE|WEAK|SUMMARY|%s", json.dumps(c, sort_keys=True, separators=(",", ":"), default=str))
     if m == "on":
-        out["weak_conviction"] = {"mode": m, "horizons": {hn: {k: v for k, v in c.items() if k in ("rows", "bottom_third", "ready", "watchlist", "d1_converted")} for hn, c in res.items()}}
+        out["weak_conviction"] = {"mode": m, "horizons": {hn: {k: v for k, v in c.items() if k in ("rows", "bottom_third", "ready", "watchlist", "d1_converted", "suspended")} for hn, c in res.items()}}
     return res
