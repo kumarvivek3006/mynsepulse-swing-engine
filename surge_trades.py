@@ -40,6 +40,7 @@ log = logging.getLogger("surge.trades")
 IST = timezone(timedelta(hours=5, minutes=30))
 T = "surge_trades"
 TE = "surge_trade_events"
+ACT = "surge_trade_activity"
 VALUES = ("off", "shadow", "on")
 RUNGS = (2.0, 3.0, 5.0, 10.0, 20.0)
 EXT_STEPS = ((3.0, 5.0), (5.0, 8.0), (8.0, 15.0))        # reaching the first on volume extends the target to the second
@@ -50,7 +51,7 @@ TIME_STOP_DEFAULT = {"near": 40, "medium": 130, "long": 250}
 TIME_STOP_R = 1.0
 BARS_LOOKBACK = 420
 RECENT_CLOSED_DAYS = 30
-EVENT_KINDS = ("opened", "t1_hit", "t2_hit", "rung_hit", "stop_trailed", "target_extended", "stopped", "time_stop", "data_flag", "manual_close")
+EVENT_KINDS = ("opened", "t1_hit", "t2_hit", "rung_hit", "stop_trailed", "target_extended", "stopped", "time_stop", "data_flag", "manual_close", "trigger_ignored_already_active", "cleanup_closed")
 
 DDL = f"""
 create table if not exists {T} (
@@ -113,8 +114,24 @@ create unique index if not exists {TE}_uq on {TE} (trade_id, event_date, kind, r
 create index if not exists {TE}_trade on {TE} (trade_id, event_date);
 alter table {T} add column if not exists quantity numeric;
 alter table {T} add column if not exists signal_snapshot jsonb;
+create table if not exists {ACT} (
+    id          bigserial primary key,
+    event_at    timestamptz not null default now(),
+    event_date  date not null,
+    symbol      text not null,
+    horizon     text not null,
+    kind        text not null,
+    signal_key  text not null,
+    price       numeric,
+    trade_id    bigint,
+    note        text,
+    created_at  timestamptz not null default now()
+);
+create unique index if not exists {ACT}_uq on {ACT} (signal_key, kind);
+create index if not exists {ACT}_day on {ACT} (event_date desc);
 alter table {T} enable row level security;
 alter table {TE} enable row level security;
+alter table {ACT} enable row level security;
 """
 
 
@@ -130,6 +147,34 @@ def mode(env=None) -> str:
         log.error("SURGE_V3_TRADES=%r is not off|shadow|on; using off", raw)
         return "off"
     return v
+
+
+_OFF = ("0", "off", "false", "no")
+_ON = ("1", "on", "true", "yes")
+
+
+def _flag(name: str, env=None) -> bool:
+    """A behavioural switch that is ON by default (the owner's ruling of 19 Dec). An invalid value is ON, loudly."""
+    env = os.environ if env is None else env
+    raw = env.get(name)
+    if raw is None or raw.strip() == "":
+        return True
+    v = raw.strip().lower()
+    if v in _OFF:
+        return False
+    if v not in _ON:
+        log.error("%s=%r is not on|off; using on", name, raw)
+    return True
+
+
+def skip_zero_size() -> bool:
+    """SURGE_TRADES_SKIP_ZERO_SIZE (default on): a size-0 row never opens a tracking trade."""
+    return _flag("SURGE_TRADES_SKIP_ZERO_SIZE")
+
+
+def one_open_per_horizon() -> bool:
+    """SURGE_TRADES_ONE_OPEN (default on): one open algorithmic trade per symbol and horizon."""
+    return _flag("SURGE_TRADES_ONE_OPEN")
 
 
 _ensured: set = set()
@@ -423,6 +468,42 @@ def _row_to_trade(names, row) -> dict:
     return d
 
 
+def effective_size(conn, symbol: str, horizon: str) -> float | None:
+    """The size the card carries for this row now (the natural size once past the trigger), or None when the report has no such row (unknown is never treated as zero)."""
+    row, as_of = report_row(conn, symbol, horizon)
+    snap = snapshot_of(row, as_of)
+    return _f(snap.get("size_multiple")) if snap else None
+
+
+def _already_registered(conn, signal_key: str) -> bool:
+    with conn.cursor() as cur:
+        cur.execute(f"select 1 from {T} where signal_key = %s and origin = 'auto'", (signal_key,))
+        return cur.fetchone() is not None
+
+
+def _open_auto_trade(conn, symbol: str, horizon: str) -> int | None:
+    """The earliest open algorithmic trade on this symbol and horizon (a "your trade" row is the user's own and does not count)."""
+    with conn.cursor() as cur:
+        cur.execute(f"select id from {T} where origin = 'auto' and symbol = %s and horizon = %s and state = 'ACTIVE' order by entry_date, id limit 1", (symbol, horizon))
+        r = cur.fetchone()
+    return r[0] if r else None
+
+
+def _log_activity(conn, day, symbol: str, horizon: str, kind: str, signal_key: str, price, trade_id, note: str) -> None:
+    """The activity feed's own rows (events that have no trade row to hang on). Best effort, never raises."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"insert into {ACT} (event_date, symbol, horizon, kind, signal_key, price, trade_id, note) values (%s,%s,%s,%s,%s,%s,%s,%s) on conflict (signal_key, kind) do nothing",
+                        (day, symbol, horizon, kind, signal_key, price, trade_id, note))
+        conn.commit()
+    except Exception:                                                              # noqa: BLE001
+        try:
+            conn.rollback()
+        except Exception:                                                          # noqa: BLE001
+            pass
+        log.exception("SURGE|TRADES|ACTIVITY could not log %s for %s/%s", kind, symbol, horizon)
+
+
 def register_fire(conn, rec: dict) -> int | None:
     """Called by the trigger monitor after a fire is stored (and promoted): open the AUTO (algorithmic) shadow trade. Add-only; never raises; a no-op with the switch off."""
     if mode() == "off" or rec.get("stop_price") is None or rec.get("entry_price") is None:
@@ -438,6 +519,25 @@ def register_fire(conn, rec: dict) -> int | None:
         if not tr:
             log.error("SURGE|TRADES|ERROR %s/%s fire has no valid long levels (entry %s stop %s): no trade opened", rec["symbol"], rec["horizon"], rec.get("entry_price"), rec.get("stop_price"))
             return None
+        if _already_registered(conn, tr["signal_key"]):                      # the same fire twice: the unique key below makes it a no-op, no second log line
+            return None
+        if skip_zero_size():                                                  # owner ruling 1 (19 Dec): size 0 is watch-only, it never opens a tracking trade
+            size = effective_size(conn, tr["symbol"], tr["horizon"])
+            if size is not None and size <= 0:
+                _log_activity(conn, day, tr["symbol"], tr["horizon"], "zero_size_fire_not_traded", tr["signal_key"], tr["entry_price"], None,
+                              f"fire at {_fmt(tr['entry_price'])} on a size-0 row (weak conviction): watch-only, no trade opened")
+                log.info("SURGE|TRADES|SIZE_ZERO_SKIPPED %s", json.dumps({"symbol": tr["symbol"], "horizon": tr["horizon"], "entry": tr["entry_price"], "signal_key": tr["signal_key"]}, sort_keys=True, default=str))
+                return None
+        if one_open_per_horizon():                                            # owner ruling 2: one open trade per symbol and horizon; a fresh trigger is logged, not opened
+            open_id = _open_auto_trade(conn, tr["symbol"], tr["horizon"])
+            if open_id is not None:
+                note = f"Fresh trigger {_fmt(tr['entry_price'])} on {day}: ignored, a trade is already open on this horizon (re-entry / add-on candidate)"
+                with conn.cursor() as cur:
+                    _save_events(cur, open_id, [{"date": day, "kind": "trigger_ignored_already_active", "rung": 0, "price": tr["entry_price"], "note": note}])
+                conn.commit()
+                _log_activity(conn, day, tr["symbol"], tr["horizon"], "trigger_ignored_already_active", tr["signal_key"], tr["entry_price"], open_id, note)
+                log.info("SURGE|TRADES|TRIGGER_IGNORED_ALREADY_ACTIVE %s", json.dumps({"symbol": tr["symbol"], "horizon": tr["horizon"], "open_trade": open_id, "fresh_entry": tr["entry_price"], "signal_key": tr["signal_key"]}, sort_keys=True, default=str))
+                return None
         tid = _insert_trade(conn, tr)
         if tid is not None:
             store_snapshot(conn, tid, tr["symbol"], tr["horizon"])
@@ -682,6 +782,11 @@ def update_all(conn, today: date | None = None) -> dict:
     today = today or datetime.now(IST).date()
     try:
         ensure_schema(conn)
+        try:
+            cleanup(conn, today)                                                   # the invariant (no size-0 and no second open trade) is also enforced every day
+        except Exception:                                                          # noqa: BLE001
+            conn.rollback()
+            log.exception("SURGE|TRADES|ERROR the cleanup failed")
         import data_integrity as DI
         flags = DI.load_flags(conn)
         with conn.cursor() as cur:
@@ -744,6 +849,50 @@ def update_all(conn, today: date | None = None) -> dict:
         summ["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
         log.error("SURGE|TRADES|ERROR the daily update failed: %s", summ["error"])
     log.info("SURGE|TRADES|SUMMARY %s", json.dumps(summ, sort_keys=True, separators=(",", ":")))
+    return summ
+
+
+def cleanup(conn, today: date | None = None, dry_run: bool = False) -> dict:
+    """Owner ruling 3 (19 Dec), idempotent: (a) every open ALGORITHMIC trade whose snapshot size is 0 is closed `size_zero_not_tradeable`; (b) of several open algorithmic trades on one symbol and
+    horizon the earliest (entry date, then id) stays and the others are closed `duplicate_superseded`. Closed rows keep their history and events; closed_r and exit_price stay NULL (they were never
+    a sized trade, so they are not an outcome). A "your trade" row is never touched. Returns the counts and the list before and after."""
+    summ = {"mode": mode(), "dry_run": dry_run, "before": {}, "after": {}, "closed": []}
+    if summ["mode"] == "off":
+        return summ
+    today = today or datetime.now(IST).date()
+    ensure_schema(conn)
+    with conn.cursor() as cur:
+        cur.execute(f"select id, symbol, horizon, entry_date, (signal_snapshot->>'size_multiple')::numeric as size, flagged from {T} where origin = 'auto' and state = 'ACTIVE' order by symbol, horizon, entry_date, id")
+        rows = cur.fetchall()
+    zero = [r for r in rows if r[4] is not None and float(r[4]) <= 0]
+    zero_ids = {r[0] for r in zero}
+    kept: dict = {}
+    dup = []
+    for r in rows:
+        if r[0] in zero_ids:
+            continue
+        key = (r[1], r[2])
+        if key in kept:
+            dup.append((r, kept[key]))
+        else:
+            kept[key] = r[0]
+    summ["before"] = {"open_auto": len(rows), "size_zero": len(zero), "duplicates": len(dup), "symbol_horizons_with_duplicates": len({(r[1], r[2]) for r, _ in dup})}
+    for r in zero:
+        summ["closed"].append({"id": r[0], "symbol": r[1], "horizon": r[2], "entry_date": str(r[3]), "reason": "size_zero_not_tradeable"})
+    for r, keep in dup:
+        summ["closed"].append({"id": r[0], "symbol": r[1], "horizon": r[2], "entry_date": str(r[3]), "reason": "duplicate_superseded", "kept_trade": keep})
+    if not dry_run:
+        for c in summ["closed"]:
+            note = ("size 0 (weak conviction): never a sized trade, closed as not tradeable; history kept" if c["reason"] == "size_zero_not_tradeable"
+                    else f"a second open trade on this horizon: superseded by the earlier trade {c['kept_trade']}; history kept")
+            with conn.cursor() as cur:
+                cur.execute(f"update {T} set state = 'CLOSED', exit_date = %s, exit_reason = %s, exit_price = null, closed_r = null, updated_at = now() where id = %s and state = 'ACTIVE'", (today, c["reason"], c["id"]))
+                _save_events(cur, c["id"], [{"date": today, "kind": "cleanup_closed", "rung": 0, "note": note}])
+            conn.commit()
+    after_open = len(rows) - (0 if dry_run else len(summ["closed"]))
+    summ["after"] = {"open_auto": after_open, "size_zero": 0 if not dry_run else len(zero), "duplicates": 0 if not dry_run else len(dup)}
+    if summ["closed"]:
+        log.info("SURGE|TRADES|CLEANUP %s", json.dumps(summ, sort_keys=True, default=str))
     return summ
 
 
@@ -816,4 +965,13 @@ def read_trades(conn, now: datetime | None = None) -> dict:
         for k in ("entry_date", "last_bar_date", "exit_date"):
             r[k] = str(r[k]) if r.get(k) is not None else None
         out.append(r)
-    return {"mode": m, "as_of": now.isoformat(), "trades": out}
+    activity = []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"select event_at, event_date, symbol, horizon, kind, price, trade_id, note from {ACT} where event_date >= %s order by event_at desc, id desc limit 500", (now.date() - timedelta(days=14),))
+            for at, d, sym, hz, k, px, tid, note in cur.fetchall():
+                activity.append({"at": at.astimezone(IST).isoformat(), "date": str(d), "symbol": sym, "horizon": hz, "kind": k, "price": _f(px), "trade_id": tid, "note": note})
+    except Exception:                                                              # noqa: BLE001
+        conn.rollback()
+        log.exception("SURGE|TRADES|ACTIVITY could not be read")
+    return {"mode": m, "as_of": now.isoformat(), "trades": out, "activity": activity}

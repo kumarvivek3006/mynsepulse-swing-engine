@@ -30,10 +30,11 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.date import DateTrigger
 
 from upstox_client import IST
 
@@ -324,6 +325,19 @@ def _surge_trades_job() -> dict:
     conn = connect()
     try:
         return TR.update_all(conn)
+    finally:
+        conn.close()
+
+
+def _surge_trades_cleanup_job() -> dict:
+    """Owner ruling 3 (19 Dec): close the size-0 and the second-open algorithmic trades (reason size_zero_not_tradeable / duplicate_superseded), keep their history. Idempotent: it runs once after
+    every start and again before each daily ladder; a second run finds nothing. Database only."""
+    from ingest import connect
+    import surge_trades as TR
+
+    conn = connect()
+    try:
+        return TR.cleanup(conn)
     finally:
         conn.close()
 
@@ -813,6 +827,10 @@ def start() -> BackgroundScheduler | None:
                 misfire_grace_time=3600, coalesce=True, max_instances=1,
             )
             log.info("Scheduled surge_trades Mon-Fri 19:40 IST (SURGE_V3_TRADES=%s)", surge_trades.mode())
+            _scheduler.add_job(                       # the cleanup once, 90 s after the start (idempotent)
+                _guarded, DateTrigger(run_date=datetime.now(IST) + timedelta(seconds=90), timezone=IST),
+                args=["surge_trades_cleanup", _surge_trades_cleanup_job], id="surge_trades_cleanup", replace_existing=True, misfire_grace_time=3600,
+            )
         else:
             log.info("surge_trades not scheduled (SURGE_V3_TRADES=off)")
     except Exception:                                 # noqa: BLE001
