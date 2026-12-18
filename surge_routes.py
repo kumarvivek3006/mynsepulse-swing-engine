@@ -2,7 +2,8 @@
 surge_routes.py — HTTP surface of the Surge Opportunities production report (owner's order of 6 Dec 11:51 IST). Isolated like verification and Engine 2: a load failure cannot
 affect the live service. Read-only apart from starting the report job; publishes nothing.
 
-  GET  /jobs/surge-report   latest stored report (engine_settings key surge_report), or {"report": null} before the first run
+  GET  /jobs/surge-report   latest stored report (engine_settings key surge_report), or {"report": null} before the first run.
+                            ?view=core|skipped|background|badges serves a slice of the same report (surge_view.py); no view = the whole report
   GET  /jobs/surge-live     last price / day change for the report's symbols (read-only, one batched Upstox call, 20 s cache)
   GET  /jobs/surge-trades   Item 9b: open and recently closed trades with events (SURGE_V3_TRADES; {"mode": "off"} when off)
   POST /jobs/surge-trades/mark   "I took this" {symbol, horizon, fill_price?, quantity?}; POST /jobs/surge-trades/close {id, exit_price?} (your own trades only)
@@ -11,16 +12,29 @@ affect the live service. Read-only apart from starting the report job; publishes
 from __future__ import annotations
 
 import logging
+import os
+import threading
 
 from fastapi import HTTPException, Request          # module level: with postponed annotations FastAPI resolves `request: Request` from module globals, not from a local import
 
 log = logging.getLogger("surge.routes")
+try:
+    VIEW_CACHE_SECONDS = float(os.environ.get("SURGE_VIEW_CACHE_SECONDS", "20"))     # 0 turns the cache off
+except ValueError:
+    VIEW_CACHE_SECONDS = 20.0
+_VIEW_CACHE: dict = {}
 
 
 def register(app, require_internal_key, store=None):
     @app.get("/jobs/surge-report")
-    def surge_report(request: Request):
+    def surge_report(request: Request, view: str = ""):
         require_internal_key(request)
+        import surge_view as V
+        if view in V.VIEWS:
+            return _cached_view(view)
+        return {"report": _build_report("")}
+
+    def _build_report(view: str):
         import surge_report as R
         from ingest import connect
         conn = connect()
@@ -32,9 +46,37 @@ def register(app, require_internal_key, store=None):
                     rep = ST.merged_report(conn, rep)
                 except Exception:                                     # noqa: BLE001
                     log.exception("surge trigger merge unavailable; end-of-day report served")
+            if rep is not None and view:                              # ?view= serves a slice of the same report (surge_view.py); no view = the whole report, as before
+                try:
+                    import surge_view as V
+                    flags = V.data_flags(conn) if view in ("skipped", "badges") else None
+                    rep = V.shape(rep, view, flags)
+                except Exception:                                     # noqa: BLE001
+                    log.exception("surge report view unavailable; the whole report is served")
         finally:
             conn.close()
-        return {"report": rep}
+        return rep
+
+    def _cached_view(view: str):
+        """A view is built once per VIEW_CACHE_SECONDS and served as ready-made bytes: the bursts of three or four simultaneous page loads that held the pooled database
+        connections and the interpreter for 5-15 s each (known issue 54) become one build; concurrent callers wait for it instead of repeating it."""
+        import json
+        import time
+        from fastapi import Response
+        from fastapi.encoders import jsonable_encoder
+        slot = _VIEW_CACHE.setdefault(view, {"lock": threading.Lock(), "at": 0.0, "body": None})
+        with slot["lock"]:
+            if slot["body"] is not None and time.monotonic() - slot["at"] < VIEW_CACHE_SECONDS:
+                return Response(content=slot["body"], media_type="application/json", headers={"x-surge-view-cache": "hit"})
+            rep = _build_report(view)
+            try:
+                body = json.dumps({"report": rep}, default=jsonable_encoder, allow_nan=False, separators=(",", ":")).encode()
+            except Exception:                                         # noqa: BLE001
+                log.exception("surge view could not be serialised once; served the ordinary way")
+                return {"report": rep}
+            if rep is not None:
+                slot["at"], slot["body"] = time.monotonic(), body
+            return Response(content=body, media_type="application/json", headers={"x-surge-view-cache": "miss"})
 
     @app.get("/jobs/surge-trigger-check")
     def surge_trigger_status(request: Request):
