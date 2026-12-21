@@ -45,12 +45,18 @@ with fil as (                                                                   
   select distinct on (f.symbol, f.period_to) f.symbol, f.seq_number, f.period_to, f.filing_date, f.broadcast_date, f.consolidated
   from results_filings f where f.fetch_status = 'ok' order by f.symbol, f.period_to, f.consolidated desc nulls last, f.filing_date),
 cur as (select fil.*, e.value as eps from fil join results_eps e on e.symbol = fil.symbol and e.seq_number = fil.seq_number and e.ctx_to = fil.period_to and e.ctx_to - e.ctx_from between 80 and 100),
+cl as (select cur.*,                                                                -- the five previous quarters of the same symbol, by position (a window, not a join: linear in the rows)
+  lag(period_to, 1) over x as pt1, lag(eps, 1) over x as e1, lag(period_to, 2) over x as pt2, lag(eps, 2) over x as e2, lag(period_to, 3) over x as pt3, lag(eps, 3) over x as e3,
+  lag(period_to, 4) over x as pt4, lag(eps, 4) over x as e4, lag(period_to, 5) over x as pt5, lag(eps, 5) over x as e5
+  from cur window x as (partition by symbol order by period_to)),
+pp as (select cl.*,                                                                 -- the LATEST earlier quarter that ended 350-380 days before this one (quarters are at least 89 days apart, so it is within 5 positions)
+  case when pt1 between period_to - 380 and period_to - 350 then e1 when pt2 between period_to - 380 and period_to - 350 then e2 when pt3 between period_to - 380 and period_to - 350 then e3
+       when pt4 between period_to - 380 and period_to - 350 then e4 when pt5 between period_to - 380 and period_to - 350 then e5 end as eps_older from cl),
 j as (
-  select c.*, ec.value as eps_same_filing, p.eps as eps_older_filing,
-         coalesce(ec.value, p.eps) as eps_prev, case when ec.value is not null then 'same_filing' when p.eps is not null then 'filing_4q_earlier' end as prev_src
-  from cur c
-  left join lateral (select value from results_eps e2 where e2.symbol = c.symbol and e2.seq_number = c.seq_number and e2.ctx_to between c.period_to - 380 and c.period_to - 350 and e2.ctx_to - e2.ctx_from between 80 and 100 limit 1) ec on true
-  left join lateral (select eps from cur c2 where c2.symbol = c.symbol and c2.period_to between c.period_to - 380 and c.period_to - 350 order by c2.period_to desc limit 1) p on true),
+  select c.symbol, c.seq_number, c.period_to, c.filing_date, c.broadcast_date, c.consolidated, c.eps, ec.value as eps_same_filing, c.eps_older as eps_older_filing,
+         coalesce(ec.value, c.eps_older) as eps_prev, case when ec.value is not null then 'same_filing' when c.eps_older is not null then 'filing_4q_earlier' end as prev_src
+  from pp c
+  left join lateral (select value from results_eps e2 where e2.symbol = c.symbol and e2.seq_number = c.seq_number and e2.ctx_to between c.period_to - 380 and c.period_to - 350 and e2.ctx_to - e2.ctx_from between 80 and 100 limit 1) ec on true),
 s as (select j.*, eps - eps_prev as surprise from j),
 w as (select s.*, stddev_samp(surprise) over (partition by symbol order by period_to rows between 4 preceding and 1 preceding) as std4,
              count(surprise) over (partition by symbol order by period_to rows between 4 preceding and 1 preceding) as n_prior,
