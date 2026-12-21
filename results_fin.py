@@ -28,7 +28,7 @@ from datetime import date, datetime, timedelta
 import results_xbrl as RX
 
 log = logging.getLogger("xbrl.fin")
-PARSER_VERSION = "1"
+PARSER_VERSION = "2"        # 2: depreciation pattern widened (DepreciationDepletionAndAmortisationExpense); stale rows are re-parsed last
 
 COLUMNS = ("revenue", "other_income", "total_income", "total_expenses", "finance_cost", "depreciation", "pbt", "tax", "pat", "pat_owners", "eps_basic", "eps_diluted",
            "equity", "total_assets", "borrowings", "receivables", "inventories", "cash", "cfo", "capex")
@@ -43,7 +43,8 @@ FIELDS = {
     "total_income": [r"^Income$", r"^TotalIncome$"],
     "total_expenses": [r"^Expenses$", r"^TotalExpenses$"],
     "finance_cost": [r"^FinanceCosts$", r"^FinanceCost$"],
-    "depreciation": [r"^DepreciationDepreciationAndAmortisationExpense$", r"^DepreciationAndAmortisationExpense$"],
+    "depreciation": [r"^DepreciationDepletionAndAmortisationExpense$", r"^DepreciationDepreciationAndAmortisationExpense$", r"^DepreciationAndAmortisationExpense$",
+                     r"^DepreciationAmortisationAndImpairmentExpense$", r"^DepreciationAndAmortisation$"],
     "pbt": [r"^ProfitBeforeTax$", r"^ProfitLossBeforeTax$"],
     "tax": [r"^TaxExpense$", r"^TotalTaxExpense$"],
     "pat": [r"^ProfitLossForPeriod$", r"^ProfitLoss$", r"^ProfitLossForThePeriod$"],
@@ -62,7 +63,7 @@ FIELDS = {
 }
 BORROW_TOTAL = [r"^Borrowings$", r"^TotalBorrowings$"]
 BORROW_PARTS = re.compile(r"^(BorrowingsNoncurrent|BorrowingsCurrent|NonCurrentBorrowings|CurrentBorrowings|LongTermBorrowings|ShortTermBorrowings|DebtSecuritiesNoncurrent|DebtSecuritiesCurrent)$")
-LOOSE = re.compile(r"(Borrow|Equity|Receivable|Inventor|CashAndCash|Assets$|OperatingActivities|PropertyPlant)", re.I)                    # discovery only
+LOOSE = re.compile(r"(Borrow|Equity|Receivable|Inventor|CashAndCash|Assets$|OperatingActivities|PropertyPlant|Deprec|Amortis|CashFlow)", re.I)                    # discovery only
 _COMPILED = {k: [re.compile(p) for p in v] for k, v in FIELDS.items()}
 _BT = [re.compile(p) for p in BORROW_TOTAL]
 
@@ -190,21 +191,22 @@ def store(conn, symbol: str, period_to, seq: str, filing_date, consolidated, par
     cols = list(COLUMNS) + ["cf_days"]
     with conn.cursor() as cur:
         cur.execute(f"insert into results_fin (symbol, period_to, seq_number, filing_date, consolidated, {', '.join(cols)}, fields_found, parser_version) values (%s,%s,%s,%s,%s,{', '.join(['%s'] * len(cols))},%s,%s) "
-                    "on conflict (symbol, period_to, seq_number) do nothing",
+                    "on conflict (symbol, period_to, seq_number) do update set " + ", ".join(f"{c} = excluded.{c}" for c in cols) + ", fields_found = excluded.fields_found, parser_version = excluded.parser_version, stored_at = now() "
+                    "where results_fin.parser_version is distinct from excluded.parser_version",
                     (symbol, period_to, seq, filing_date, consolidated, *[row.get(c) for c in cols], parsed["found"], PARSER_VERSION))
 
 
 PENDING = """select f.symbol, f.seq_number, f.xbrl_url, f.period_from, f.period_to, f.filing_date, f.consolidated from results_filings f
              where f.fetch_status = 'ok' and f.xbrl_url is not null and f.xbrl_url not in ('', '-')
-               and not exists (select 1 from results_fin r where r.symbol = f.symbol and r.period_to = f.period_to and r.seq_number = f.seq_number)
-             order by (exists (select 1 from symbols k where k.symbol = f.symbol)) desc, f.period_to desc, f.consolidated desc, f.symbol limit %s"""
+               and not exists (select 1 from results_fin r where r.symbol = f.symbol and r.period_to = f.period_to and r.seq_number = f.seq_number and r.parser_version = %s)
+             order by (exists (select 1 from results_fin r where r.symbol = f.symbol and r.period_to = f.period_to and r.seq_number = f.seq_number)) asc, (exists (select 1 from symbols k where k.symbol = f.symbol)) desc, f.period_to desc, f.consolidated desc, f.symbol limit %s"""
 
 
 def fetch_pending(conn, session, max_requests: int | None = None, sleep: float | None = None) -> dict:
     max_requests = int(os.environ.get("XBRL_FIN_MAX_REQUESTS", "1500")) if max_requests is None else max_requests
     sleep = float(os.environ.get("XBRL_FIN_SLEEP", "0.5")) if sleep is None else sleep
     with conn.cursor() as cur:
-        cur.execute(PENDING, (max_requests,))
+        cur.execute(PENDING, (PARSER_VERSION, max_requests))
         todo = cur.fetchall()
     st = {"todo": len(todo), "stored": 0, "no_fields": 0, "http_other": 0, "bad_xml": 0, "stopped": None}
     streak, shown, found_by = 0, 0, {c: 0 for c in COLUMNS}
@@ -248,7 +250,7 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
         for c in found_by:
             if p["row"].get(c) is not None:
                 found_by[c] += 1
-        if shown < 5:
+        if shown < 5 and (p["found"] >= 14 or st["stored"] <= 2):                  # balance-sheet filings are the minority: show those
             shown += 1
             log.info("XBRL|FIN|NAMES %s %s %s", sym, seq, p["names"][:60])
         if st["stored"] % 100 == 0:
