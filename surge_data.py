@@ -73,6 +73,7 @@ class SurgeCtx:
     share: dict[str, S.AsOf] = field(default_factory=dict)
     delivery: dict = field(default_factory=dict)         # symbol -> (dates datetime64[D], delivery_pct), as e2_t1study.load_delivery returns it
     quarantined: frozenset = frozenset()                 # symbols with a data-quarantine window on the as-of day (data_integrity.live_apply; empty unless SURGE_V3_DQ / the Phase 1 master is on)
+    min15: object = None                                 # R-119 item 4: {symbol: (o, h, l, c, v) arrays of the as-of session's 15-minute bars} for the session VWAP; None = the anchored daily VWAP
     fin: object = None                                   # R-119: fundamentals_pit.FinPanel (point-in-time financials from results_fin); None unless SURGE_V3_FUNDPIT is shadow / on
     cache: dict = field(default_factory=dict)            # per-run memo for cross-sectional work (percentiles per day, rolling highs)
 

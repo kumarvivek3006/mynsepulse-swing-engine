@@ -248,7 +248,13 @@ def fire_levels(item: dict, entry: float, b, j) -> tuple[dict | None, str | None
         return None, "no_levels_at_new_entry"
     live = None
     rl = item["row"].get("v3c_live")
-    if rl:                                                                              # SURGE_V3C_STOP=on: the report row carried the wider Trend-desk stop, so the fire's levels get the same buffer (and the cap is a size-down)
+    if rl and rl.get("source") == "tag_levels":                                         # R-119 SURGE_TAG_LEVELS=on: the fire's levels are the tag's own at the fire's entry
+        import surge_taglv as TL
+        lv2, ti = TL.apply(lv, b, j, hn, R.RISK_CAP, None, False, None)
+        if ti is not None:
+            live = {**rl, **{k: ti[k] for k in ("l13_stop", "l13_risk_pct", "stop", "t1", "t2", "risk_pct", "over_live_cap", "l13_over_cap", "sizedown_factor", "notional_x", "tag")}, "at_fire": True}
+            lv = lv2
+    elif rl:                                                                            # SURGE_V3C_STOP=on: the report row carried the wider Trend-desk stop, so the fire's levels get the same buffer (and the cap is a size-down)
         import surge_v3c as V3C
         if V3C.modes().get("stop") == "on":
             w = V3C.widen_levels(lv, b, j, hn, float(rl.get("k_atr") or V3C.STOP_K["trend"]))

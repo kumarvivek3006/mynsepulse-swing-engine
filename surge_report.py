@@ -38,6 +38,7 @@ import surge_layer13 as L13
 import surge_layers_a as LA
 import surge_p0_size as SZ                                                          # D2 shadow (SURGE_P0_SIZINGV2): log lines only
 import surge_v3 as V3
+import surge_taglv as TL                                                           # R-119 item 5: setup tags drive the row's stop / targets (SURGE_TAG_LEVELS off | shadow | on; default off)
 import surge_v3_hooks as V3H
 import surge_v3c as V3C                                                             # v3 COMPLETE (17 Dec): the diagnosed logic gaps in SHADOW (SURGE_V3C off | shadow; default off = the report without this module)
 import surge_levels as LV                                                          # Item 9a: original vs current levels (SURGE_V3_LEVELS; off = 2c5b677)
@@ -632,7 +633,15 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if lvi["fallback"]:
                 c["l13_fallback"] += 1
             v3c_live = None
-            if v3c_m["stop"] == "on":                                                    # SURGE_V3C_STOP=on (owner 17 Dec 22:07 IST): Trend-desk rows take Layer 13 stop - k ATR; the cap reject becomes a size-down
+            tl_shadow, tag_applied = None, False
+            if TL.mode() != "off":                                                       # R-119 item 5: the setup tag's own stop / targets (SURGE_TAG_LEVELS off | shadow | on; default off)
+                lv_t, tl_info = TL.apply(lv, b, j, hn, RISK_CAP, st, bool(res["stage"].detail.get("early_stage2")), (res["rs"].detail.get("parts") or {}).get("universe"))
+                if tl_info is not None:
+                    if TL.mode() == "on":
+                        lv, v3c_live, tag_applied = lv_t, {**tl_info, "size_before": None}, True
+                    else:
+                        tl_shadow = tl_info
+            if v3c_m["stop"] == "on" and not tag_applied:                                # SURGE_V3C_STOP=on (owner 17 Dec 22:07 IST): Trend-desk rows take Layer 13 stop - k ATR; the cap reject becomes a size-down
                 lv_before = lv
                 lv, v3c_live = V3C.live_stop(lv, b, j, hn, RISK_CAP, st, bool(res["stage"].detail.get("early_stage2")), (res["rs"].detail.get("parts") or {}).get("universe"), v3c_m)
                 if v3c_live is not None:
@@ -697,7 +706,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn], **({"v3c_live": v3c_live} if v3c_live is not None else {}),
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2),
-                         **({"v3_opt_shadow": opt_sh[s]} if s in opt_sh else {}),
+                         **({"v3_opt_shadow": opt_sh[s]} if s in opt_sh else {}), **({"tag_levels_shadow": tl_shadow} if tl_shadow is not None else {}),
                          **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted),
                          **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
             if conv:                                                                     # D1-LIVE sizing (owner's ruling 15 Dec 03:20 IST): a converted pre-trigger WATCHLIST row is sized at the floor, its natural size is `on_trigger_size`

@@ -84,7 +84,18 @@ h.o[299], h.h[299], h.l[299], h.c[299] = 159.8, 160.2, 155.0, 160.0
 check("a hammer on the last bar scores 80 on the candle part", L11.assess(h, 299)["parts"]["candle"] == 80.0 and L11.assess(h, 299)["detail"]["candle"] == "hammer")
 check("history under MIN_BARS: no score, missing history, nothing raised", L11.assess(series(np.linspace(100, 110, 40)), 39)["score"] is None and L11.assess(None, None)["missing"] == ["history"])
 check("a close far below the POC scores 0 on the POC part; at it, 100", L11._ramp(-3.0, -2, 0) == 0.0 and L11._ramp(0.0, -2, 0) == 100.0)
-check("VWAP is deferred and says so: no vwap part exists", "vwap" not in a["parts"] and "VWAP       DEFERRED" in L11.__doc__)
+check("VWAP (R-119): default OFF, no vwap part and the coverage denominator unchanged", "vwap" not in a["parts"] and not L11.vwap_on() and "SURGE_L11_VWAP = off | on, DEFAULT OFF" in L11.__doc__)
+os.environ["SURGE_L11_VWAP"] = "on"
+av = L11.assess(b, 299)
+check("VWAP on: a daily anchored-VWAP part exists, 0-100, the source is named, coverage still 1.0 with it", "vwap" in av["parts"] and 0 <= av["parts"]["vwap"] <= 100 and av["detail"]["vwap_source"] == "anchored" and av["coverage"] == 1.0, str(av["detail"]))
+sess = (np.array([100, 101, 102.0]), np.array([101, 102, 103.0]), np.array([99, 100, 101.0]), np.array([100.5, 101.5, 102.5]), np.array([1000, 2000, 1000.0]))
+vw = L11.session_vwap(sess)
+check("session VWAP = sum(typical price x volume) / sum(volume)", abs(vw - ((100.1666667 * 1000 + 101.1666667 * 2000 + 102.1666667 * 1000) / 4000)) < 1e-6, str(vw))
+avs = L11.assess(b, 299, session=sess)
+check("a supplied session wins over the anchored VWAP", avs["detail"]["vwap_source"] == "session")
+check("the VWAP curve: 0 at 1 ATR under, 50 at half, 100 at VWAP and up to 2 ATR over, 70 at 3, 40 at 4+", [round(L11.vwap_score(x)) for x in (-2, -1, -0.5, 0, 2, 3, 4, 6)] == [0, 0, 50, 100, 100, 70, 40, 40], str([round(L11.vwap_score(x)) for x in (-2, -1, -0.5, 0, 2, 3, 4, 6)]))
+os.environ.pop("SURGE_L11_VWAP", None)
+check("VWAP off again: the part is gone and the score equals the original", "vwap" not in L11.assess(b, 299)["parts"] and abs(L11.assess(b, 299)["score"] - a["score"]) < 1e-12)
 
 class Ctx:
     def __init__(self, b): self._b = b

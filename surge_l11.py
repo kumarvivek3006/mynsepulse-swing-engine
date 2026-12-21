@@ -10,7 +10,10 @@ WHAT IT ASKS: is this a good PLACE to enter? Four parts, each 0-100, the score t
   candle     a bullish engulfing (100) or a hammer (80) on the latest bar; none = 0. A bonus part: absent most days.  weight 20
   poc        volume point of control of the last POC_LOOK (120) sessions, a daily-bar approximation (volume placed at each bar's typical price): the close above it and not stretched
              (<= POC_STRETCH_ATR (3) above) = accepted value (100); the close below it = overhead supply (>= 2 ATR under 0; linear to 100 at the POC).  weight 20
-  VWAP       DEFERRED. Anchored VWAP on daily bars is not the intraday VWAP the order means, and 15-minute bars do not exist in the database.
+  vwap       R-119 item 4 (owner's order of 22 Dec 2026), SURGE_L11_VWAP = off | on, DEFAULT OFF (adding a part moves every row's refinement score, so it is not on until ordered; with it off this module is byte-identical).
+             Where the price sits against VWAP: SESSION VWAP (volume-weighted typical price of the day's 15-minute bars) when the caller supplies the day's bars (ctx.min15[symbol] = (o, h, l, c, v) arrays), else ANCHORED
+             VWAP on daily bars (from the lowest low of the last VWAP_ANCHOR_LOOK sessions; the volume-weighted average cost of everyone who bought since that low: a close above it = the base's buyers are in profit). The
+             detail names the source. Close above VWAP and within VWAP_STRETCH_ATR above = accepted value (100); below it falls to 0 at VWAP_BELOW_ATR under; stretched further above tapers to 40.  weight 20
 Every number is a hand-set design value (env-overridable), NOT fitted. The mini-backtest at item 8 decides whether a part is kept, re-weighted or carried at zero (never deleted).
 The candlestick, POC and resistance definitions are ported from the archived `surge_horizons.py` (tag archive/11dec-measurement-2f9e48f), whose own tests passed (137 + 42); they are re-tested here.
 """
@@ -35,6 +38,14 @@ MIN_GAP_ATR = _f("SURGE_L11_MIN_GAP_ATR", "0.25")       # a level closer than th
 POC_LOOK, POC_BINS = int(_f("SURGE_L11_POC_LOOK", "120")), int(_f("SURGE_L11_POC_BINS", "30"))
 POC_STRETCH_ATR = _f("SURGE_L11_POC_STRETCH_ATR", "3")
 MIN_BARS = int(_f("SURGE_L11_MIN_BARS", "60"))
+VWAP_W = _f("SURGE_L11_W_VWAP", "20")
+VWAP_ANCHOR_LOOK = int(_f("SURGE_L11_VWAP_ANCHOR_LOOK", "60"))
+VWAP_STRETCH_ATR, VWAP_BELOW_ATR = _f("SURGE_L11_VWAP_STRETCH_ATR", "2"), _f("SURGE_L11_VWAP_BELOW_ATR", "1")
+
+
+def vwap_on() -> bool:
+    return (os.environ.get("SURGE_L11_VWAP", "off") or "off").strip().lower() == "on"
+
 
 
 def _ok(*xs) -> bool:
@@ -104,7 +115,43 @@ def supports(b, j: int, ref: float, atr: float) -> list[tuple[float, str]]:
 
 
 # ---------------------------------------------------------------------------------------------- the layer
-def assess(b, j: int, entry: float | None = None) -> dict:
+def session_vwap(session) -> float | None:
+    """Volume-weighted typical price of one session's 15-minute bars: session = (o, h, l, c, v) arrays; None without volume."""
+    try:
+        o, h, l, c, v = (np.asarray(x, float) for x in session)
+    except Exception:                                                               # noqa: BLE001
+        return None
+    tp = (h + l + c) / 3.0
+    vs = float(np.nansum(v))
+    return float(np.nansum(tp * v) / vs) if vs > 0 else None
+
+
+def anchored_vwap(b, j: int) -> float | None:
+    """VWAP of the daily typical price from the lowest low of the last VWAP_ANCHOR_LOOK sessions to bar j."""
+    lo = max(0, j - VWAP_ANCHOR_LOOK)
+    k = lo + int(np.nanargmin(b.l[lo:j + 1]))
+    tp = (b.h[k:j + 1] + b.l[k:j + 1] + b.c[k:j + 1]) / 3.0
+    vs = float(np.nansum(b.v[k:j + 1]))
+    return float(np.nansum(tp * b.v[k:j + 1]) / vs) if vs > 0 else None
+
+
+def vwap_score(dv: float) -> float:
+    """dv = (close - VWAP) / ATR. Below VWAP: 0 at VWAP_BELOW_ATR under, linear to 100 at VWAP. Above: 100 up to VWAP_STRETCH_ATR, then down to 40 at twice that."""
+    return float(_ramp(dv, -VWAP_BELOW_ATR, 0.0) if dv < 0 else (100.0 if dv <= VWAP_STRETCH_ATR else 100.0 - 60.0 * min(1.0, (dv - VWAP_STRETCH_ATR) / VWAP_STRETCH_ATR)))
+
+
+def vwap_part(b, j: int, atr: float, session=None):
+    """(score 0-100, detail) for the price against VWAP; (None, {}) when no VWAP can be formed."""
+    sv = session_vwap(session) if session is not None else None
+    src = "session" if sv is not None else "anchored"
+    vw = sv if sv is not None else anchored_vwap(b, j)
+    if vw is None or not _ok(vw) or vw <= 0:
+        return None, {}
+    dv = (float(b.c[j]) - vw) / atr
+    return vwap_score(dv), {"vwap": round(vw, 2), "vwap_source": src, "close_vs_vwap_atr": round(dv, 2)}
+
+
+def assess(b, j: int, entry: float | None = None, session=None) -> dict:
     """{score, parts{name: 0-100}, weights, coverage, missing[], detail{}} for bar j. `entry` = the intended entry price (the trigger); None = the proxy max(close, 52-week high), the
     place a breakout would be bought, which is all the funnel knows before a trigger type has been chosen."""
     out = {"score": None, "parts": {}, "coverage": 0.0, "missing": [], "detail": {}}
@@ -141,10 +188,18 @@ def assess(b, j: int, entry: float | None = None) -> dict:
         dpoc = (close - pc) / atr
         out["parts"]["poc"] = _ramp(dpoc, -2.0, 0.0) if dpoc < 0 else _ramp(dpoc, POC_STRETCH_ATR + 1.0, POC_STRETCH_ATR) if dpoc > POC_STRETCH_ATR else 100.0
         d.update(poc=round(pc, 2), close_vs_poc_atr=round(dpoc, 2))
-    w = sum(W[k] for k in out["parts"])
-    out["weights"] = {k: W[k] for k in out["parts"]}
-    out["coverage"] = round(w / sum(W.values()), 3)
-    out["score"] = float(sum(W[k] * v for k, v in out["parts"].items()) / w) if w > 0 else None
+    Wx = {**W, "vwap": VWAP_W} if vwap_on() else W
+    if vwap_on():
+        vs, vd = vwap_part(b, j, atr, session)
+        if vs is None:
+            out["missing"].append("vwap")
+        else:
+            out["parts"]["vwap"] = vs
+            d.update(vd)
+    w = sum(Wx[k] for k in out["parts"])
+    out["weights"] = {k: Wx[k] for k in out["parts"]}
+    out["coverage"] = round(w / sum(Wx.values()), 3)
+    out["score"] = float(sum(Wx[k] * v for k, v in out["parts"].items()) / w) if w > 0 else None
     out["detail"] = d
     return out
 
@@ -152,7 +207,8 @@ def assess(b, j: int, entry: float | None = None) -> dict:
 def layer_entry_refinement(ctx, sym, i, horizon) -> LayerResult:
     """The funnel layer: registered in surge_report.LAYER_FNS only when SURGE_V3_L11 resolves to `on`."""
     b, j = ctx.bars(sym), ctx.bi(sym, i)
-    a = assess(b, j)
+    m15 = getattr(ctx, "min15", None)
+    a = assess(b, j, session=(m15 or {}).get(sym) if isinstance(m15, dict) else None)
     if a["score"] is None:
         return LayerResult("entry_refinement", reason="no entry-refinement input for the symbol on this day", missing=["entry_refinement"] + a["missing"])
     return LayerResult("entry_refinement", score=a["score"], reason=f"room {a['detail'].get('room_atr')} ATR, candle {a['detail'].get('candle')}", missing=a["missing"],
