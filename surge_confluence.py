@@ -99,3 +99,30 @@ def adjusted(conviction, score, w: float | None = None):
         return conviction
     return round(min(100.0, max(0.0, conviction + w * (score - 0.5) * 2.0)), 1)
 
+
+
+def shadow_weights() -> list:
+    """CONFLUENCE_SHADOW_WEIGHTS (R-119 item 6), default empty = off: a comma list of weights (for example 5,10,15) whose adjusted conviction is written beside the row as `confluence_shadow`. Never feeds the tier, size or levels,
+    and never changes CONFLUENCE_WEIGHT. A bad entry is logged at ERROR and skipped (fail loudly)."""
+    out = []
+    for x in (os.environ.get("CONFLUENCE_SHADOW_WEIGHTS", "") or "").split(","):
+        x = x.strip()
+        if not x:
+            continue
+        try:
+            w = float(x)
+            if w != w or w < 0 or w > WEIGHT_MAX:
+                raise ValueError(x)
+            out.append(w)
+        except ValueError:
+            import logging
+            logging.getLogger(__name__).error("CONFLUENCE_SHADOW_WEIGHTS entry %r is not a number from 0 to %s; skipped", x, WEIGHT_MAX)
+    return out
+
+
+def shadow(conviction, score) -> dict | None:
+    """{"5": adjusted at weight 5, ...} or None when off / nothing to report."""
+    ws = shadow_weights()
+    if not ws or conviction is None:
+        return None
+    return {f"{w:g}": adjusted(conviction, score, w) for w in ws}

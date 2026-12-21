@@ -149,6 +149,9 @@ def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float
             out["confluence"] = con
             out["confluence_weight"] = C.weight()
             out["confluence_adjusted"] = C.adjusted(row.get("score"), con.get("score"), out["confluence_weight"])
+            sh = C.shadow(row.get("score"), con.get("score"))                    # R-119 item 6: CONFLUENCE_SHADOW_WEIGHTS (default off); a field only
+            if sh is not None:
+                out["confluence_shadow"] = sh
     except Exception as exc:                                                        # noqa: BLE001
         _err("confluence", sym, hn, exc)
     if any(m.get(c) == "shadow" for c in PHASE1):
@@ -158,4 +161,6 @@ def annotate(row: dict, res: dict, ctx, i: int, hn: str, b, j: int, entry: float
             row[f"v3_{k}"] = out[k]
     if m.get("confluence") == "on" and "confluence_adjusted" in out:
         row["confluence_weight"], row["confluence_adjusted"] = out["confluence_weight"], out["confluence_adjusted"]
+        if "confluence_shadow" in out:
+            row["confluence_shadow"] = out["confluence_shadow"]
     return out

@@ -15,7 +15,7 @@ import json
 from collections import Counter
 
 CONVICTION_KEYS = {"score", "tier", "size_multiple", "coverage_pct", "missing_layers", "layer_breakdown", "key_thesis"}
-ADDITIVE_KEYS = {"confluence_weight", "confluence_adjusted"}                      # additive fields of the confluence wiring (12 Dec), beside the v3_* ones
+ADDITIVE_KEYS = {"confluence_weight", "confluence_adjusted", "confluence_shadow"}                      # additive fields of the confluence wiring (12 Dec), beside the v3_* ones
 # The LATE card copy (SURGE_V3_LATE, owner's order of 15 Dec 01:24 IST): a LATE row says "no fill, wait for a pullback" instead of "Trigger confirmed ... Fill at", plus the additive `late_plan`. Display only: no level,
 # tier, score or size moves (the levels check above still holds). Allowed to differ from 79e24f4 on a LATE row, and only there.
 LATE_DISPLAY_KEYS = {"late_plan", "trigger_condition", "trigger_label", "fill_label", "fill_status", "fill_estimate", "estimated_fill", "fill_price_estimate", "fill_date"}

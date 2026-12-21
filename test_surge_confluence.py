@@ -61,5 +61,14 @@ for bad in ("abc", "-1", "nan", "51"):
     check(f"an invalid weight ({bad!r}) is 0.0 (and logged as an ERROR), never a silent weight", C.weight() == 0.0)
 os.environ.pop("CONFLUENCE_WEIGHT", None)
 
+os.environ.pop("CONFLUENCE_SHADOW_WEIGHTS", None)
+check("shadow weights default off (R-119 item 6)", C.shadow_weights() == [] and C.shadow(60.0, 1.0) is None)
+os.environ["CONFLUENCE_SHADOW_WEIGHTS"] = "5,10,15"
+check("shadow 5/10/15: conviction 60 with a score of 1.0 gives 65 / 70 / 75; a score of 0.0 gives 55 / 50 / 45", C.shadow(60.0, 1.0) == {"5": 65.0, "10": 70.0, "15": 75.0} and C.shadow(60.0, 0.0) == {"5": 55.0, "10": 50.0, "15": 45.0})
+check("shadow leaves CONFLUENCE_WEIGHT at 0.0 (the live adjusted value does not move)", C.weight() == 0.0 and C.adjusted(60.0, 1.0) == 60.0)
+os.environ["CONFLUENCE_SHADOW_WEIGHTS"] = "5,abc,-3,99"
+check("bad shadow entries are skipped, good ones kept", C.shadow_weights() == [5.0])
+os.environ.pop("CONFLUENCE_SHADOW_WEIGHTS", None)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
