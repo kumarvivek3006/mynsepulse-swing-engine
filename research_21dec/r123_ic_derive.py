@@ -40,6 +40,7 @@ LAY = ["regime", "sector", "rs", "accumulation", "smart_money", "stage", "techni
 HAND = {"regime": (20, 12, 8), "sector": (20, 15, 8), "rs": (15, 12, 10), "accumulation": (10, 12, 15), "smart_money": (10, 8, 7), "stage": (5, 5, 5), "technical": (8, 5, 5), "price_action": (5, 4, 4),
         "entry_refinement": (2, 2, 3)}                                              # fundamental (5 / 25 / 35) is empty on this data: the live formula renormalises over the layers that scored
 SEL_END, CONF_START = "2023-06-30", "2023-08-01"
+RAW_LEVEL = {"entry_refinement.entry_ref", "entry_refinement.poc", "entry_refinement.support", "entry_refinement.atr", "sector.n_sectors"}     # rupee levels (their cross-sectional rank is the share price, an artefact) and constants: not features
 NMIN, SECT_MIN, SECT_DAYS = 30, 5, 3
 RNG = np.random.default_rng(123)
 BOOT = 1000
@@ -306,7 +307,7 @@ def main(paths):
     for h in HOR:
         ics, hb = res[h]["ics"], res[h]["half"]
         P(f"### {h} (forward {HOR[h]} sessions)\n")
-        P("| layer | IC mean | IC std | ICIR | t | t_NW | t_eff | hit% | SN-IC | sel IC | conf IC | years +/total | class (sel-rule) |")
+        P("| layer | IC mean | IC std | ICIR | t | t_NW | t_eff | hit% | SN-IC | sel IC (t_NW) | conf IC | years +/total | class (sel-rule) |")
         P("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for name in LAY:
             if name == "regime":
@@ -339,7 +340,7 @@ def main(paths):
             flip = " (SIGN FLIP in conf)" if (S_sel["n"] >= 20 and S_cf["n"] >= 20 and S_sel["mean"] * S_cf["mean"] < 0) else ""
             sn = summ(vs, h)
             P(f"| {name} | {f3(S_all['mean'], 4)} | {f3(S_all['std'], 3)} | {f3(S_all['icir'], 3)} | {f3(S_all['t'], 2)} | {f3(S_all['t_nw'], 2)} | {f3(S_all['t_eff'], 2)} | "
-              f"{'n/a' if np.isnan(S_all['hit']) else f'{100 * S_all['hit']:.0f}'} | {f3(sn['mean'], 4)} | {f3(S_sel['mean'], 4)} | {f3(S_cf['mean'], 4)} | {ypos}/{len(yrs)} | {cls}{flip} |")
+              f"{'n/a' if np.isnan(S_all['hit']) else f'{100 * S_all['hit']:.0f}'} | {f3(sn['mean'], 4)} | {f3(S_sel['mean'], 4)} ({f3(S_sel['t_nw'], 1)}) | {f3(S_cf['mean'], 4)} | {ypos}/{len(yrs)} | {cls}{flip} |")
         # regime time series
         ds, ys = [], []
         for d in sorted(ics):
@@ -553,7 +554,7 @@ def main(paths):
         rows = []
         for f in feats:
             layer = f.split(".")[0]
-            if rows_cls.get((h, layer), {}).get("cls") == "RETAINED" or layer in ("quality", "regime"):
+            if rows_cls.get((h, layer), {}).get("cls") == "RETAINED" or layer in ("quality", "regime") or f in RAW_LEVEL:
                 continue
             vals = np.array([detail.get((d, s), {}).get(f, np.nan) for d, s in zip(D["day"], D["sym"])], float)
             per = []
