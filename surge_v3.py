@@ -26,8 +26,10 @@ log = logging.getLogger("surge.v3")
 LOG_PREFIX = "SURGE|V3|"
 VALUES = ("off", "shadow", "on")
 MASTER_ENV = "SURGE_V3_PHASE1"
+OWN_ONLY = ("patterns", "volfeat", "fundpit")                                            # R-119 (22 Dec): components that NEVER follow the master: off unless their own variable is set (shadow | on)
 COMPONENTS = {"hardzero": "SURGE_P0_HARDZERO", "sizingv2": "SURGE_P0_SIZINGV2", "l12": "SURGE_V3_L12", "l11": "SURGE_V3_L11", "l10": "SURGE_V3_L10",
-              "taxonomy": "SURGE_V3_TAXONOMY", "confluence": "SURGE_V3_CONFLUENCE", "weighting": "SURGE_V3_WEIGHTING", "late": "SURGE_V3_LATE", "coiling": "SURGE_V3_COILING"}
+              "taxonomy": "SURGE_V3_TAXONOMY", "confluence": "SURGE_V3_CONFLUENCE", "weighting": "SURGE_V3_WEIGHTING", "late": "SURGE_V3_LATE", "coiling": "SURGE_V3_COILING",
+              "patterns": "SURGE_V3_PATTERNS", "volfeat": "SURGE_V3_VOLFEAT", "fundpit": "SURGE_V3_FUNDPIT"}
 
 
 def _clean(name: str, raw) -> str:
@@ -50,7 +52,7 @@ def resolve(component: str, env=None) -> str:
     name = COMPONENTS[component]
     raw = env.get(name)
     if raw is None or raw.strip() == "":
-        return master(env)
+        return "off" if component in OWN_ONLY else master(env)
     return _clean(name, raw)
 
 

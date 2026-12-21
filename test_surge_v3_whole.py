@@ -86,7 +86,8 @@ def market(n, seed=21):
 print("1. the switches")
 E = lambda **kw: {k.upper() if k.startswith("surge") else k: v for k, v in kw.items()}   # noqa: E731
 check("no master, no sub-switch: everything off (79e24f4)", all(V3.resolve(c, {}) == "off" for c in V3.COMPONENTS))
-check("master shadow: every component shadow; master on: every component on", all(V3.resolve(c, {"SURGE_V3_PHASE1": "shadow"}) == "shadow" for c in V3.COMPONENTS) and all(V3.resolve(c, {"SURGE_V3_PHASE1": "on"}) == "on" for c in V3.COMPONENTS))
+check("master shadow: every component shadow; master on: every component on", all(V3.resolve(c, {"SURGE_V3_PHASE1": "shadow"}) == "shadow" for c in V3.COMPONENTS if c not in V3.OWN_ONLY) and all(V3.resolve(c, {"SURGE_V3_PHASE1": "on"}) == "on" for c in V3.COMPONENTS if c not in V3.OWN_ONLY))
+check("R-119: patterns and volfeat NEVER follow the master (off under master shadow / on), and obey only their own variable", all(V3.resolve(c, {"SURGE_V3_PHASE1": m}) == "off" for c in V3.OWN_ONLY for m in ("shadow", "on")) and all(V3.resolve(c, {"SURGE_V3_PHASE1": "on", V3.COMPONENTS[c]: "shadow"}) == "shadow" for c in V3.OWN_ONLY) and all(V3.resolve(c, {V3.COMPONENTS[c]: "on"}) == "on" for c in V3.OWN_ONLY))
 check("a sub-switch overrides the master in both directions", V3.resolve("l11", {"SURGE_V3_PHASE1": "on", "SURGE_V3_L11": "off"}) == "off" and V3.resolve("l11", {"SURGE_V3_PHASE1": "off", "SURGE_V3_L11": "on"}) == "on" and V3.resolve("l10", {"SURGE_V3_PHASE1": "on", "SURGE_V3_L11": "off"}) == "on")
 check("an invalid value is off, never on, for the master and for a sub-switch", V3.master({"SURGE_V3_PHASE1": "true"}) == "off" and V3.resolve("l12", {"SURGE_V3_PHASE1": "on", "SURGE_V3_L12": "yes"}) == "off")
 check("D1 and D2 follow the master but have no live effect: `on` runs them as shadow", V3.log_only(V3.resolve("hardzero", {"SURGE_V3_PHASE1": "on"})) == "shadow" and V3.log_only(V3.resolve("sizingv2", {"SURGE_V3_PHASE1": "off"})) == "off")

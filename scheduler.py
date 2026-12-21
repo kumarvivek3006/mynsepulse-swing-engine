@@ -788,6 +788,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("results_xbrl not scheduled (live scheduler unaffected)")
 
+    try:                                              # 22 Dec 2026 (R-119 item 2): full point-in-time financials from the same filings (results_fin); XBRL_FIN=off by default: nothing is scheduled until the owner sets it
+        import results_fin
+        results_fin.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("results_fin not scheduled (live scheduler unaffected)")
+
     try:                                              # 17 Dec 2026 (R-100 item 6): one-off intraday simulation of the Event desk from the 15-minute store (research only; writes one research_results row); INTRADAY_SIM=off disables
         import intraday_sim
         intraday_sim.schedule(_scheduler, _guarded, IST)

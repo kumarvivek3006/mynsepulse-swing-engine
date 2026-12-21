@@ -81,6 +81,17 @@ def apply_v3_modes() -> dict:
             LAYER_FNS[name] = getattr(__import__(mod), fn)
         else:
             LAYER_FNS.pop(name, None)
+    for name, comp, fn in (("pattern", "patterns", "layer_pattern"), ("volfeat", "volfeat", "layer_volfeat")):       # R-119 optional layers: only by their OWN switch (never the master)
+        if V3.resolve(comp) == "on":
+            import surge_patterns as SPAT
+            LAYER_FNS[name] = getattr(SPAT, fn)
+        else:
+            LAYER_FNS.pop(name, None)
+    if V3.resolve("fundpit") == "on":                                                                                   # R-119 item 2: Layer 3 from point-in-time filings (own switch only; default off keeps layer_fundamental)
+        import fundamentals_pit as FP
+        LAYER_FNS["fundamental"] = FP.layer_fundamental_pit
+    else:
+        LAYER_FNS["fundamental"] = LA.layer_fundamental
     BUILT = list(LAYER_FNS)
     SCORERS = [n for n in BUILT if n != "quality"]
     return m
@@ -369,6 +380,10 @@ def breakdown(res: dict[str, S.LayerResult], score: float, cov: float, l13_mode:
             out[n] = {"passed": True, "note": (r.reason or "")[:90], "unchecked": list(r.missing)[:6]}
         elif r is not None:
             out[n] = {"score": _r(r.score, 1), "note": (r.reason or "")[:90], "missing": list(r.missing)[:6]}
+    for n in S.OPT_LAYERS:                                                                # R-119 optional layers: present only when registered (switch on)
+        r = res.get(n)
+        if r is not None:
+            out[n] = {"score": _r(r.score, 1), "note": (r.reason or "")[:90], "missing": list(r.missing)[:6]}
     return out
 
 
@@ -517,6 +532,24 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 V3H.shadow_conviction(cand, ctx, i, hn, tiers, v3m)
             except Exception:                                                            # noqa: BLE001
                 log.exception("SURGE|V3|ERROR|shadow_conviction %s", hn)
+        opt_sh = {}                                                                      # R-119 SHADOW: the optional layers computed beside the live conviction; rows gain `v3_opt_shadow`, nothing live changes
+        if "shadow" in (V3.resolve("patterns"), V3.resolve("volfeat"), V3.resolve("fundpit")):
+            try:
+                import surge_patterns as SPAT
+                import fundamentals_pit as FP
+                for s_, (res_, score_, cov_, st_, b_, j_) in cand.items():
+                    ex, over = {}, {}
+                    for nm, comp, fn in (("pattern", "patterns", SPAT.layer_pattern), ("volfeat", "volfeat", SPAT.layer_volfeat)):
+                        if V3.resolve(comp) == "shadow" and nm not in res_:
+                            ex[nm] = fn(ctx, s_, i, hn)
+                    if V3.resolve("fundpit") == "shadow":
+                        ex["fundamental_pit"] = over["fundamental"] = FP.layer_fundamental_pit(ctx, s_, i, hn)
+                    if ex:
+                        sc2, cov2, _m2 = S.conviction({**res_, **{k: v for k, v in ex.items() if k != "fundamental_pit"}, **over}, hn, "additive")
+                        opt_sh[s_] = {"score_live": _r(score_, 1), "score_with": _r(sc2, 1), "coverage_with": _r(100 * cov2, 1),
+                                      **{n_: {"score": _r(r_.score, 1), "note": (r_.reason or "")[:90], "detail": r_.detail} for n_, r_ in ex.items()}}
+            except Exception:                                                            # noqa: BLE001
+                log.exception("SURGE|V3|ERROR|opt_shadow %s", hn)
         l9 = l9_impact(cand, tiers, hn)
         rows, nact, no_lv, rejects = [], 0, 0, []
         for s, (res, score, cov, st, b, j) in cand.items():
@@ -664,6 +697,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          "risk_pct_cap_violated": False, "risk_cap_pct": RISK_CAP[hn], **({"v3c_live": v3c_live} if v3c_live is not None else {}),
                          "trigger": {k: (_r(v, 3) if isinstance(v, float) else v) for k, v in trig.items() if k != "bar"}, "trail_plan": lv.get("trail_plan_text") if lvi["method"] == "structural" else TRAIL_PLAN,
                          "last_close": _r(b.c[j]), "layer_breakdown": breakdown(res, score, cov), "regime_size_mult": _r(res["regime"].size_mult, 2),
+                         **({"v3_opt_shadow": opt_sh[s]} if s in opt_sh else {}),
                          **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted),
                          **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
             if conv:                                                                     # D1-LIVE sizing (owner's ruling 15 Dec 03:20 IST): a converted pre-trigger WATCHLIST row is sized at the floor, its natural size is `on_trigger_size`

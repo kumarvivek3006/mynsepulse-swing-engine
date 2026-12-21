@@ -39,6 +39,10 @@ WEIGHTS: dict[str, dict[str, float]] = {
     "price_action":     {"near": 5,  "medium": 4,  "long": 4},
     "entry_refinement": {"near": 2,  "medium": 2,  "long": 3},
 }
+# R-119 (22 Dec 2026): OPTIONAL layers. They exist in a run only when their own switch registers them (SURGE_V3_PATTERNS / SURGE_V3_VOLFEAT = on); a row for which an optional layer has no score is NOT penalised (the layer is
+# absent from that row's weight sum). Candidate weights, hand-set, to be tested (shadow first); with the switches off nothing here is read and conviction is byte-identical.
+OPT_LAYERS = ("pattern", "volfeat")
+OPT_WEIGHTS: dict[str, dict[str, float]] = {"pattern": {"near": 6, "medium": 5, "long": 4}, "volfeat": {"near": 5, "medium": 4, "long": 4}}
 MIN_COVERAGE = float(os.environ.get("SURGE_MIN_COVERAGE", "0.6"))     # a row below this share of the weight is not surfaced; it is logged with what is missing
 
 # Tiers by percentile of conviction within the scan's candidates: A top 10% (full size), B 10-30% (half), C 30-50% (watchlist), below 50%: not surfaced.
@@ -95,6 +99,11 @@ def conviction(results: dict[str, LayerResult], horizon: str, mode: str = "addit
     `zero_weight` = layers carried at weight 0 for this call (a non-discriminating layer, owner 12 Dec): still computed and logged by the caller, they neither lift the score nor count in coverage. Empty = unchanged."""
     wsum = sum(w[horizon] for n, w in WEIGHTS.items() if n not in zero_weight)
     have, missing = [], []
+    for name, w in OPT_WEIGHTS.items():                       # optional layers: counted only when present AND scored
+        r = results.get(name)
+        if r is not None and r.score is not None and name not in zero_weight:
+            wsum += w[horizon]
+            have.append((w[horizon], float(np.clip(r.score, 0.0, 100.0))))
     for name, w in WEIGHTS.items():
         if name in zero_weight:
             continue
@@ -140,4 +149,8 @@ def run_funnel(layer_fns: dict[str, callable], ctx, sym: str, i, horizon: str) -
         res[name] = r
         if name in GATES and r.passed is False:
             return res, f"{name}: {r.reason}"
+    for name in OPT_LAYERS:                                   # optional layers (R-119): only those registered in layer_fns, after the gate has passed
+        fn = layer_fns.get(name)
+        if fn is not None:
+            res[name] = fn(ctx, sym, i, horizon)
     return res, None
