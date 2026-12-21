@@ -576,26 +576,38 @@ def coverage(conn) -> dict:
 
 
 def sue_coverage(conn) -> dict:
-    """The SUE coverage gate (owner order 18 Dec: interim test at 50 %, final at 80 %). Denominator = distinct (symbol, quarter end) NSE listed with a quarter-length period (80-100 days) in the listing so far, over
-    ALL symbols and over the current 533-name universe; numerator = rows of `sue_quarterly` with a computed SUE. `listing_complete` is true when the listing ledger spans XBRL_BACK_FROM..today: before that the
-    percentage is of an incomplete denominator and the gate is NOT evaluated."""
+    """The SUE coverage gate. Owner order R-115 (21 Dec 2026, item 1, option (a)): the denominator is the SUE-ELIGIBLE symbol-quarters, i.e. quarters that can carry a SUE at all (the symbol has at least eight
+    quarter-length periods up to and including that quarter: current EPS, the EPS four quarters earlier, and four earlier surprises for the standard deviation). Interim gate 50 %, final 80 %, taken on the LOWER of
+    the all-symbol and the current-universe percentage; the old listed-quarter percentages stay in the line as `pct_all_listed` / `pct_universe_listed`. `listing_complete` is true when the listing ledger spans
+    XBRL_BACK_FROM..today. `listing_thin` is true when fewer than 1,500 filings in the last 365 days were listed (a normal year holds about 14,000): the listing source then returns almost nothing for recent
+    windows (seen 21 Dec: nothing usable after about 20 Apr 2025) and recent quarters cannot carry a SUE however long the fetch runs."""
     with conn.cursor() as cur:
-        cur.execute("""select count(*), count(*) filter (where k.symbol is not null) from (select distinct symbol, period_to from results_filings where period_to - period_from between 80 and 100) q
-                       left join symbols k on k.symbol = q.symbol""")
-        n_all, n_uni = cur.fetchone()
+        cur.execute("""with q as (select distinct symbol, period_to from results_filings where period_to - period_from between 80 and 100),
+                            r as (select symbol, period_to, row_number() over (partition by symbol order by period_to) rn from q)
+                       select count(*), count(*) filter (where k.symbol is not null), count(*) filter (where r.rn >= 9), count(*) filter (where r.rn >= 9 and k.symbol is not null)
+                       from r left join symbols k on k.symbol = r.symbol""")
+        n_all, n_uni, e_all, e_uni = cur.fetchone()
         cur.execute("select count(*), count(*) filter (where sue_flag = 'ok'), count(*) filter (where eps is not null) from sue_quarterly")
         n_q, n_sue, n_eps = cur.fetchone()
         cur.execute("""select count(*) filter (where k.symbol is not null) from sue_quarterly s left join symbols k on k.symbol = s.symbol where s.sue_flag = 'ok'""")
         n_sue_uni = cur.fetchone()[0]
         cur.execute("select min(win_start), max(win_end), count(*) from results_windows")
         w0, w1, nw = cur.fetchone()
+        cur.execute("select max(filing_date), count(*) filter (where filing_date >= current_date - 365) from results_filings")
+        last_filing, n_recent = cur.fetchone()
     back = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
     complete = bool(w0 and w1 and w0 <= back + timedelta(days=31) and w1 >= date.today() - timedelta(days=31))
-    pct_all = round(100.0 * n_sue / n_all, 1) if n_all else 0.0
-    pct_uni = round(100.0 * n_sue_uni / n_uni, 1) if n_uni else 0.0
+    thin = bool((n_recent or 0) < 1500)
+    pct_all_l = round(100.0 * n_sue / n_all, 1) if n_all else 0.0
+    pct_uni_l = round(100.0 * n_sue_uni / n_uni, 1) if n_uni else 0.0
+    pct_all = round(100.0 * n_sue / e_all, 1) if e_all else 0.0
+    pct_uni = round(100.0 * n_sue_uni / e_uni, 1) if e_uni else 0.0
     gate = None if not complete else ("final_80" if min(pct_all, pct_uni) >= 80 else "interim_50" if min(pct_all, pct_uni) >= 50 else "below_50")
-    out = {"listed_symbol_quarters": n_all, "listed_universe": n_uni, "with_eps": n_eps, "with_sue": n_sue, "with_sue_universe": n_sue_uni, "pct_all": pct_all, "pct_universe": pct_uni,
-           "listing_complete": complete, "listing_span": f"{w0}..{w1}", "gate": gate}
+    out = {"gate_basis": "sue_eligible_quarters", "eligible_symbol_quarters": e_all, "eligible_universe": e_uni, "listed_symbol_quarters": n_all, "listed_universe": n_uni, "with_eps": n_eps,
+           "with_sue": n_sue, "with_sue_universe": n_sue_uni, "pct_all": pct_all, "pct_universe": pct_uni, "pct_all_listed": pct_all_l, "pct_universe_listed": pct_uni_l,
+           "listing_complete": complete, "listing_span": f"{w0}..{w1}", "latest_filing": str(last_filing), "filings_last_365d": n_recent, "listing_thin": thin, "gate": gate}
+    if thin:
+        log.error("SUE|LISTING_THIN only %s filings listed in the last 365 days (latest filing %s): the NSE results listing returns almost nothing for recent windows; recent quarters cannot carry a SUE", n_recent, last_filing)
     log.info("SUE|COVERAGE %s", json.dumps(out, default=str, separators=(",", ":")))
     return out
 

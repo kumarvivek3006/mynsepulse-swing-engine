@@ -37,6 +37,9 @@ UNIVERSE = os.environ.get("UNIVERSE", "nifty500")
 BACKFILL_YEARS = int(os.environ.get("BACKFILL_YEARS", "3"))
 
 
+_DBPOOL = {"checkout_timeouts": 0, "connect_errors": 0}                    # process-lifetime counters for the DBPOOL log lines
+
+
 def connect() -> psycopg.Connection:
     if not DATABASE_URL:
         raise RuntimeError("DATABASE_URL is not set")
@@ -51,12 +54,22 @@ def connect() -> psycopg.Connection:
     # session while the pooler routes the next EXECUTE to another — giving
     # 'prepared statement "_pg3_N" does not exist'. It only appears under
     # loops that repeat one query, such as the 500-symbol price backfill.
-    conn = psycopg.connect(
-        DATABASE_URL,
-        autocommit=False,
-        options="-c search_path=swing,public",
-        prepare_threshold=None,
-    )
+    try:
+        conn = psycopg.connect(
+            DATABASE_URL,
+            autocommit=False,
+            options="-c search_path=swing,public",
+            prepare_threshold=None,
+        )
+    except psycopg.OperationalError as exc:                                # R-115 item 2: the pooler's checkout timeout is counted and logged by name; the error still propagates unchanged
+        msg = str(exc)
+        if "ECHECKOUTTIMEOUT" in msg or "checkout" in msg.lower() or "max clients" in msg.lower() or "too many" in msg.lower():
+            _DBPOOL["checkout_timeouts"] += 1
+            log.error("DBPOOL|CHECKOUT_TIMEOUT #%d (%s)", _DBPOOL["checkout_timeouts"], msg.strip().replace("\n", " ")[:160])
+        else:
+            _DBPOOL["connect_errors"] += 1
+            log.error("DBPOOL|CONNECT_ERROR #%d (%s)", _DBPOOL["connect_errors"], msg.strip().replace("\n", " ")[:160])
+        raise
     return conn
 
 

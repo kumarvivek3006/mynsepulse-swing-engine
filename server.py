@@ -38,6 +38,11 @@ logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"))
 log = logging.getLogger("auth-server")
 
 app = FastAPI(title="mynsepulse swing engine", docs_url=None, redoc_url=None)
+try:                                                                       # R-115 item 2: response cache + connection cap on the read endpoints; read-only, switch READ_GUARD=off
+    import read_guard
+    read_guard.install(app)
+except Exception:                                                          # noqa: BLE001
+    log.exception("read_guard not installed (service unaffected)")
 
 STATE_PATH = Path("/data/oauth_state.json")
 STATE_TTL = timedelta(minutes=10)

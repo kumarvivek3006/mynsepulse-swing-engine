@@ -295,6 +295,7 @@ check("surprise = EPS(t) - EPS(t-4) from the filing four quarters earlier; the f
 check("SUE = surprise / sample std of the PRIOR four surprises; history shorter than four surprises is flagged, not computed", abs(float(last[6]) - exp_sue) < 1e-9 and rows[5][7] == "history_short" and rows[5][6] is None and rows[10][7] == "ok", (last, exp_sue, [r[7] for r in rows]))
 sc = RX.sue_coverage(conn)
 check("the coverage gate counts SUE rows over the symbol-quarters NSE listed, and is not evaluated while the listing ledger does not span the period", sc["with_sue"] == 4 and sc["listed_symbol_quarters"] >= 12 and sc["listing_complete"] is False and sc["gate"] is None, sc)
+check("R-115 gate (a): the denominator is the SUE-eligible quarters (>= 8 quarter-length periods); the old listed percentages are kept; a thin recent listing is flagged", sc["gate_basis"] == "sue_eligible_quarters" and sc["eligible_symbol_quarters"] >= 4 and sc["pct_all"] >= sc["pct_all_listed"] and sc["listing_thin"] is True and "filings_last_365d" in sc, sc)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
