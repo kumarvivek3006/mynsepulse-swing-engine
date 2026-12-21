@@ -1074,10 +1074,6 @@ def my_trades(request: Request):
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                with latest as (
-                    select distinct on (symbol) symbol, adj_close
-                    from ohlcv_daily order by symbol, trade_date desc
-                )
                 select s.id, s.symbol, y.company_name, s.setup_type, s.pattern,
                        s.entry_trigger, s.stop_loss, s.t1, s.t2, s.score_total,
                        s.status, s.as_of_date, s.base_low, s.pivot_bar_date,
@@ -1088,7 +1084,13 @@ def my_trades(request: Request):
                 from signals s
                 join symbols y on y.symbol = s.symbol
                 join signal_outcomes o on o.signal_id = s.id
-                left join latest l on l.symbol = s.symbol
+                left join lateral (
+                    -- last close per held symbol through the (symbol, trade_date)
+                    -- primary key: a few ms, where the former DISTINCT ON over the
+                    -- whole table read ~885k rows (3 s alone, 14 s under load; R-116)
+                    select d.adj_close from ohlcv_daily d
+                    where d.symbol = s.symbol order by d.trade_date desc limit 1
+                ) l on true
                 where o.entry_price is not null
                 order by (o.exit_date is not null), o.entry_date desc
             """)
