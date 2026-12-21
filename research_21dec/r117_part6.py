@@ -23,6 +23,8 @@ def main(directory, paths):
     cand = defaultdict(list)                       # symbol -> [(date_str, idx, detector)]
     for s, df in ctx.data.frames.items():
         b = F.compute_features(s, df)
+        if b is None:
+            continue
         cs, _err = D.detect_all(b)
         cand[s] = [(str(c.date)[:10], int(c.idx), c.detector) for c in cs]
     byd = {s: sorted(v, key=lambda x: x[1]) for s, v in cand.items()}

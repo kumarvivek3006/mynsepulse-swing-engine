@@ -61,6 +61,9 @@ def process_day(cx, full_bars: dict, industry: dict, cost) -> list:
                    "trigger_type": row.get("trigger_type"), "setup_archetype": row.get("setup_archetype"), "d1_converted": list(conv) if conv else None, "exh_warn": row.get("exhaustion_warning_legs"),
                    "liq_cr": sg0.liq_cr, "atr_pct": float(b.atr_pct[j]), "ind": industry.get(sym), "live_size_r": row.get("size_multiple"), "cov": row.get("coverage_pct"), "missing": row.get("missing_layers"),
                    "layers": _layers(row), "dist_hi": row.get("distance_from_52w_high_pct"), "j": j}
+            sh_ = {k: row.get(k) for k in ("v3_opt_shadow", "tag_levels_shadow", "confluence_shadow") if row.get(k) is not None}      # R-119 shadow fields (present only when their switches are shadow / set)
+            if sh_:
+                rec["shadow"] = sh_
             if v3r is not None:
                 rec["v3"] = {k: v3r.get(k) for k in ("primary_tag", "tags", "desk", "class", "plan", "cap", "regime", "stage_rule", "alloc", "v3_size_r", "l6", "arm", "conf", "features")}
             e0 = min(b.n - 1, j + 20)
