@@ -58,10 +58,19 @@ def layer_regime(ctx, sym, i, horizon) -> LayerResult:
     row = rg.iloc[i]
     cov, miss = _regime_coverage(row, RG.W, bool(row.get("vix_known", False)))
     raw = float(row["score"])
+    chop_info = None
+    import surge_regime_chop as RC                                                    # R-119 item 7: the choppiness term (SURGE_REGIME_CHOP off | shadow | on; default off)
+    if RC.mode() != "off":
+        cf = RC.for_ctx(ctx)
+        cv = None if cf is None or i >= len(cf) else cf["chop"].iat[i]
+        if cv is not None and cv == cv:
+            chop_info = {"chop": round(float(cv), 1), "raw_with_chop": round(RC.with_chop(raw, float(cv)), 1), "w": RC.weight(), "mode": RC.mode()}
+            if RC.mode() == "on":
+                raw = float(chop_info["raw_with_chop"])
     state, mult, mx = RG.label(raw)
     tilt = {h: float(50.0 + REGIME_TILT[h] * (raw - 50.0)) for h in REGIME_TILT}
     detail = {"raw": round(raw, 1), "state": state, "max_positions": mx, "coverage": round(cov, 3), "components_missing": miss,
-              "warm": bool(row.get("warm", False)), "tilted": {h: round(v, 1) for h, v in tilt.items()}}
+              "warm": bool(row.get("warm", False)), "tilted": {h: round(v, 1) for h, v in tilt.items()}, **({"chop": chop_info} if chop_info else {})}
     if cov < REGIME_MIN_COVERAGE or np.isnan(raw):
         return LayerResult("regime", score=None, passed=True, reason=f"regime coverage {cov:.0%} below {REGIME_MIN_COVERAGE:.0%}", missing=["regime_" + m for m in miss],
                            detail=detail, size_mult=mult, horizon_tilt=tilt)
