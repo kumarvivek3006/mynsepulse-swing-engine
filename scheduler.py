@@ -794,6 +794,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("results_fin not scheduled (live scheduler unaffected)")
 
+    try:                                              # 22 Dec 2026 (known issue 62, R-122): read-only probe of the Integrated Filing listing; XBRL_INTEGRATED=off by default: nothing is scheduled
+        import results_integrated
+        results_integrated.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("results_integrated not scheduled (live scheduler unaffected)")
+
     try:                                              # 22 Dec 2026 (R-119 item 9b): promoter pledge from the SHP XBRL filings (shp_pledge); SHP_PLEDGE=off by default: nothing is scheduled
         import shp_pledge
         shp_pledge.schedule(_scheduler, _guarded, IST)

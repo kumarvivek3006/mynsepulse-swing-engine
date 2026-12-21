@@ -653,7 +653,11 @@ def run_job() -> dict:
                 conn.commit()
             cli = NSEClient()
             start = _d(os.environ.get("XBRL_BACK_FROM", "2018-01-01"))
-            list_filings(conn, cli, start, date.today(), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "300") or 300))
+            import results_integrated as RI                                         # known issue 62: with XBRL_INTEGRATED=on the old lister stops at 2025-03-26 and the Integrated Filing lister takes over (off / probe: unchanged)
+            integ = RI.mode() == "on"
+            list_filings(conn, cli, start, (date(2025, 3, 26) if integ else date.today()), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "300") or 300))
+            if integ:
+                RI.list_filings_integrated(conn, cli, _d(os.environ.get("XBRL_INTEGRATED_FROM", "2025-03-27")) or date(2025, 3, 27), date.today(), max_seconds=float(os.environ.get("XBRL_LIST_SECONDS", "300") or 300))
             fetch_pending(conn, cli.session)
             c = coverage(conn)
             log.info("XBRL|COVERAGE %s", ";".join(f"{k}={v}" for k, v in c.items()))
