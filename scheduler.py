@@ -794,6 +794,18 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("results_fin not scheduled (live scheduler unaffected)")
 
+    try:                                              # 22 Dec 2026 (R-119 item 9b): promoter pledge from the SHP XBRL filings (shp_pledge); SHP_PLEDGE=off by default: nothing is scheduled
+        import shp_pledge
+        shp_pledge.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("shp_pledge not scheduled (live scheduler unaffected)")
+
+    try:                                              # 22 Dec 2026 (R-119 item 9c): daily bulk / block deal collector (history builds forward); BULK_BLOCK=off by default: nothing is scheduled
+        import bulk_block
+        bulk_block.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("bulk_block not scheduled (live scheduler unaffected)")
+
     try:                                              # 17 Dec 2026 (R-100 item 6): one-off intraday simulation of the Event desk from the 15-minute store (research only; writes one research_results row); INTRADAY_SIM=off disables
         import intraday_sim
         intraday_sim.schedule(_scheduler, _guarded, IST)

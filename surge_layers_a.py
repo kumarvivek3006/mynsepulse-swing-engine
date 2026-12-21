@@ -518,6 +518,18 @@ def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
         else:
             parts["deliv_ctx"] = sc
             det["delivery_context"] = dcx
+    import surge_smartmoney as SMV                                                    # R-119 item 9a: delivery VALUE z-score with price context (SURGE_SM_DELVAL off | shadow | on; default off)
+    sm_extra = None
+    if SMV.mode() != "off" and b is not None and j is not None:
+        dvc = SMV.delivery_value_context(ctx.deliv(sym), b, j, int(os.environ.get("SURGE_DELIVERY_LAG", "1")))
+        sc = SMV.score(dvc)
+        if sc is None:
+            miss.append("sm_delivery_value")
+        else:
+            det["delivery_value"] = dvc
+            if SMV.mode() == "on":
+                parts["deliv_val"] = sc
+                sm_extra = {"deliv_val": SMV.weight()}
     sh = ctx.share.get(sym)
     rows = sh.upto(d) if sh is not None else []
     prom = [r["promoter_pct"] for r in rows if _isnum(r.get("promoter_pct"))]
@@ -532,7 +544,9 @@ def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
         parts["dii"] = _ramp(dii[-1] - dii[-3], -1.0, 3.0)
     else:
         miss.append("sm_dii")
-    smw = COIL.SM2_W if coil_on else SM_W
+    smw = dict(COIL.SM2_W if coil_on else SM_W)
+    if sm_extra:
+        smw.update(sm_extra)
     w = {k: smw[k] for k in parts if smw.get(k, 0) > 0}
     if not w:
         return LayerResult("smart_money", reason="no smart-money input (block deals: no feed)", missing=miss, detail=det)
