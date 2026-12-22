@@ -1031,6 +1031,12 @@ def run(conn=None, trigger: str = "manual") -> dict:
                 DET.run_shadow(ctx, conn)
         except Exception:                                                              # noqa: BLE001
             log.exception("SURGE|DET|ERROR (the report is unaffected)")
+        try:                                                                           # R-135: the sequential-gate shadow engine (SURGE_GATES off | shadow); own tables and log only, never touches the report
+            import surge_gates as SG
+            if SG.mode() == "shadow":
+                SG.run_shadow(ctx, conn)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|GATES|ERROR (the report is unaffected)")
         if TV2.mode() == "shadow":
             TV2.flush(conn)                                                               # R-127: setup tags v2 shadow into swing.surge_tags_v2_shadow (never raises)
         import surge_acc_v2 as AV2
