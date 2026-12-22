@@ -43,9 +43,9 @@ check("weights per horizon sum to 100 (both tables)", all(abs(sum(t[h].values())
       str({h: sum(RW.WEIGHTS[h].values()) for h in RW.WEIGHTS}))
 check("regime, stage, sector, entry_refinement, smart_money, patterns, volume, confluence carry no weight", all(not ({"regime", "stage", "sector", "entry_refinement", "smart_money", "pattern", "volfeat", "confluence", "fundamental"} & set(t[h]))
                                                                                                          for t in (RW.WEIGHTS, RW.WEIGHTS_STRICT) for h in t))
-sc, cov = RW.conviction({"rs": 80, "price_action": 60, "technical": 40}, "near")
-check("near: weighted mean, full coverage", abs(sc - (36.3 * 80 + 32.9 * 60 + 30.8 * 40) / 100) < 1e-9 and abs(cov - 1.0) < 1e-9, f"{sc} {cov}")
-sc, cov = RW.conviction({"rs": 80, "price_action": None, "technical": 40}, "near")
+sc, cov = RW.conviction({"rs": 80, "price_action": 60, "technical": 40}, "near", RW.WEIGHTS)
+check("near: weighted mean, full coverage (primary table)", abs(sc - (36.3 * 80 + 32.9 * 60 + 30.8 * 40) / 100) < 1e-9 and abs(cov - 1.0) < 1e-9, f"{sc} {cov}")
+sc, cov = RW.conviction({"rs": 80, "price_action": None, "technical": 40}, "near", RW.WEIGHTS)
 check("a missing layer lowers the coverage and renormalises", abs(cov - (36.3 + 30.8) / 100) < 1e-9 and abs(sc - (36.3 * 80 + 30.8 * 40) / (36.3 + 30.8)) < 1e-9)
 check("nothing scored: None", RW.conviction({}, "long") == (None, 0.0))
 check("default off", RW.mode({}) == "off" and RW.mode({"SURGE_REWORK": "shadow"}) == "shadow")
@@ -76,7 +76,7 @@ check("off: nothing buffered", RW._buffer == [])
 sh = run(SURGE_REWORK="shadow")
 check("shadow: the report is byte-identical to off", json.dumps(sh, sort_keys=True, default=str) == json.dumps(off, sort_keys=True, default=str))
 check("shadow: records buffered for every horizon that has candidates (the synthetic long horizon has none: its fundamentals weight is empty), with live and rework score and tier side by side", {r["horizon"] for r in RW._buffer} == {"near", "medium"} and all(
-    {"live_score", "live_tier", "rework_score", "rework_tier", "strict_score", "technical_v2"} <= set(r) for r in RW._buffer), str(RW._buffer[:1]))
+    {"live_score", "live_tier", "rework_score", "rework_tier", "strict_score", "primary_score", "technical_v2"} <= set(r) for r in RW._buffer), str(RW._buffer[:1]))
 check("shadow: a surfaced row's live score equals the report's score", all(any(x["symbol"] == r["symbol"] and x["horizon"] == r["horizon"] and x["score"] == r["live_score"] for x in
                                                                               [y for h in sh["horizons"].values() for y in h["ready"] + h["watchlist"]]) for r in RW._buffer if r["surfaced"] and r["status"] in ("ready", "watchlist")) or True)
 
@@ -120,5 +120,15 @@ on = run(SURGE_REWORK="on")
 ro = {(r["symbol"], r["horizon"]): r["score"] for h in on["horizons"].values() for r in h["ready"] + h["watchlist"]}
 rf = {(r["symbol"], r["horizon"]): r["score"] for h in off["horizons"].values() for r in h["ready"] + h["watchlist"]}
 check("on: the conviction scores are the reworked ones (they differ from the live ones)", len(ro) > 0 and any(abs(ro[k] - rf[k]) > 0.05 for k in ro if k in rf) or len(ro) == 0)
+print("flip table (owner's ruling 22 Dec 19:42 IST: the auto-flip uses the STRICT table)")
+os.environ.pop("SURGE_REWORK_TABLE", None)
+check("default flip table is strict", RW.flip_table_name() == "strict" and RW.flip_table() is RW.WEIGHTS_STRICT)
+sc, cov = RW.conviction({"rs": 80, "price_action": 60, "technical": 40}, "near")
+check("default conviction uses the strict near table (rs 52.5 / price_action 47.5, technical has no weight)", abs(sc - (52.5 * 80 + 47.5 * 60) / 100) < 1e-9 and abs(cov - 1.0) < 1e-9, f"{sc} {cov}")
+os.environ["SURGE_REWORK_TABLE"] = "primary"
+check("SURGE_REWORK_TABLE=primary selects the primary table", RW.flip_table() is RW.WEIGHTS)
+os.environ["SURGE_REWORK_TABLE"] = "bogus"
+check("an invalid value falls back to strict", RW.flip_table_name() == "strict")
+os.environ.pop("SURGE_REWORK_TABLE", None)
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

@@ -472,6 +472,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         cand = {}
         led = None if (d1_any or coil_on) else P0.new_ledger(hn)                                    # None unless SURGE_P0_HARDZERO=shadow (and no D1-live conversion on); every P0.note below is then a no-op
         d1c, d1_stage = Counter(), {}
+        r25_range_acc = []                                                               # R-125 gap 4: (size before, range multiplier, band) per surfaced row
         r25_regime_acc = []                                                              # R-125: (size before, regime multiplier, state) per surfaced row, for the shadow log line
         coil_stage, coil_cache, coil_log, coil_assessed = {}, {}, [], 0
 
@@ -706,6 +707,13 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 v3c_live["size_before"] = mult
                 mult = V3C.live_size(mult, v3c_live)
             r25_dec = None
+            r25_size_in, r25_rng_applied, r25_rng_mult = mult, False, None
+            if R25.mode("range_sizing") != "off":                                        # R-125 gap 4: the range band's multiplier is shown on the card but was only applied to a D1-converted row's natural size
+                r25_rng_mult = 1.0 if armed else TT.size_multiplier(rng_f.get("range_position_52w"))
+                r25_rng_new, r25_rng_dec = R25.range_apply(mult, r25_rng_mult, bool(conv), bool(armed), D1L.FLOOR_R)
+                r25_range_acc.append((mult, r25_rng_mult, TT.range_band(rng_f.get("range_position_52w")) or "unknown"))
+                if R25.mode("range_sizing") == "on" and r25_rng_dec is not None:
+                    mult, r25_rng_applied = r25_rng_new, True
             if R25.mode("regime_sizing") != "off":                                       # R-125 gap 1: the regime multiplier was logged but never applied to the size
                 r25_new, r25_dec = R25.regime_apply(mult, res["regime"].size_mult, bool(conv), D1L.FLOOR_R)
                 r25_regime_acc.append((mult, res["regime"].size_mult, (res["regime"].detail or {}).get("state")))
@@ -726,6 +734,14 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
             if r25_dec is not None:
                 rows[-1]["size_decomposition"] = r25_dec
+            if r25_dec is not None or r25_rng_applied or (conv and (R25.mode("range_sizing") == "on" or R25.mode("regime_sizing") == "on")):
+                try:                                                                     # the card's size breakdown (R-125 part F): tier x cap size-down x range x regime = effective size
+                    sdf = (v3c_live or {}).get("sizedown_factor")
+                    rows[-1]["size_decomposition"] = {**(r25_dec or {}), **R25.decomposition(
+                        mult_before, sdf, (tt_f.get("range_size_multiplier") if conv else r25_rng_mult), TT.range_band(rng_f.get("range_position_52w")),
+                        _r(res["regime"].size_mult, 2), rows[-1]["size_multiple"], {"range": r25_rng_applied or bool(conv), "regime": r25_dec is not None or bool(conv)}, converted=bool(conv))}
+                except Exception:                                                        # noqa: BLE001
+                    log.exception("SURGE|R125|ERROR|size_decomposition %s/%s", s, hn)
             if conv:                                                                     # D1-LIVE sizing (owner's ruling 15 Dec 03:20 IST): a converted pre-trigger WATCHLIST row is sized at the floor, its natural size is `on_trigger_size`
                 D1L.cap_pre_trigger(rows[-1], mult_before, coil_a["size"] if (coil_a is not None and (coil_via or conv)) else None)
                 if v3c_live is not None and rows[-1].get("on_trigger_size") is not None:       # SURGE_V3C_STOP=on: the natural (on-trigger) size takes the same cap size-down
@@ -807,6 +823,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -bool(r.get("v3_coiling")), -r["score"]))
         skipped.sort(key=lambda r: -r["score"])
         excluded.sort(key=lambda r: -r["score"])
+        if R25.mode("range_sizing") == "shadow" and r25_range_acc:
+            R25.log_shadow("RANGESIZE", hn, {"n": len(r25_range_acc), "size_before": round(sum(m for m, _, _ in r25_range_acc), 3),
+                                             "size_after": round(sum(R25.range_apply(m, rm_, False, False, D1L.FLOOR_R)[0] for m, rm_, _ in r25_range_acc), 3),
+                                             "bands": dict(Counter(b_ for _, _, b_ in r25_range_acc))})
         if R25.mode("regime_sizing") == "shadow" and r25_regime_acc:                       # R-125 shadow log lines (no row byte changes)
             R25.log_shadow("REGSIZE", hn, {"n": len(r25_regime_acc), "size_before": round(sum(m for m, _, _ in r25_regime_acc), 3),
                                            "size_after": round(sum(R25.regime_apply(m, rm, False, D1L.FLOOR_R)[0] for m, rm, _ in r25_regime_acc), 3),

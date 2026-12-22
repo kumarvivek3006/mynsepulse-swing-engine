@@ -26,12 +26,13 @@ log = logging.getLogger("surge.rework")
 ENV = "SURGE_REWORK"
 
 # R-125 re-derivation with technical_v2 (R-123 method, purged selection half, variant A = proportional to the selection-half mean daily rank IC; project doc r125_rework_weights_22dec).
-# WEIGHTS (primary, the one the flip would use): every layer with a positive selection IC and a positive confirmation IC among rs / price_action / technical (and accumulation on medium):
+# WEIGHTS (primary, relaxed; NOT the flip table, see FLIP_TABLE): every layer with a positive selection IC and a positive confirmation IC among rs / price_action / technical (and accumulation on medium):
 #   near   rs 0.0306, price_action 0.0277, technical_v2 0.0260 (t_NW 1.9: just under the strict t > 2 rule, confirmation IC +0.0346)
 #   medium rs 0.0793, technical_v2 0.0835, price_action 0.0464, accumulation 0.0170 (selection year-stability 5/8 for technical_v2, confirmation IC +0.0239)
 #   long   the strict set (rs, technical_v2, price_action), all three pass the strict rule
 # WEIGHTS_STRICT: the layers that pass the strict rule (selection IC > 0, NW t > 2, at least 2/3 of selection years positive) and were validated walk-forward in the R-123 method.
-# Both are scored in the shadow and stored side by side; the forward test decides which one the flip uses.
+# Both are scored in the shadow and stored side by side. OWNER'S RULING (22 Dec 19:42 IST, section E): the auto-flip after 3 clean sessions uses the STRICT (walk-forward validated) table; the primary
+# table is logged alongside for reference and is revisited only if it clearly outperforms over 2-4 forward weeks (never on 3-session noise). SURGE_REWORK_TABLE = strict | primary (default strict) names the flip table.
 WEIGHTS: dict[str, dict[str, float]] = {
     "near": {"rs": 36.3, "price_action": 32.9, "technical": 30.8},
     "medium": {"rs": 35.1, "price_action": 20.5, "technical": 36.9, "accumulation": 7.5},
@@ -43,6 +44,18 @@ WEIGHTS_STRICT: dict[str, dict[str, float]] = {
     "long": {"rs": 27.2, "price_action": 32.8, "technical": 40.1},
 }
 WEIGHTS_SOURCE = "r125_rework_weights_22dec"
+
+
+def flip_table_name(env=None) -> str:
+    v = ((os.environ if env is None else env).get("SURGE_REWORK_TABLE", "strict") or "strict").strip().lower()
+    if v not in ("strict", "primary"):
+        log.error("SURGE_REWORK_TABLE=%r is not strict|primary; using strict", v)
+        return "strict"
+    return v
+
+
+def flip_table() -> dict:
+    return WEIGHTS if flip_table_name() == "primary" else WEIGHTS_STRICT
 _buffer: list[dict] = []
 
 
@@ -98,7 +111,7 @@ def layer_technical_v2(ctx, sym, i, horizon):
 # ---------------------------------------------------------------------------------------------- conviction
 def conviction(parts: dict[str, float | None], horizon: str, table: dict | None = None) -> tuple[float | None, float]:
     """(score 0-100 or None, coverage 0-1): the weighted mean over the layers with a weight and a score; coverage = scored weight / total weight of the horizon."""
-    w = (WEIGHTS if table is None else table)[horizon]
+    w = (flip_table() if table is None else table)[horizon]
     tot = sum(w.values())
     have = [(w[k], float(np.clip(v, 0.0, 100.0))) for k, v in parts.items() if k in w and w[k] > 0 and v is not None]
     if not have or tot <= 0:
@@ -115,11 +128,11 @@ def shadow_horizon(ctx, hn: str, i: int, as_of, cand: dict, tiers: dict, live_ro
         parts = {"rs": getattr(res.get("rs"), "score", None), "price_action": getattr(res.get("price_action"), "score", None), "accumulation": getattr(res.get("accumulation"), "score", None)}
         tv2 = layer_technical_v2(ctx, s, i, hn)
         parts["technical"] = tv2.score
-        sc, cv = conviction(parts, hn)
+        sc, cv = conviction(parts, hn)                                           # the FLIP table (strict by default)
         if sc is None:
             continue
         scores[s] = sc
-        parts_by[s] = (parts, cv, conviction(parts, hn, WEIGHTS_STRICT)[0])
+        parts_by[s] = (parts, cv, conviction(parts, hn, WEIGHTS_STRICT)[0], conviction(parts, hn, WEIGHTS)[0])
     if not scores:
         return None
     new_tiers = tier_fn(scores)
@@ -132,12 +145,13 @@ def shadow_horizon(ctx, hn: str, i: int, as_of, cand: dict, tiers: dict, live_ro
         r = live_rows.get(s)
         _buffer.append({"as_of": str(as_of), "symbol": s, "horizon": hn, "live_score": round(float(cand[s][1]), 2), "live_tier": tiers.get(s, (None, 0))[0], "rework_score": round(float(sc), 2),
                         "rework_tier": new_tiers.get(s, (None, 0))[0], "technical_v2": None if parts_by[s][0].get("technical") is None else round(float(parts_by[s][0]["technical"]), 1),
-                        "coverage": round(parts_by[s][1], 3), "strict_score": None if parts_by[s][2] is None else round(float(parts_by[s][2]), 2), "surfaced": r is not None, "status": (r or {}).get("status"), "size_live": (r or {}).get("size_multiple")})
+                        "coverage": round(parts_by[s][1], 3), "strict_score": None if parts_by[s][2] is None else round(float(parts_by[s][2]), 2),
+                        "primary_score": None if parts_by[s][3] is None else round(float(parts_by[s][3]), 2), "surfaced": r is not None, "status": (r or {}).get("status"), "size_live": (r or {}).get("size_multiple")})
     mig: dict[str, int] = {}
     for s in scores:
         k = f"{tiers.get(s, (None, 0))[0]}>{new_tiers.get(s, (None, 0))[0]}"
         mig[k] = mig.get(k, 0) + 1
-    out = {"h": hn, "n": len(scores), "top_third_overlap": round(len(live_top & new_top) / max(1, len(live_top)), 3), "tier_migration": mig, "weights_source": WEIGHTS_SOURCE}
+    out = {"h": hn, "n": len(scores), "top_third_overlap": round(len(live_top & new_top) / max(1, len(live_top)), 3), "tier_migration": mig, "weights_source": WEIGHTS_SOURCE, "flip_table": flip_table_name()}
     log.info("SURGE|R125|REWORK|SHADOW|%s", json.dumps(out, sort_keys=True, separators=(",", ":")))
     return out
 
@@ -146,7 +160,7 @@ def shadow_horizon(ctx, hn: str, i: int, as_of, cand: dict, tiers: dict, live_ro
 DDL = """
 create table if not exists surge_rework_shadow (
   as_of date not null, symbol text not null, horizon text not null,
-  live_score real, live_tier text, rework_score real, rework_tier text, technical_v2 real, coverage real, strict_score real,
+  live_score real, live_tier text, rework_score real, rework_tier text, technical_v2 real, coverage real, strict_score real, primary_score real,
   surfaced boolean, status text, size_live real, created_at timestamptz default now(),
   primary key (as_of, symbol, horizon)
 );
@@ -163,11 +177,12 @@ def flush(conn) -> int:
         with conn.cursor() as cur:
             cur.execute(DDL)
             cur.execute("alter table surge_rework_shadow add column if not exists strict_score real")
+            cur.execute("alter table surge_rework_shadow add column if not exists primary_score real")
             cur.executemany(
-                "insert into surge_rework_shadow (as_of, symbol, horizon, live_score, live_tier, rework_score, rework_tier, technical_v2, coverage, strict_score, surfaced, status, size_live) "
-                "values (%(as_of)s, %(symbol)s, %(horizon)s, %(live_score)s, %(live_tier)s, %(rework_score)s, %(rework_tier)s, %(technical_v2)s, %(coverage)s, %(strict_score)s, %(surfaced)s, %(status)s, %(size_live)s) "
+                "insert into surge_rework_shadow (as_of, symbol, horizon, live_score, live_tier, rework_score, rework_tier, technical_v2, coverage, strict_score, primary_score, surfaced, status, size_live) "
+                "values (%(as_of)s, %(symbol)s, %(horizon)s, %(live_score)s, %(live_tier)s, %(rework_score)s, %(rework_tier)s, %(technical_v2)s, %(coverage)s, %(strict_score)s, %(primary_score)s, %(surfaced)s, %(status)s, %(size_live)s) "
                 "on conflict (as_of, symbol, horizon) do update set live_score=excluded.live_score, live_tier=excluded.live_tier, rework_score=excluded.rework_score, rework_tier=excluded.rework_tier, "
-                "technical_v2=excluded.technical_v2, coverage=excluded.coverage, strict_score=excluded.strict_score, surfaced=excluded.surfaced, status=excluded.status, size_live=excluded.size_live", recs)
+                "technical_v2=excluded.technical_v2, coverage=excluded.coverage, strict_score=excluded.strict_score, primary_score=excluded.primary_score, surfaced=excluded.surfaced, status=excluded.status, size_live=excluded.size_live", recs)
         conn.commit()
         return len(recs)
     except Exception:                                                           # noqa: BLE001

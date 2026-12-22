@@ -19,7 +19,14 @@ surge_r125.py — SEQUENCE-GAP FIXES (owner's order of 22 Dec 2026, R-125). Thre
           is untouched and still ranks.
       shadow: a log line per horizon with the conviction-tier vs actionable-tier cross-count.
 
-With all three off nothing here is read and the report is byte-identical.
+  SURGE_RANGE_SIZING    off | shadow | on   (default off)   (owner's order 22 Dec 19:42 IST, part C: the fourth wiring defect)
+      Gap: the 52-week range band's size multiplier (0-30 1.0R, 30-70 1.0R, 70-90 0.75R, 90-98 0.5R, 98-100 0.25R; ARMED exempt at 1.0R) is shown on every card ("range scales the size") but is multiplied into the
+          size ONLY for a D1-converted pre-trigger row's natural `on_trigger_size` (surge_d1_live.cap_pre_trigger). A READY / LATE / WATCHING row's `size_multiple` is tier x cap size-down, so a Tier A row at 98-100 % of
+          its range carries 1.0R beside a note that says 0.25R (live evidence: swing.surge_trades, 14-21 Dec).
+      on: a plain (non D1-converted, non ARMED) row's size becomes size x range multiplier, never below the D1 floor when the size was at or above it, never raised; the row's `size_decomposition` shows
+          tier x size-down x range x regime = effective size. shadow: one log line per horizon (SURGE|R125|RANGESIZE|SHADOW), no row byte changes.
+
+With all four off nothing here is read and the report is byte-identical.
 """
 from __future__ import annotations
 
@@ -29,7 +36,7 @@ import os
 
 log = logging.getLogger("surge.r125")
 
-_NAMES = {"regime_sizing": "SURGE_REGIME_SIZING", "exh_defer": "SURGE_EXH_DEFER", "actionable_tier": "SURGE_ACTIONABLE_TIER"}
+_NAMES = {"regime_sizing": "SURGE_REGIME_SIZING", "range_sizing": "SURGE_RANGE_SIZING", "exh_defer": "SURGE_EXH_DEFER", "actionable_tier": "SURGE_ACTIONABLE_TIER"}
 TIER_CUTS = (("A", 0.10), ("B", 0.30), ("C", 0.50))                          # same percentile cuts as surge_core.TIER_CUTS
 
 
@@ -56,6 +63,33 @@ def regime_apply(size: float, regime_mult, converted: bool, floor: float) -> tup
         after = max(after, floor)
     after = min(after, float(size))                                            # the regime multiplier only ever scales down or keeps (its values are <= 1)
     return after, {"tier_size": size, "regime_size_mult": round(rm, 2), "size_after": after}
+
+
+def range_apply(size: float, range_mult, converted: bool, armed: bool, floor: float) -> tuple[float, dict | None]:
+    """(size after the 52-week range band's multiplier, decomposition). A converted pre-trigger row (its natural size already has the range), an ARMED row (exempt, 1.0R), a zero size or an unknown range
+    is returned as it is (decomposition None). Never raised, never below the floor when the size was at or above it."""
+    if converted or armed or not size or range_mult is None:
+        return size, None
+    rm = float(range_mult)
+    after = round(float(size) * rm, 4)
+    if size >= floor:
+        after = max(after, floor)
+    after = min(after, float(size))
+    return after, {"size_before_range": size, "range_size_multiplier": round(rm, 2), "size_after_range": after}
+
+
+def decomposition(tier_mult, size_down, range_mult, range_band, regime_mult, size_after, applied: dict, converted: bool = False) -> dict:
+    """The card's size breakdown: tier multiple x cap size-down x range x regime = effective size (what the trader sees as 'why 0.34R'). `applied` says which of range / regime are in the size now."""
+    parts = [f"{tier_mult:g}R tier"]
+    if size_down is not None and size_down < 1.0:
+        parts.append(f"x {size_down:g} cap size-down")
+    if range_mult is not None and range_mult != 1.0:
+        parts.append(f"x {range_mult:g} range ({range_band} band{'' if applied.get('range') else ', not applied'})")
+    if regime_mult is not None and regime_mult != 1.0:
+        parts.append(f"x {regime_mult:g} regime{'' if applied.get('regime') else ' (not applied)'}")
+    return {"tier_multiple": tier_mult, "size_down_factor": size_down, "range_band": range_band, "range_size_multiplier": range_mult, "regime_size_mult": regime_mult,
+            "range_applied": bool(applied.get("range")), "regime_applied": bool(applied.get("regime")), "size_after": size_after, "converted_on_trigger": bool(converted),
+            "formula": " ".join(parts) + f" = {size_after:g}R" + (" on trigger" if converted else "")}
 
 
 # ---------------------------------------------------------------------------------------------- exhaustion deferral

@@ -8,7 +8,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-KEYS = ("SURGE_REGIME_SIZING", "SURGE_EXH_DEFER", "SURGE_ACTIONABLE_TIER")
+KEYS = ("SURGE_REGIME_SIZING", "SURGE_EXH_DEFER", "SURGE_ACTIONABLE_TIER", "SURGE_RANGE_SIZING")
 for k in KEYS:
     os.environ.pop(k, None)
 import e2_backtest as BT
@@ -62,8 +62,8 @@ for tt in ("off", "on"):
     R.L13_MODE = "off"
     print(f"--- trigger-type mode {tt}")
     base = run()
-    sh = run(SURGE_REGIME_SIZING="shadow", SURGE_EXH_DEFER="shadow", SURGE_ACTIONABLE_TIER="shadow")
-    check("all three in shadow: the report is byte-identical to off", blob(sh) == blob(base))
+    sh = run(SURGE_REGIME_SIZING="shadow", SURGE_EXH_DEFER="shadow", SURGE_ACTIONABLE_TIER="shadow", SURGE_RANGE_SIZING="shadow")
+    check("all four in shadow: the report is byte-identical to off", blob(sh) == blob(base))
     on = run(SURGE_REGIME_SIZING="on", SURGE_EXH_DEFER="on", SURGE_ACTIONABLE_TIER="on")
     rb, ro = all_rows(base), all_rows(on)
     print(f"      off: {len(rb)} ready+watch rows; on: {len(ro)}")
@@ -74,6 +74,15 @@ for tt in ("off", "on"):
     check("regime sizing on: no size rises above its off value", all(r2["size_multiple"] <= r1["size_multiple"] + 1e-9 for r1, r2 in zip(all_rows(base), rr) if (r1["symbol"], r1["horizon"]) == (r2["symbol"], r2["horizon"])))
     check("regime sizing on: the conviction score, tier and levels are untouched", all((r1["score"], r1["tier"], r1["stop_price"], r1["t1_price"]) == (r2["score"], r2["tier"], r2["stop_price"], r2["t1_price"])
                                                                               for r1, r2 in zip(rb, rr) if (r1["symbol"], r1["horizon"]) == (r2["symbol"], r2["horizon"])))
+    rg_on = run(SURGE_RANGE_SIZING="on")
+    rg = all_rows(rg_on)
+    idx = {(r["symbol"], r["horizon"]): r for r in rb}
+    check("range sizing on: no size rises above its off value", all(r["size_multiple"] <= idx[(r["symbol"], r["horizon"])]["size_multiple"] + 1e-9 for r in rg if (r["symbol"], r["horizon"]) in idx))
+    check("range sizing on: score, tier and levels untouched", all((r["score"], r["tier"], r["stop_price"], r["t1_price"]) == (idx[(r["symbol"], r["horizon"])]["score"], idx[(r["symbol"], r["horizon"])]["tier"], idx[(r["symbol"], r["horizon"])]["stop_price"],
+                                                                         idx[(r["symbol"], r["horizon"])]["t1_price"]) for r in rg if (r["symbol"], r["horizon"]) in idx))
+    plain = [r for r in rg if not r.get("d1_converted") and r.get("setup_state") != "armed" and (r.get("range_size_multiplier") or 1.0) < 1.0 and idx.get((r["symbol"], r["horizon"]), {}).get("size_multiple", 0) > 0.25]
+    check("range sizing on: a plain row inside a reduced band is smaller than off, and carries the breakdown", all(r["size_multiple"] < idx[(r["symbol"], r["horizon"])]["size_multiple"] and "size_decomposition" in r for r in plain), str(len(plain)))
+    print(f"      range-reduced plain rows with size > floor: {len(plain)}")
     at = run(SURGE_ACTIONABLE_TIER="on")
     ra = all_rows(at)
     check("actionable tier on: every ready / watchlist row carries the field, the conviction tier is unchanged", all("actionable_tier" in r for r in ra) and
