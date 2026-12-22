@@ -11,7 +11,7 @@ v2 gives every setup a LIFECYCLE STATE (forming -> triggered -> active), one sha
   breakout   forming   not broken out; close within 5 % under the 52-week high and the 20-session range within 12 % of its mean (a coil under the pivot): the pre-breakout WATCHLIST row.
              triggered the breakout bar is today: close over the prior 52-week high on more than 1.5x the 50-day volume.
              active    a breakout bar in the last 10 sessions on that volume and the close still within 3 % of (or above) its pivot.
-  pullback   one definition, the 20-day EMA, in an uptrend (close over the 50-day average and the 50-day over the 200-day or the close over the 200-day): the 20-session high at least 3 % above the pullback low.
+  pullback   one definition, the 20-day EMA, in an uptrend (close over the 50-day average and the 50-day over the 200-day or the close over the 200-day): the 20-session high at least 4 % above the pullback low.
              forming   the last-3-session low touched the 20-day EMA (within 0.5 ATR) and the close is still under it.
              triggered the close is back over the 20-day EMA after such a touch, today an up-day.
              active    triggered within the last 5 sessions and still over the EMA.
@@ -55,7 +55,7 @@ def mode(env=None) -> str:
 
 COIL_NEAR_PCT, COIL_RANGE = 0.05, 0.12
 ACTIVE_BO_BARS, ACTIVE_BO_BAND = 10, 0.03
-PULL_MIN_DEPTH, TOUCH_ATR, PULL_ACTIVE_BARS = 0.03, 0.5, 5
+PULL_MIN_DEPTH, TOUCH_ATR, PULL_ACTIVE_BARS = 0.04, 0.25, 5
 POCKET_BASE_RANGE, SPRING_TRIG, SPRING_ACTIVE = 0.25, 3, 10
 ORDER = ("event_gap", "wyckoff_spring", "breakout", "pullback", "pocket_pivot", "reversal_stage1_to_2")
 _STATE_RANK = {"triggered": 0, "active": 1, "forming": 2}
@@ -83,7 +83,18 @@ def breakout_v2(b, j):
     return None
 
 
+def _reclaim(b, e20, k, atr):
+    """A real dip and a reclaim on bar k: a close at or under the 20-day EMA in the 3 sessions before, a low within TOUCH_ATR x ATR of the EMA over the last 3 sessions, and today a close back over it on an up-day."""
+    if not (_ok(e20[k]) and k >= 4):
+        return False
+    dipped = bool(np.any(b.c[k - 3:k] <= e20[k - 3:k]))
+    touched = float(np.min(b.l[k - 2:k + 1])) <= float(e20[k]) + TOUCH_ATR * atr
+    return bool(dipped and touched and b.c[k] >= e20[k] and b.c[k] > b.c[k - 1])
+
+
 def pullback_v2(b, j):
+    """One pullback definition on the 20-day EMA (the trigger's own average). A first version (touch within 0.5 ATR, no dip required) tagged 13 % of all stock-days TRIGGERED in the 22 Dec scan: any ordinary
+    wobble over the EMA counted. This version needs a real dip (a close at or under the EMA in the last 3 sessions), a touch within 0.25 ATR and a depth of 4 % from the 20-session high."""
     if j < 210 or not _ok(b.atr14[j]):
         return None
     e20 = TX.ma(b, "ema20")
@@ -95,15 +106,14 @@ def pullback_v2(b, j):
     lo3 = float(np.min(b.l[j - 2:j + 1]))
     if not (hi20 > 0 and (hi20 - lo3) / hi20 >= PULL_MIN_DEPTH):
         return None
-    touched = lo3 <= float(e20[j]) + TOUCH_ATR * atr
-    if touched and b.c[j] < e20[j]:
+    if b.c[j] < e20[j] and lo3 <= float(e20[j]) + TOUCH_ATR * atr:
         return "forming", {"ema20": round(float(e20[j]), 2)}
-    if touched and b.c[j] >= e20[j] and b.c[j] > b.c[j - 1]:
+    if _reclaim(b, e20, j, atr):
         return "triggered", {"ema20": round(float(e20[j]), 2)}
-    for k in range(j - 1, j - PULL_ACTIVE_BARS - 1, -1):                               # triggered in the last 5 sessions and still over the EMA
-        lo3k = float(np.min(b.l[k - 2:k + 1]))
-        if lo3k <= float(e20[k]) + TOUCH_ATR * atr and b.c[k] >= e20[k] and b.c[k] > b.c[k - 1] and b.c[j] >= e20[j]:
-            return "active", {"ema20": round(float(e20[j]), 2), "sessions_ago": j - k}
+    if b.c[j] >= e20[j]:
+        for k in range(j - 1, j - PULL_ACTIVE_BARS - 1, -1):
+            if _reclaim(b, e20, k, atr):
+                return "active", {"ema20": round(float(e20[j]), 2), "sessions_ago": j - k}
     return None
 
 
