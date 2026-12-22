@@ -47,6 +47,7 @@ import surge_p0 as P0                                                           
 import surge_coil as COIL                                                           # COILING state + richer accumulation ingredients (SURGE_V3_COILING: off | shadow | on; unset = shadow when the master is on)
 import surge_triage as TRI                                                          # R-75..78: Core / Background / Skipped (SURGE_TRIAGE: off | shadow | on; off = the report without this module)
 import surge_legs as LEGS                                                           # R-72: pre-entry validity per trigger leg (SURGE_INVALID_GATE: off | shadow | on; off = the report without this module)
+import surge_rework as RW                                                           # R-125 conviction rework (SURGE_REWORK: off | shadow | on; default off = the report without this module)
 import surge_r125 as R25                                                            # R-125 sequence-gap fixes: regime sizing, exhaustion deferral, actionable tier (each off | shadow | on; default off = the report without this module)
 import surge_d1_live as D1L                                                         # D1-LIVE conversions (SURGE_P0_D1_LIVE and per-conversion switches; all OFF by default; owner's approval needed to switch)
 
@@ -498,6 +499,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 P0.note(led, s, "failed_quality", res=res, b=b, j=j)
                 continue
             score, cov, missing = S.conviction(res, hn, "additive")
+            if RW.mode() == "on":                                                       # R-125: the reworked conviction REPLACES the live one (only after the shadow verification and the owner's flip rule)
+                rw_parts = {"rs": getattr(res.get("rs"), "score", None), "price_action": getattr(res.get("price_action"), "score", None), "accumulation": getattr(res.get("accumulation"), "score", None),
+                            "technical": RW.layer_technical_v2(ctx, s, i, hn).score}
+                score, cov = RW.conviction(rw_parts, hn)
             if score is None or cov < S.MIN_COVERAGE:
                 c["thin_coverage"] += 1
                 P0.note(led, s, "thin_coverage", res=res, score=score, cov=cov, b=b, j=j)
@@ -862,6 +867,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 V3H.shadow_weighting(ctx, hn, i, cand, rows, tiers, v3m)
             except Exception:                                                                 # noqa: BLE001
                 log.exception("SURGE|V3|ERROR|shadow_weighting %s", hn)
+        if RW.mode() == "shadow":                                                         # R-125: the reworked conviction beside the live one, logged and buffered (nothing in the report changes)
+            try:
+                RW.shadow_horizon(ctx, hn, i, as_of, {s_: v for s_, v in cand.items() if s_ not in grad_}, tiers, {r["symbol"]: r for r in rows}, S.assign_tiers)
+            except Exception:                                                            # noqa: BLE001
+                log.exception("SURGE|R125|REWORK|ERROR shadow %s", hn)
         d1_recs = P0.shadow_horizon(ctx, hn, i, as_of, led, cand, tiers, {r["symbol"] for r in rows}, counts)    # shadow log lines only; never raises, never touches `out`
         SZ.shadow_horizon(ctx, hn, i, as_of, cand, rows, skipped, d1_recs)                              # D2 sizing v2 shadow (SURGE_P0_SIZINGV2): log lines only
     if v3c_on:                                                                           # v3 complete: conviction thirds, the final v3 size, the day's summary line (log only)
@@ -983,6 +993,8 @@ def run(conn=None, trigger: str = "manual") -> dict:
                 conn.rollback()
                 return False
         out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m), is_holiday=is_holiday))
+        if RW.mode() == "shadow":
+            RW.flush(conn)                                                               # R-125: the buffered shadow records into swing.surge_rework_shadow (never raises)
         try:                                                                           # 79e24f4 comparator: only when Phase 1 is `on`; logs what 79e24f4 would have surfaced, never touches `out`
             import surge_v3_cmp as CMP
             if CMP.active():
