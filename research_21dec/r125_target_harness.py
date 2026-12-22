@@ -187,9 +187,18 @@ def process_day(cx, full_bars: dict, cost) -> list:
 
 def collect(ctx_dir: str, dates: list, out_path: str, progress_every: int = 5) -> int:
     ctx = CV.load_ctx(ctx_dir)
+    prior = []
+    if os.path.exists(out_path + ".part"):                                          # resume: the records already collected, and the report days they cover (the last day is redone)
+        prior = pickle.load(open(out_path + ".part", "rb"))
+        done = sorted({r["day"] for r in prior})
+        if done:
+            last = done[-1]
+            prior = [r for r in prior if r["day"] != last]
+            dates = [d for d in dates if str(d)[:10] >= last]
+            print(f"resume: {len(prior)} rows kept, {len(dates)} dates left", flush=True)
     full_bars = {s: F.compute_features(s, df) for s, df in ctx.data.frames.items()}
     cost = H.IndianDelivery("owner")
-    recs, t0 = [], time.time()
+    recs, t0 = list(prior), time.time()
     for di, d in enumerate(dates):
         recs += process_day(MB.ctx_at(ctx, d), full_bars, cost)
         if (di + 1) % progress_every == 0:
