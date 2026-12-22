@@ -1,0 +1,727 @@
+TYPED INSTRUCTION — 7 proven setup detectors. Full sequence logic. Institutional-grade rejection. Deterministic pivots, no repainting, explicit BOS/CHoCH/OB/FVG/Wyckoff definitions. Revised from prior version with reviewer feedback. No loose ends.
+
+============================================================
+SECTION 0 — DESIGN PRINCIPLES
+============================================================
+P1. SEQUENCE FIRST: 13-phase evaluation in order. Short-circuit on fail. Rejection reason enum logged.
+P2. NO MANUFACTURED LEVELS: entry/stop/T1/T2 all organic from structural levels. ATR only 0.5 buffer (1.0 for spring). Never fixed %. Never ATR without structural anchor.
+P3. INSTITUTIONAL REJECTION: all critical gates must pass, no red flag. Rejection enums.
+P4. R:R >= 1.5: hard floor. Extension: next structural resistance → 1.5R floor → reject. Never extend past a resistance above.
+P5. RSI(14) > 50 AND <= 75 at trigger bar.
+P6. CANDLE PATTERN on trigger bar from pre-registered list.
+P7. FIB CONFLUENCE within ±0.5 ATR of level.
+P8. FUNDAMENTALS CONDITIONAL: reject on confirmed red flag when data exists; boost size on confirmed quality; neutral when missing. XBRL_FIN 10.8% — do not block.
+P9. EVENTS GATE: no entry if earnings within 5 sessions or board meeting within 3 sessions. Missing events → proceed.
+P10. PORTFOLIO CAPS: max concurrent, max per sector, max heat, correlation-based reject.
+P11. NO ELIMINATION: state machine (R-138) stays as shadow diagnostic. Linear score path live unchanged. All prior switches kept.
+P12. FDR CORRECTION: BH q=0.10 across 7 detectors.
+P13. SAME-SETUP-NOT-PICKED CONTROL: mandatory per setup.
+P14. NO REPAINTING: evaluation at bar T uses ONLY bars 1..T (no future bars). Pivot confirmation rules enforce determinism (see Section 0.5).
+P15. DETERMINISTIC PIVOTS: every swing reference is a confirmed N-N pivot. No unconfirmed pivots referenced.
+
+============================================================
+SECTION 0.5 — DETERMINISTIC DEFINITIONS (must be coded exactly as given)
+============================================================
+
+-- BARS AND LOOKAHEAD RULE --
+At evaluation bar T (end of bar T close):
+  * Only bars 1..T are available. No bar T+1 or later is ever read.
+  * All indicator values use bars up to T only.
+  * Pivot confirmation follows N-N rule below.
+  * A pivot at bar B is usable at T only if B+N <= T (see below).
+
+-- PIVOT DEFINITIONS (non-repainting) --
+N-N PIVOT HIGH at bar B:
+  * B.high > high of bars B-1..B-N (N bars before)
+  * B.high > high of bars B+1..B+N (N bars after)
+  * Confirmed at close of bar B+N
+  * Usable at evaluation bar T iff B+N <= T (bar B+N must have closed)
+  * If N-N pivot high is defined as "pivot high" and 5-bar, then B+5 must close before it is confirmed
+N-N PIVOT LOW at bar B:
+  * B.low < low of bars B-1..B-N
+  * B.low < low of bars B+1..B+N
+  * Same confirmation rule
+
+Swing pivots: N=5 (5-5). Internal pivots: N=3 (3-3). Both pre-registered.
+
+Storage per symbol per day:
+  * Store list of (pivot_bar, pivot_type, pivot_high_or_low) for all confirmed pivots
+  * "Most recent confirmed swing high" = the latest pivot in this list before bar T (B+5 <= T)
+
+-- BOS (Break of Structure) — continuation signal --
+Bullish BOS at bar T:
+  * T.close > most_recent_confirmed_swing_high.high
+  * T.volume >= 1.2 × trailing_20d_avg_volume (excluding bar T)
+  * Requires prior uptrend context (see Phase 2 structure gate)
+
+-- CHoCH (Change of Character) — reversal signal --
+Bullish CHoCH at bar T:
+  * Prior structure was bearish: a liquidity sweep of a confirmed swing low occurred (bar S where S.low < prior_swing_low AND S reclaimed above prior_swing_low within 1-3 sessions)
+  * AND T.close > the internal lower-high (the most recent confirmed 3-3 pivot high that formed during the bearish leg after the sweep)
+  * This is a reversal signal — distinct from BOS (continuation)
+
+-- ORDER BLOCK (strict definition) --
+Bullish Order Block:
+  * OB bar B = the last down-close candle (B.open > B.close) immediately before an impulse move up
+  * "Immediately before" = B+1 is the first bar of the impulse segment
+  * Impulse segment: 1-3 consecutive bars starting at B+1 (define segment end as the bar with highest high in the first 3 bars; or fixed 3-bar window)
+  * Displacement criteria:
+      - Impulse segment high − OB bar low >= 2.0 ATR (ATR = 14-day Wilder)
+      - At least one bar in the impulse segment has range >= 1.2 × ATR (that bar is the "displacement bar")
+  * OB bar validity:
+      - B.close < B.open (down close)
+      - B body >= 0.5 × avg_body_20d (20-day body average; body = |close - open|)
+      - B.volume >= 1.2 × trailing_20d_avg_volume
+  * OB zone: [B.low, B.high]
+  * OB validity window: 20 bars from B. Price must return to OB zone within bars B+1..B+20. After B+20, OB expires (not usable).
+  * OB invalidation: close below B.low − 0.5 ATR
+
+-- FVG (Fair Value Gap, strict definition) --
+Bullish FVG:
+  * 3-bar pattern: bar1.high < bar3.low (strict gap exists between bar1.high and bar3.low)
+  * Bar 2 (the middle bar) is the impulse bar:
+      - Bar2.close > Bar2.open (green)
+      - Bar2 body >= 1.0 × ATR (14-day)
+      - Bar2 close in top 25% of Bar2 range
+      - Bar2.volume >= 1.5 × trailing_20d_avg_volume
+  * FVG zone: [bar1.high, bar3.low]
+  * Fill definition: price enters the gap by >= 50% of gap height
+      - Gap height = bar3.low − bar1.high
+      - Fill threshold = bar1.high + 0.5 × gap_height (midpoint of gap)
+      - Fill event: bar T low <= fill_threshold (price reached at least midpoint of gap)
+      - "Fill bar" = the first bar after FVG formation where fill event occurs
+  * FVG invalidation: close below bar1.high − 0.5 ATR
+  * FVG validity window: 20 bars from bar3 (the right edge of FVG). After 20 bars, FVG expires.
+
+-- WYCKOFF STRUCTURAL DEFINITIONS (strict) --
+Phase A-B base:
+  * SC (Selling Climax): the lowest low in a lookback of 20 bars before the spring bar
+      - Confirm: SC.low <= all bars B-20..B-1 lows (where B = spring bar)
+  * AR (Automatic Rally): the highest high of the bounce in bars B-20+1..B-5 (the bounce after SC, before the spring)
+      - AR.high = max(high) in bars after SC (at least 3 bars after SC, before spring)
+  * ST (Secondary Test): a subsequent test of SC low (a bar after AR whose low approaches SC low within 1 ATR) before the spring
+  * Spring: undercut of SC.low by <= 1.5 ATR (primary) OR <= 2.0 ATR (sensitivity variant — pick primary, test sensitivity)
+      - Spring bar low < SC.low
+      - Spring bar low >= SC.low − (limit × ATR)
+  * SOS (Sign of Strength): rally that breaks above AR.high
+      - SOS bar close > AR.high on volume >= 1.5 × trailing_20d_avg_volume
+  * LPS (Last Point of Support): pullback after SOS that holds above the SOS origin level
+      - LPS bar close > SOS bar low AND LPS bar close > AR.high (holds above AR high after SOS)
+      - LPS bar volume < 0.7 × trailing_20d_avg_volume (dry-up)
+  * BUEC (Back Up to Edge of Creek): test of AR.high (the SOS breakout level) after SOS on low volume
+      - BUEC bar low approaches AR.high within 1 ATR AND close > AR.high
+      - BUEC bar volume < 0.7 × trailing_20d_avg_volume
+
+-- MULTI-TIMEFRAME ALIGNMENT --
+HTF ratio = next timeframe up:
+  * Daily signal → HTF = weekly (7× ratio)
+  * 15-min signal → HTF = 60-min (4× ratio)
+  * 60-min signal → HTF = 4-hour (4× ratio) or daily (24×) — pre-register
+  * Weekly signal → HTF = monthly
+HTF trend must agree with LTF signal direction:
+  * For a long setup, HTF trend must be UP:
+      - HTF close > HTF 20-period MA
+      - HTF 10-EMA > HTF 20-MA (or equivalent for chosen HTF)
+      - HTF RS positive (HTF price vs HTF benchmark)
+  * If HTF trend disagrees → reject: mtf_htf_disagrees
+
+-- ATR, VOLUME, RSI, MA PERIODS --
+ATR: 14-day Wilder ATR (ATR14). All "ATR" references mean ATR14 unless otherwise stated.
+Volume comparison: trailing 20-day average volume EXCLUDING the reference bar
+  * For evaluation at bar T, reference volume = avg(volume[T-20..T-1]) (20 values, excluding T)
+  * "Volume >= Xx 20-day avg" means: bar_T.volume >= X × avg(volume[T-20..T-1])
+RSI: 14-day Wilder RSI (RSI14). All "RSI" references mean RSI14.
+MA/EMA (daily): 20-day EMA, 50-day SMA, 200-day SMA
+MA/EMA (weekly): 10-week EMA, 20-week SMA
+
+-- FIBONACCI DEFINITIONS (exact formulas) --
+For an up swing from L (swing low) to H (swing high), leg = H − L:
+  * Retracement R (0.382, 0.5, 0.618, 0.786):
+      level = L + (1 − R) × leg = H − R × leg
+  * Extension E (1.272, 1.618, 2.0):
+      level = L + E × leg = H + (E − 1) × leg
+Fib confluence check:
+  * Relevant Fib level within ±0.5 ATR of the structural level being validated
+  * "Relevant" = pre-registered per setup (e.g., retracement of the BOS leg for setup 1)
+  * If no Fib level is within 0.5 ATR → reject: no_fib_confluence
+  * Which Fib levels are "relevant" is pre-registered per setup (in the setup spec)
+
+-- CANDLE PATTERN DEFINITIONS (strict) --
+Pre-register per setup which patterns qualify (subset from below):
+1. Bullish engulfing:
+   - T: green (close > open)
+   - T-1: red (close < open)
+   - T.open <= T-1.close AND T.close >= T-1.open (body fully engulfs prior body)
+   - Both bodies >= 0.5 × avg_body_20d
+2. Hammer (bullish pin bar):
+   - Lower wick >= 2.0 × body (body = |close − open|)
+   - Upper wick <= 0.5 × body
+   - Close in top 30% of T's range
+3. Morning star (3-bar):
+   - T-2: red body >= 1.0 × ATR
+   - T-1: small body <= 0.3 × T-2 body
+   - T: green body closing above (T-2.open + T-2.close) / 2
+4. Bullish piercing line:
+   - T: green; T.open < T-1.close; T.close > (T-1.open + T-1.close) / 2
+5. Strong bullish close:
+   - Body >= 1.0 × ATR
+   - Close in top 30% of range
+6. Bullish long-wick close (variant of hammer with body still green):
+   - Same as hammer but T.close > T.open (green close)
+
+Default list per setup (pre-register per setup — examples):
+  * BOS_RETEST: engulfing, hammer, morning star, piercing line, strong close
+  * ORDER_BLOCK: engulfing, hammer, strong close
+  * LIQUIDITY_SWEEP: engulfing, hammer, morning star, piercing line
+  * FVG_FILL: engulfing, hammer, strong close
+  * PULLBACK: engulfing, hammer, strong close
+  * BO_PULLBACK: engulfing, hammer, morning star, strong close
+  * WYCKOFF_ACC: engulfing, hammer, morning star, piercing line, strong close
+
+============================================================
+SECTION 1 — THE 13-PHASE EVALUATION FLOW (pseudocode)
+============================================================
+
+def evaluate_symbol_day(symbol, day):
+    # PHASE 1 — ELIGIBILITY
+    if regime_state[day] == RISK_OFF: return REJECT('regime_risk_off')
+    if sector_state[symbol.sector][day] == WEAK: return REJECT('sector_weak')
+    if liquidity_20d_avg_turnover[symbol][day] < MIN_LIQUIDITY: return REJECT('illiquid')
+    if symbol in ASM_GSM_T2T[day]: return REJECT('surveillance')
+    if data_stale_or_corrupt[symbol][day]: return REJECT('data_stale')
+
+    # PHASE 2 — STRUCTURE (uses deterministic pivots and MA/EMA definitions)
+    if not (close > sma50 > sma200 and sma50_rising and sma200_rising):
+        return REJECT('structure_ma_misaligned')
+    if not (ema20 > sma50): return REJECT('structure_ema20_below_sma50')
+    if count_higher_lows_last_20sessions_using_5_5_pivots() < 2:
+        return REJECT('structure_no_higher_lows')
+    if stage[symbol][day] in (3, 4): return REJECT('structure_stage_3_or_4')
+    if not (weekly_close > weekly_20ma and weekly_10ema > weekly_20ma):
+        return REJECT('mtf_weekly_bearish')
+    if weekly_rs_line[day] < 0: return REJECT('mtf_weekly_rs_negative')
+    if rsi14[day] < 50: return REJECT('rsi_below_50')
+    if rsi14[day] > 75: return REJECT('rsi_overbought')
+
+    # PHASE 3 — SETUP DETECTION (try all 7 — each uses Section 0.5 definitions)
+    candidates = []
+    for setup in [BOS_RETEST, ORDER_BLOCK, LIQUIDITY_SWEEP, FVG_FILL, PULLBACK, BO_PULLBACK, WYCKOFF_ACC]:
+        result = setup.detect(symbol, day)
+        if not result.trigger_detected:
+            if result.is_forming: log_forming(symbol, day, setup, result.forming_reason)
+            continue
+
+        # PHASE 4 — CRITICAL CONFIRMATIONS (short-circuit)
+        failed = result.first_failed_critical_gate()
+        if failed is not None:
+            log_reject(symbol, day, setup, f'critical_failed_{failed}')
+            continue
+
+        # PHASE 5 — CANDLE + FIB
+        if not result.candle_pattern_matched:
+            log_reject(symbol, day, setup, 'no_candle_pattern')
+            continue
+        if not result.fib_confluence_matched:
+            log_reject(symbol, day, setup, 'no_fib_confluence')
+            continue
+
+        # PHASE 6 — ORGANIC LEVELS + ENTRY GAP
+        entry = result.entry_price
+        stop  = result.stop_price
+        t1    = result.t1_candidate
+        t2    = result.t2_candidate
+        inval = result.invalidation_level
+        if entry > close * 1.03:
+            log_reject(symbol, day, setup, 'entry_too_far_from_close')
+            continue
+
+        # PHASE 7 — R:R GATE
+        rr = (t1 - entry) / (entry - stop)
+        if rr < 1.5:
+            next_res = find_next_structural_resistance(t1, symbol, day)
+            if next_res is not None and (next_res - entry) / (entry - stop) >= 1.5:
+                t1 = next_res; rr = (next_res - entry) / (entry - stop)
+            else:
+                t1 = entry + 1.5 * (entry - stop); rr = 1.5
+        stop_pct = (entry - stop) / entry
+        size_down_factor = 1.0 if stop_pct <= 0.15 else (0.15 / stop_pct)
+        candidates.append(result.with_levels(entry, stop, t1, t2, rr, inval, size_down_factor))
+
+    # PHASE 8 — MULTI-SETUP CONFLICT
+    if not candidates: return NO_SIGNAL
+    if len(candidates) > 1:
+        candidates.sort(key=lambda c: (c.rr, SETUP_PRIORITY[c.setup_type]), reverse=True)
+        best = candidates[0]
+        for suppressed in candidates[1:]:
+            log_suppress(symbol, day, suppressed, f'suppressed_by_{best.setup_type}')
+    else:
+        best = candidates[0]
+
+    # PHASE 9 — FUNDAMENTALS (conditional)
+    if fundamentals_data_available(symbol):
+        red = fundamentals_red_flag(symbol)
+        if red: return REJECT(f'fundamentals_red_flag_{red}')
+        fund_boost = fundamentals_quality_score(symbol)
+        fund_status = 'clean'
+    else:
+        fund_boost = 1.0; fund_status = 'data_missing'
+
+    # PHASE 10 — EVENTS GATE
+    if events_data_available(symbol):
+        if earnings_within(symbol, 5): return REJECT('earnings_within_5_sessions')
+        if board_meeting_within(symbol, 3): return REJECT('board_meeting_within_3_sessions')
+        events_status = 'clear'
+    else:
+        events_status = 'data_missing'
+
+    # PHASE 11 — COOLDOWN
+    last = get_last_fire(symbol, best.setup_type)
+    if last and (day - last) < COOLDOWN[best.setup_type]:
+        return REJECT('cooldown')
+
+    # PHASE 12 — PORTFOLIO CONSTRAINTS
+    if portfolio_concurrent_positions() >= MAX_CONCURRENT: return REJECT('portfolio_max_concurrent')
+    if portfolio_sector_count(symbol.sector) >= MAX_PER_SECTOR: return REJECT('portfolio_max_sector')
+    if portfolio_heat() + best.base_size > MAX_HEAT: return REJECT('portfolio_max_heat')
+    if portfolio_correlation_exceeds(symbol, MAX_CORR): return REJECT('portfolio_correlated')
+
+    # PHASE 13 — SIZE + FIRE
+    base = best.setup.base_size
+    soft = best.compute_soft_score()
+    size = clamp(base * soft * fund_boost * best.size_down_factor, 0.25, 1.5)
+    return SIGNAL(symbol, day, best.setup_type, best.horizon,
+                  entry, stop, t1, t2, rr, size, inval,
+                  critical_confirmations=best.critical_confirmations_list,
+                  soft_confirmations=best.soft_confirmations_list,
+                  candle_pattern=best.candle_pattern,
+                  fib_level=best.fib_level,
+                  rsi_at_trigger=rsi14[day],
+                  pivot_references=best.pivots_used,  # the N-N pivot bars used
+                  fundamentals_status=fund_status,
+                  events_status=events_status)
+
+============================================================
+SECTION 2 — REJECTION REASON ENUMS
+============================================================
+Phase 1: regime_risk_off, sector_weak, illiquid, surveillance, data_stale
+Phase 2: structure_ma_misaligned, structure_ema20_below_sma50, structure_no_higher_lows, structure_stage_3_or_4, mtf_weekly_bearish, mtf_weekly_rs_negative, rsi_below_50, rsi_overbought
+Phase 4: critical_failed_<gate_name>
+Phase 5: no_candle_pattern, no_fib_confluence
+Phase 6: entry_too_far_from_close
+Phase 7: rr_below_1_5
+Phase 8: suppressed_by_<setup_type>
+Phase 9: fundamentals_red_flag_<specific>
+Phase 10: earnings_within_5_sessions, board_meeting_within_3_sessions
+Phase 11: cooldown
+Phase 12: portfolio_max_concurrent, portfolio_max_sector, portfolio_max_heat, portfolio_correlated
+Phase 13: fired
+
+============================================================
+SECTION 3 — THE 7 SETUPS (reference Section 0.5 for all definitions)
+============================================================
+
+-- SETUP 1: BOS_RETEST --
+Horizon: 60 sessions. Base size: 0.5R. Cooldown: 10 sessions. Priority: 2.
+
+Critical gates (use Section 0.5 definitions):
+C1. prior_swing_high_exists — 5-5 pivot high (N=5) confirmed within last 30 sessions; B+5 <= T
+C2. bos_event — bar T_bo where T_bo.close > swing_high.high (Section 0.5 BOS definition)
+C3. bos_volume — T_bo.volume >= 1.2 × trailing_20d_avg_excl_T (Section 0.5 volume window)
+C4. bos_close_quality — T_bo.close in top 30% of T_bo range (CLV > 0.40 on -1/+1)
+C5. bos_not_extended — T_bo.close <= 5% above swing_high.high
+C6. retest_within_window — within bars T_bo+3..T_bo+15, some bar T_r has T_r.low <= swing_high.high × 1.01
+C7. retest_holds — T_r.low touches swing_high.high (low <= swing_high.high) AND T_r.close > swing_high.high
+C8. no_close_below — T_r.close > swing_high.high − 0.5 × ATR (Section 0.5 ATR = 14-day Wilder)
+C9. no_structure_failure — no bar T_bo..T_r closes below the prior swing low (most recent 5-5 pivot low before T_bo)
+C10. no_panic_volume — NOT (T_r.close < T_r.open AND T_r.volume > 1.5 × trailing_20d_avg_excl_T)
+C11. rsi_zone — 50 < RSI14[T_r] <= 75 (Section 0.5 RSI14)
+C12. candle_pattern — T_r matches one of: engulfing, hammer, morning star, piercing line, strong close (Section 0.5 patterns)
+C13. fib_confluence — swing_high.high ± 0.5 ATR matches one of:
+    - 38.2% / 50% / 61.8% retracement of the prior BOS leg (from prior swing low to swing_high.high)
+    - 1.272 / 1.618 extension of prior swing from prior swing low
+    (Section 0.5 Fib formulas)
+
+Soft (score): retest pin bar +, close top 25% +, retest volume < 0.7× avg +, retest within 5 sessions of BOS +, RS >= 80 +, prior swing was fresh high +, Fib at exact 50% +, 20EMA within 1 ATR of level +.
+
+Organic levels:
+Entry: T_r.high + 0.25% (buy-stop, fill max(trigger, open))
+Stop: T_r.low − 0.5 ATR
+T1: next 5-5 pivot high above entry (if R:R >= 1.5; else extend per Section D)
+T2: 1.272 Fib extension of prior swing OR entry + 2R; trail beyond
+Invalidation: close below T_r.low − 0.5 ATR
+
+-- SETUP 2: ORDER_BLOCK --
+Horizon: 60-120 sessions. Base size: 1.0R. Cooldown: 15 sessions. Priority: 2.
+
+Critical gates:
+C1. impulse_exists — 1-3 bar impulse after OB with cumulative high − OB.low >= 2.0 ATR (Section 0.5 OB strict)
+C2. ob_is_last_down — OB bar B = last down-close bar (B.open > B.close) immediately before impulse (B+1 = first impulse bar)
+C3. ob_body_valid — B body >= 0.5 × avg_body_20d
+C4. ob_volume — B.volume >= 1.2 × trailing_20d_avg_excl_B
+C5. displacement_confirmed — at least one bar in B+1..B+3 has range >= 1.2 × ATR
+C6. price_returns — within B+1..B+20 (OB validity window), T_r.low <= B.high (enters OB zone)
+C7. ob_holds — T_r.close > B.low − 0.5 ATR
+C8. reaction_close_quality — T_r.close in top 30% of T_r range
+C9. reaction_volume — T_r.volume < 0.7 × trailing_20d_avg_excl_T OR T_r.volume >= 1.2 × trailing_20d_avg_excl_T
+C10. no_impulse_failure — no bar B..T_r closes below impulse_start (the prior swing low before OB)
+C11. rsi_zone — 50 < RSI14[T_r] <= 75
+C12. candle_pattern — T_r matches: engulfing, hammer, strong close (per setup pre-registration)
+C13. fib_confluence — B zone aligns with 50-61.8% Fib of impulse OR 0.5-0.618 Fib of prior advance OR 1.272-1.618 extension from prior swing (within 0.5 ATR)
+
+Soft: OB body < 0.3× impulse first-bar body +, impulse >= 3 ATR +, retest touches OB body not just wick +, double bottom with OB.low +, retest volume < 0.6× avg +, RS >= 80 +, OB aligns with 20EMA or 50SMA +, Fib exact 0.5 or 0.618 +.
+
+Organic levels:
+Entry: T_r.high + 0.25%
+Stop: B.low − 0.5 ATR
+T1: next 5-5 pivot high above impulse OR measured move = impulse high − B.low
+T2: 1.272 extension OR 2R
+Invalidation: close below B.low − 0.5 ATR
+
+-- SETUP 3: LIQUIDITY_SWEEP --
+Horizon: 20-40 sessions. Base size: 0.5R. Cooldown: 10 sessions. Priority: 3.
+
+Critical gates:
+C1. prior_swing_low_exists — 5-5 pivot low confirmed within last 20 sessions (B+5 <= T)
+C2. sweep_event — bar T_s where T_s.low < swing_low.low
+C3. sweep_depth — T_s.low >= swing_low.low − 1.5 ATR
+C4. reclaim_event — T_s.close > swing_low.low (same bar) OR T_{s+1}.close > swing_low.low (next bar, up to T_{s+3})
+C5. reclaim_close_quality — the reclaim bar's close in top 30% of its range
+C6. sweep_volume — T_s.volume >= 1.5 × trailing_20d_avg_excl_s OR T_s.volume < 0.7 × trailing_20d_avg_excl_s
+C7. reclaim_volume — reclaim bar volume >= 1.2 × trailing_20d_avg_excl
+C8. sweep_low_holds — no bar T_s+1..T_r makes a new low below T_s.low
+C9. rsi_zone — 50 < RSI14[T_r] <= 75
+C10. candle_pattern — T_r matches: engulfing, hammer, morning star, piercing line
+C11. fib_confluence — T_s.low aligns with 0.618-0.786 Fib retracement of prior advance OR 1.272-1.618 extension from higher low OR 50% of last leg (within 0.5 ATR)
+
+Soft: sweep at weekly open or round number +, reclaim strong candle (>= 1.2× avg body) +, reclaim volume >= 2× avg +, single-bar sweep+reclaim +, OB or FVG overlaps sweep zone +, RS >= 70 +, Fib exact 0.618/0.786 +, T_s.low at 20EMA or 50SMA +.
+
+Organic levels:
+Entry: T_r.high + 0.25%
+Stop: T_s.low − 0.5 ATR
+T1: next 5-5 pivot high above OR measured move of prior range
+T2: 1.272 extension OR 2R
+Invalidation: close below T_s.low − 0.5 ATR
+
+-- SETUP 4: FVG_FILL --
+Horizon: 40-60 sessions. Base size: 0.5R. Cooldown: 10 sessions. Priority: 2.
+
+Critical gates:
+C1. fvg_exists — 3-bar bullish FVG where bar3.low > bar1.high (Section 0.5 FVG strict)
+C2. fvg_recent — bar3 within last 20 sessions (T - bar3_index <= 20)
+C3. bar2_quality — bar2 body >= 1.0 × ATR, close in top 25% of range, volume >= 1.5 × trailing_20d_avg_excl
+C4. fvg_zone — [bar1.high, bar3.low]
+C5. fill_event — bar T_f where T_f.low <= bar1.high + 0.5 × (bar3.low − bar1.high) (≥ 50% fill per Section 0.5 FVG fill definition)
+C6. fvg_holds — T_f.close > bar1.high − 0.5 ATR (no close below FVG low minus buffer)
+C7. continuation_bar — T_f or T_{f+1} is bullish close in top 30% of range OR engulfing OR hammer
+C8. bounce_volume — continuation bar volume >= 1.2 × trailing_20d_avg_excl
+C9. impulse_structure_intact — no close below impulse start low (bar 1's low or before)
+C10. rsi_zone — 50 < RSI14[T_f] <= 75
+C11. candle_pattern — T_f matches: engulfing, hammer, strong close
+C12. fib_confluence — FVG zone aligns with 0.5-0.618 Fib of impulse OR 1.272 extension of prior swing OR 50% of impulse leg (within 0.5 ATR)
+
+Soft: multiple FVGs stacked in impulse +, bounce bar closes above FVG midpoint +, bounce volume >= 2× avg +, shallow fill (T_f.low == bar3.low exactly) +, overlap with 20EMA/50SMA at FVG +, RS >= 80 +, Fib exact 0.5/0.618 +, FVG created after BOS or OB event +.
+
+Organic levels:
+Entry: continuation bar high + 0.25%
+Stop: bar1.high − 0.5 ATR (FVG low − buffer)
+T1: next 5-5 pivot high above OR measured move of impulse that created FVG
+T2: 1.272 extension OR 2R
+Invalidation: close below bar1.high − 0.5 ATR
+
+-- SETUP 5: PULLBACK_IN_STRONG_TREND --
+Horizon: 60 sessions. Base size: 1.0R. Cooldown: 15 sessions. Priority: 1.
+
+Critical gates:
+C1. strong_uptrend — close > 20EMA > 50SMA > 200SMA, all three rising (using Section 0.5 MA periods) for >= 20 sessions
+C2. prior_advance — >= 8% OR >= 3 ATR from last 5-5 swing low to recent 5-5 swing high
+C3. pullback_touched — close below 20EMA OR low <= 20EMA
+C4. pullback_depth — 38-62% of prior advance (Fib) OR 1.5-3.0 ATR from recent high
+C5. volume_dryup — at least 2 pullback sessions with volume < 0.8 × trailing_20d_avg_excl
+C6. rsi_reset — during pullback, RSI14 dropped into 40-55 range
+C7. reclaim_event — T_r.close > 20EMA OR T_r.close > pullback_low_bar.high
+C8. higher_low — pullback_low > prior 5-5 swing low
+C9. reclaim_quality — T_r.close in top 30% of range, T_r.volume >= 1.2 × trailing_20d_avg_excl
+C10. rsi_zone — 50 < RSI14[T_r] <= 75 (after reset, must cross back above 50)
+C11. candle_pattern — T_r matches: engulfing, hammer, strong close
+C12. fib_confluence — pullback_low aligns with 38.2-61.8% Fib retracement of prior advance OR 50% OR 1.272 extension of earlier swing (within 0.5 ATR)
+
+Soft: pullback depth at 50% Fib +, duration 3-10 sessions +, dry-up < 0.6× avg +, reclaim close > prior day high +, 20EMA slope still positive +, RS >= 80 +, pullback touches 50SMA +, Fib exact 0.5/0.618 +.
+
+Organic levels:
+Entry: T_r.high + 0.25%
+Stop: pullback_low − 0.5 ATR
+T1: prior 5-5 swing high above (if R:R >= 1.5; else extend per Section D)
+T2: 1.272 extension OR 2R
+Invalidation: close below pullback_low − 0.5 ATR
+
+-- SETUP 6: BREAKOUT_PULLBACK --
+Horizon: 120 sessions. Base size: 1.0R. Cooldown: 15 sessions. Priority: 1.
+
+Critical gates:
+C1. base_exists — >= 15 sessions consolidation, base depth <= 20%, base range <= 3 ATR
+C2. base_dryup — 10-day avg volume during base < 0.8 × trailing_50d_avg (base period)
+C3. breakout_bar — T_bo.close > base_high on volume >= 1.5 × trailing_20d_avg_excl_bo
+C4. breakout_quality — T_bo.close in top 25% of range, T_bo.close <= 3% above pivot (base_high)
+C5. pullback_after_breakout — within bars T_bo+1..T_bo+15, some bar T_p has T_p.low <= pivot × 1.01
+C6. pivot_holds — T_p.close > pivot − 0.5 ATR
+C7. pullback_quality — T_p.close in top 30% of range OR T_p is hammer / pin bar
+C8. pullback_volume — T_p.volume < 0.8 × trailing_20d_avg_excl_p
+C9. reclaim_event — T_r.close > pivot + 0.25% OR T_r.close > T_p.high
+C10. rsi_zone — 50 < RSI14[T_r] <= 75
+C11. candle_pattern — T_r matches: engulfing, hammer, morning star, strong close
+C12. fib_confluence — T_p.low aligns with 38.2-61.8% Fib retracement of breakout leg (base_low to T_bo.high) OR 1.272 extension of base height OR 50% of breakout move (within 0.5 ATR)
+
+Soft: base length > 25 sessions +, ATR contraction bottom 20% of 60-day +, higher lows in base +, breakout volume >= 2× avg +, pullback duration 2-7 sessions +, pivot held on first test +, RS >= 80 +, no resistance above within 5% +, Fib exact 50% +.
+
+Organic levels:
+Entry: T_r.high + 0.25%
+Stop: pivot − 0.5 ATR
+T1: measured move = base height + pivot (if R:R >= 1.5; else extend per Section D)
+T2: 1.272 extension OR 2R
+Invalidation: close below pivot − 0.5 ATR
+
+-- SETUP 7: WYCKOFF_ACCUMULATION --
+Horizon: 250 sessions. Base size: 0.5R. Cooldown: 30 sessions. Priority: 2.
+
+Critical gates (use Section 0.5 Wyckoff definitions):
+C1. base_exists — >= 20 sessions, base range <= 20% OR <= 4 ATR
+C2. sc_defined — SC = lowest low in 20 bars before spring (Section 0.5 SC definition)
+C3. ar_defined — AR = highest high of bounce in bars after SC, before spring
+C4. spring_event — spring bar low < SC.low AND spring bar low >= SC.low − 1.5 ATR (primary; 2.0 ATR variant pre-registered as sensitivity)
+C5. spring_volume — capitulation spike (>= 1.5 × trailing_20d_avg_excl) OR dry-up (< 0.7 × trailing_20d_avg_excl)
+C6. reclaim_within_3 — T_r.close > SC.low within bars spring_bar+1..spring_bar+3
+C7. reclaim_quality — T_r.close in top 30% of range, T_r.volume >= 1.2 × trailing_20d_avg_excl
+C8. sos_event — some bar T_sos after reclaim has T_sos.close > AR.high AND T_sos.volume >= 1.5 × trailing_20d_avg_excl
+C9. lps_event — bar T_lps within bars T_sos+10..T_sos+20 has T_lps.volume < 0.7 × trailing_20d_avg_excl AND T_lps.low > spring_bar.low AND T_lps.close > AR.high
+C10. higher_low_confirmed — T_lps.low > spring_bar.low
+C11. weekly_aligned — weekly close > weekly 20MA OR weekly base visible
+C12. trend_context — 200-day slope neutral or positive
+C13. rsi_zone — 50 < RSI14[T_lps] <= 75
+C14. candle_pattern — T_lps matches: engulfing, hammer, morning star, piercing line, strong close
+C15. fib_confluence — T_lps.low aligns with 50% retracement of spring→SOS move OR 0.618 retracement of SOS OR 1.272 extension from earlier base test (within 0.5 ATR)
+
+Soft: base duration > 30 sessions +, ATR contraction bottom 20% of 60-day +, multiple higher lows in Phase B +, RS line at 52w high or rising during base +, SOS volume >= 2× avg +, BUEC test of AR.high after SOS on low volume +, weekly base visible +, Fib exact 0.5/0.618 +.
+
+Organic levels:
+Entry: T_lps.high + 0.25% OR BUEC bar high + 0.25%
+Stop: spring_bar.low − 1.0 ATR
+T1: base top (AR.high or base pivot) OR entry + 2R (R:R >= 1.5)
+T2: measured move = base height + base top OR 2R extension
+Invalidation: close below spring_bar.low − 1.0 ATR
+
+============================================================
+SECTION 4 — MULTI-SETUP PRIORITY ORDER
+============================================================
+1. PULLBACK (1.0R base, strong trend continuation)
+2. BO_PULLBACK (1.0R base, base breakout with retest)
+3. BOS_RETEST (0.5R base, structure break with retest)
+4. ORDER_BLOCK (1.0R base, institutional zone)
+5. WYCKOFF_ACC (0.5R base, accumulation full phase)
+6. LIQUIDITY_SWEEP (0.5R base, short-term reversal)
+7. FVG_FILL (0.5R base, imbalance fill)
+
+Rank by (rr, priority) — highest rr wins; tie-break by priority above.
+
+============================================================
+SECTION 5 — SIGNAL STATE MACHINE
+============================================================
+States per (symbol, setup_type):
+FORMING / FIRED / ACTIVE / EXPIRED / CLOSED / REJECTED
+
+Fill rules:
+- Buy-stop at entry price
+- Next open >= trigger → fill at open (unless open > trigger + 3% → gap reject, expires)
+- Next open < trigger, high >= trigger → fill at trigger
+- Next open < trigger, high < trigger → pending
+- Trigger valid 3 sessions (5 for Wyckoff) → expires if unfilled
+
+============================================================
+SECTION 6 — FUNDAMENTALS OVERLAY (G12)
+============================================================
+RED FLAG REJECTION (conditional — data must exist):
+- Earnings declining 2+ consecutive quarters AND D/E > 1.5 → fundamentals_red_flag_earnings_decline
+- Promoter pledge > 10% → fundamentals_red_flag_pledge
+- Promoter holding decreased > 2% over last 2 quarters → fundamentals_red_flag_promoter_selling
+- ROE < 10% AND D/E > 1.5 AND sector median ROE > 12% → fundamentals_red_flag_quality
+- Corporate action pending (30 days) → fundamentals_red_flag_corp_action
+
+QUALITY SIZE BOOST (each +0.25R, capped +0.5R):
+- ROE > 15% AND D/E < 1.0 AND EPS growth > 15% YoY
+- SUE top decile
+- Promoter holding stable/increasing AND FII/DII increasing
+- Revenue + PAT both growing > 20% YoY
+- Sector top-3 by RS AND sector ROE improving
+
+NEUTRAL (data missing): no boost, no reject — base size. Log fundamentals_data_missing.
+
+============================================================
+SECTION 7 — EVENTS GATE (G13)
+============================================================
+- Reject if earnings within 5 sessions → events_earnings_within_5
+- Reject if board meeting within 3 sessions → events_board_meeting_within_3
+- Missing events → proceed, log events_data_missing
+- Source: surge_event_tag (15,641 results dates)
+
+============================================================
+SECTION 8 — PORTFOLIO CONSTRAINTS (Phase 12)
+============================================================
+MAX_CONCURRENT = 15
+MAX_PER_SECTOR = 4
+MAX_HEAT = 6.0R
+MAX_CORR = 0.7
+MIN_LIQUIDITY = ₹10 Cr 20-day avg turnover
+
+============================================================
+SECTION 9 — SOFT CONFIRMATION SCORING
+============================================================
+score = 0.75 + 0.05 × soft_confirmations_passed, capped at 1.25
+- 0 passed → 0.75
+- 5 passed → 1.00
+- 10 passed → 1.25
+
+Final size = base × soft × fundamentals_boost × size_down_factor (clamp 0.25R to 1.5R)
+
+============================================================
+SECTION 10 — BUILD ARCHITECTURE
+============================================================
+Modules:
+- surge_setup_detectors.py (7 detectors, each using Section 0.5 exact definitions)
+- surge_signal_sequence.py (13-phase orchestrator)
+- surge_pivot_detector.py (N-N pivot confirmation — non-repainting)
+
+Tables:
+- surge_setup_signals (every candidate fired+rejected with all fields)
+- surge_state_history (state per symbol per day)
+- surge_pivot_history (all confirmed pivots per symbol per day)
+
+Switches: SURGE_SETUP_BOS_RETEST, SURGE_SETUP_ORDER_BLOCK, SURGE_SETUP_LIQUIDITY_SWEEP, SURGE_SETUP_FVG_FILL, SURGE_SETUP_PULLBACK, SURGE_SETUP_BO_PULLBACK, SURGE_SETUP_WYCKOFF_ACC — default off. Master SURGE_SETUP_ENGINE=off | shadow | on.
+
+Pre-registration: commit all 7 setup specs BEFORE any backtest run.
+
+State machine (R-138) retired as primary track, kept as shadow diagnostic. Linear score path live unchanged.
+
+============================================================
+SECTION 11 — SURGE DESK UI
+============================================================
+Direct GitHub push to nse-spark (no Lovable credits). Do NOT touch Swing Desk, NSE Pulse, options desk, verification.tsx, position-engine paths.
+
+NEW PAGE /surge/setups (or extend /surge/detectors):
+- 7 tab/chip filters: BOS+Retest · OB Retest · Liquidity Sweep · FVG Fill · Pullback · BO-Pullback · Wyckoff
+- Each tab: FIRED / FORMING / REJECTED candidates
+
+Card front:
+- Symbol + setup type badge
+- Horizon pill (60s / 60-120s / 20-40s / 40-60s / 60s / 120s / 250s)
+- State badge: FIRED / FORMING / REJECTED
+- Labeled grid: ENTRY / LTP / STOP / T1 / T2 / Risk% / R:R
+- WHY line (setup one-liner)
+- Critical gates count: "13/13 ✓" or "10/13 — RSI, candle, fib failed"
+- Candle pattern badge + Fib level badge + RSI value
+- Pivot reference badge: e.g., "5-5 pivot high ₹769 (bar B+5 confirmed)"
+- Structural anchor badge: "retest low ₹755", "OB zone ₹740-745", "sweep low ₹752", "FVG ₹758-762", "pullback low ₹780", "pivot ₹1,240", "spring low ₹2,100"
+- View Setup ▾
+
+Expanded:
+- Full setup trigger description (Section 0.5 refs)
+- All critical gates with pass/fail + threshold + actual value
+- All soft confirmations with pass/fail
+- Invalidation level + source structural anchor
+- Entry/stop/target provenance (organic source)
+- R:R computation shown
+- Rejection reason (if rejected) — which gate failed + actual value + threshold
+- RSI value at trigger, candle pattern detected, Fib level detected, MA/EMA alignment
+- Pivot references used (bar index + confirmed-at-bar)
+- No-repainting guarantee: all pivot bar indices with B+N <= T
+
+Rejected in Skipped & Excluded tab. FORMING in Trade Desk WATCHLIST with "Setup forming: <type>" tag.
+
+Mobile 375px: setup tabs horizontal scroll, cards stack, bottom sheet expand.
+
+============================================================
+SECTION 12 — TESTING & VALIDATION
+============================================================
+Pre-register all 7 setup specs BEFORE backtest.
+
+Test 1 (technical-only): full sample, no fundamentals overlay (logged but not applied to size).
+Test 2 (technical + fundamentals): overlay applied. Compare vs Test 1.
+
+Per setup, on 2018-2026 survivor-free bhavcopy:
+- Fired count, E[R] net after costs, CI vs matched random
+- Controls: matched random (same day/sector/vol/liq); same-trend (above rising 50/200 DMA same day); same-sector same day; SAME-SETUP-NOT-PICKED (shallow mechanics fired but failed ≥1 critical gate — KEY); state-only (correct state, no trigger)
+- Both halves positive (selection + confirmation)
+- Year stability >= 5/7
+- FDR correction across 7 detectors (BH q=0.10)
+- Per-gate pass-through + marginal E[R]
+- Per-rejection-reason count
+
+Validation bar per setup:
+- n >= 100 out-of-sample
+- FDR-adjusted p < 0.10 vs matched random
+- CI vs all 4 controls exclude zero
+- Both halves positive
+- Year stability >= 5/7
+- 3 clean shadow sessions before any live flip
+- Revert if live top-third E[R] degrades > 0.05R over 2 weeks
+
+============================================================
+SECTION 13 — BUILDING SEQUENCE
+============================================================
+Week 1:
+- Pre-register all 7 setup specs (commit before any run)
+- Build surge_pivot_detector.py (N-N non-repainting) + unit tests
+- Build surge_signal_sequence.py (13-phase) + surge_setup_detectors.py
+- Unit tests per gate, synthetic textbook cases per setup (known pattern → known output)
+- Surge Desk UI extension started
+
+Week 2:
+- Backtest Test 1 (technical-only) on 2018-2026 survivor-free
+- Report per setup: n, E[R], CI vs all 4 controls, halves, year stability, FDR p, per-gate diagnostics
+- Test 2 (fundamentals overlay) — compare vs Test 1
+- Surge Desk UI pushed to nse-spark main (not published until owner approves)
+- Report which setups pass validation bar; propose shadow for live
+
+Week 3+:
+- If any pass → shadow live with 0.5R per trade; scale to 1.0R after 3 clean months
+- If none pass → honest verdict; decision on next round
+
+============================================================
+SECTION 14 — HANDOVER
+============================================================
+- R-142: 7 proven setups with deterministic definitions
+- R-143: pre-registration of all 7 setup specs + Section 0.5 definitions
+- R-144: state machine (R-138) retired as primary track; shadow diagnostic
+- R-145: Surge Desk UI — /surge/setups page with 7 tabs
+- R-146: Test 1 and Test 2 results
+- R-147: validation bar outcomes, FDR p-values, per-gate diagnostics, no-repainting verification
+
+============================================================
+SECTION 15 — WHAT NOT TO DO
+============================================================
+- Do not use unconfirmed pivots (must follow N-N confirmation rule: B+N <= T)
+- Do not read future bars in any indicator (bars 1..T only)
+- Do not use shallow one-rule definitions
+- Do not manufacture stop/target levels — organic from structure; ATR is buffer only
+- Do not fire a setup with R:R < 1.5
+- Do not fire with RSI <= 50 or RSI > 75 at trigger bar
+- Do not fire without candle pattern from pre-registered list
+- Do not fire without Fib confluence within 0.5 ATR
+- Do not skip outer gates (regime/sector/structure/MTF) — all binary, all must pass
+- Do not skip same-setup-not-picked control
+- Do not skip FDR correction across 7 detectors
+- Do not flip live without validation bar + 3 clean shadow sessions
+- Do not delete state machine (R-138)
+- Do not use Lovable credits — direct GitHub push to nse-spark
+- Do not skip pre-registration
+
+============================================================
+SECTION 16 — THE POINT
+============================================================
+4 of 7 setups genuinely new (BOS+Retest, OB Retest, Liquidity Sweep, FVG Fill) — never tested with full sequence + deterministic pivots + non-repainting.
+
+2 re-tests with fuller detail (Pullback, Wyckoff) — the prior tests used non-deterministic pivot references and shallow definitions.
+
+1 new variant (Breakout-Pullback — two-event sequence).
+
+Each setup combines: outer gates + setup-specific trigger + critical confirmations (with deterministic pivot references, no repainting) + candle pattern + Fib confluence + organic levels + R:R >= 1.5 + invalidation + cooldown + portfolio constraints.
+
+If any of the 7 passes validation bar → live candidate with organic levels. If none → honest verdict: these 7 setups tested with full institutional-grade sequence, deterministic pivots, and no repainting produce no cost-surviving edge on NSE large caps 2019-2026.
