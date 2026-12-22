@@ -598,7 +598,11 @@ Engine service `64e9c2e6-a6a7-4762-81ef-548a2e2a6fc8`, environment `0e212e5f-06f
 
 | When (IST) | Deploy id | Commit | Purpose | Switch changes |
 |---|---|---|---|---|
-| 22 Dec 03:55 | (this push; id in the next update) | `results_fin` parser v2 commit (branch `wip/r122-fin-map`) | R-122: depreciation pattern widened, stale rows re-parsed last, balance-sheet filings shown in `XBRL|FIN|NAMES` | none |
+| 22 Dec 18:03 | `18ae0bb7-177a-44e9-90aa-ed5162632e16` (SUCCESS) | `5967d73` (variable-triggered redeploy) | R-124 owner order: Integrated Filing backfill (listing from 2025-03-27) joins the `results_xbrl` run; first listing slot 21:45 IST | **`XBRL_INTEGRATED=on`** (after the `min15_sessions` truncate) |
+| 22 Dec 17:53 | (no deploy: migration `r124_truncate_min15_sessions_archived`) | n/a | R-124: `min15_sessions` TRUNCATED, 54,448 rows (1,354,927 bars) archived first, owner holds the archive, SHA-256 `e7ee5583f70ceb6b988207e53b8af7e8d41b55c4ea594e17bd108a1cf94182f8`; DB 394 MB to 345 MB | none |
+| 22 Dec 16:47 | `5d4ae027-6691-4972-9e13-b828832a04b0` (SUCCESS) | `5967d73` (variable-triggered redeploy) | R-124 owner order: intraday collector stopped (log: "min15_store not scheduled (MIN15_STORE=off)") | **`MIN15_STORE=off`** |
+| 22 Dec 16:44 | `e75a06e5-1819-4212-8822-7e227164a813` (SUCCESS; app up, scheduler started) | `5967d73` (4 commits over `e1d1dba`: `46701b6`, `e6558f3`, `de6b390`, `5967d73`) | results_fin parser v2, R-123/R-124 research scripts, handover; golden hash `fa3684fb...ab703` unchanged (`test_surge_v3_whole`: 46 passed) | none |
+| 22 Dec 03:55 | (superseded by the 16:44 push above) | `results_fin` parser v2 commit (branch `wip/r122-fin-map`) | R-122: depreciation pattern widened, stale rows re-parsed last, balance-sheet filings shown in `XBRL|FIN|NAMES` | none |
 | 22 Dec 03:36 | `cfe6ea01-d289-45ef-9a27-7320ad715c87` (SUCCESS) | `e1d1dba` (variable-triggered redeploy) | R-122 approvals: fundamentals collection started, listing probe armed | **`XBRL_FIN=on`, `XBRL_INTEGRATED=probe`** (owner R-122, one `set-variables` call) |
 | 22 Dec 03:10 | `cd3f0556-4483-42a1-a834-0c8093f0ae53` (SUCCESS; every new module logged "not scheduled" while off) | `e1d1dba` (7 commits over `4c1d779`) | R-119 Step 2 wiring (Section 5.9), `results_integrated.py`, R-117 Part 2 scripts; golden hash unchanged | none (all new switches default off) |
 | 22 Dec 00:10 | `7474e966-ad5e-4e2b-8475-4be00f9949fc` (SUCCESS) | `4c1d779` | R-116 push (carried from the R-116 report) | none |
