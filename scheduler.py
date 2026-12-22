@@ -666,6 +666,11 @@ def start() -> BackgroundScheduler | None:
         surge_token_diag.start_background_min15()                 # Phase 3 item 3 (17 Dec): two read-only 15-minute history probes, once per process
     except Exception:                                 # noqa: BLE001
         log.exception("SURGE|TOKEN diagnostic could not start (scheduler unaffected)")
+    try:                                              # R-125 (22 Dec): read-only Upstox data probe, once per process; UPSTOX_PROBE off by default (nothing runs, nothing is logged)
+        import upstox_probe
+        upstox_probe.start_background(upstox_probe.sample_from_db)
+    except Exception:                                 # noqa: BLE001
+        log.exception("UPSTOX|PROBE could not start (scheduler unaffected)")
     for slot, (hhmm, fn) in SLOTS.items():
         hour, minute = (int(x) for x in hhmm.split(":"))
         _scheduler.add_job(
