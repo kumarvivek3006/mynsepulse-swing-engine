@@ -47,6 +47,7 @@ import surge_p0 as P0                                                           
 import surge_coil as COIL                                                           # COILING state + richer accumulation ingredients (SURGE_V3_COILING: off | shadow | on; unset = shadow when the master is on)
 import surge_triage as TRI                                                          # R-75..78: Core / Background / Skipped (SURGE_TRIAGE: off | shadow | on; off = the report without this module)
 import surge_legs as LEGS                                                           # R-72: pre-entry validity per trigger leg (SURGE_INVALID_GATE: off | shadow | on; off = the report without this module)
+import surge_r125 as R25                                                            # R-125 sequence-gap fixes: regime sizing, exhaustion deferral, actionable tier (each off | shadow | on; default off = the report without this module)
 import surge_d1_live as D1L                                                         # D1-LIVE conversions (SURGE_P0_D1_LIVE and per-conversion switches; all OFF by default; owner's approval needed to switch)
 
 log = logging.getLogger("surge.report")
@@ -470,6 +471,7 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         cand = {}
         led = None if (d1_any or coil_on) else P0.new_ledger(hn)                                    # None unless SURGE_P0_HARDZERO=shadow (and no D1-live conversion on); every P0.note below is then a no-op
         d1c, d1_stage = Counter(), {}
+        r25_regime_acc = []                                                              # R-125: (size before, regime multiplier, state) per surfaced row, for the shadow log line
         coil_stage, coil_cache, coil_log, coil_assessed = {}, {}, [], 0
 
         def coil_get(s_, res_, b_, j_, st_):
@@ -698,6 +700,14 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if v3c_live is not None:                                                     # SURGE_V3C_STOP=on: the cap size-down (the row is surfaced, never rejected, when its wider stop is over the live cap)
                 v3c_live["size_before"] = mult
                 mult = V3C.live_size(mult, v3c_live)
+            r25_dec = None
+            if R25.mode("regime_sizing") != "off":                                       # R-125 gap 1: the regime multiplier was logged but never applied to the size
+                r25_new, r25_dec = R25.regime_apply(mult, res["regime"].size_mult, bool(conv), D1L.FLOOR_R)
+                r25_regime_acc.append((mult, res["regime"].size_mult, (res["regime"].detail or {}).get("state")))
+                if R25.mode("regime_sizing") == "on":
+                    mult = r25_new
+                else:
+                    r25_dec = None
             rows.append({"symbol": s, "horizon": hn, "score": _r(score, 1), "tier": tier, "size_multiple": mult, "coverage_pct": _r(100 * cov, 1),
                          "missing_layers": missing, "sector_name": sec.get("sector"), "sector_rank": sec.get("rank"), "sector_n": sec.get("n_sectors"), "stage": st,
                          "days_in_stage": dis, "days_in_stage_capped": capped, "key_thesis": key_thesis(res, trig), "trigger_condition": tc, **lv, **tf, **late_f, **late_entry_fields(trig, {**lv, "entry_price": float(b.c[j])} if rb is not None else lv), **({"levels_basis": "breakout_day", "breakout_close": _r(rb["entry"])} if rb is not None else {}), "status": trig["status"], **(arm or {}), **exh, **rng_f, "exhaustion_excluded_reason": None, **tt_f,
@@ -709,6 +719,8 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                          **({"v3_opt_shadow": opt_sh[s]} if s in opt_sh else {}), **({"tag_levels_shadow": tl_shadow} if tl_shadow is not None else {}),
                          **D1L.row_fields(conv, tier, mult_before, mult, st, warned, would_be, lifted),
                          **(COIL.row_fields(coil_a, coil_via + [x for x in conv if x not in coil_via]) if coil_on and coil_a is not None else {})})
+            if r25_dec is not None:
+                rows[-1]["size_decomposition"] = r25_dec
             if conv:                                                                     # D1-LIVE sizing (owner's ruling 15 Dec 03:20 IST): a converted pre-trigger WATCHLIST row is sized at the floor, its natural size is `on_trigger_size`
                 D1L.cap_pre_trigger(rows[-1], mult_before, coil_a["size"] if (coil_a is not None and (coil_via or conv)) else None)
                 if v3c_live is not None and rows[-1].get("on_trigger_size") is not None:       # SURGE_V3C_STOP=on: the natural (on-trigger) size takes the same cap size-down
@@ -746,10 +758,17 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
         band_counts = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows if r["status"] == "watchlist")      # every un-broken row that survived the risk cap, before any exclusion
         band_counts_all = Counter(TT.range_band(r.get("range_position_52w")) or "unknown" for r in rows)                                 # READY / LATE / ARMED / WATCHING together, before any exclusion
         excluded = []
+        defer_m, deferred_syms = R25.mode("exh_defer"), []                               # R-125 gap 2: off = the hard block below; shadow = the hard block plus a log line; on = a deferral instead (the row stays WATCHING)
         if TT_MODE == "on":                                                              # the hard block: any state; EXHAUSTION is the only reason (the range never excludes)
             kept = []
             for r in rows:
                 ex = TT.exclusion(r, EXH_MODE == "on")
+                if ex and defer_m == "on":
+                    kept.append(R25.defer_row(r, ex))
+                    deferred_syms.append(r["symbol"])
+                    continue
+                if ex and defer_m == "shadow":
+                    deferred_syms.append(r["symbol"])
                 (excluded.append(TT.apply_exclusion(r, ex)) if ex else kept.append(r))
             rows = kept
             skipped = list(excluded)
@@ -757,7 +776,14 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             skipped = [r for r in rows if EXH_MODE == "on" and not r.get("exhaustion_pass", True) and (r.get("setup_state") in ("fresh", "armed") or (r.get("setup_state") is None and r["status"] == "ready"))]
             if skipped:
                 sk = {id(r) for r in skipped}
-                rows = [r for r in rows if id(r) not in sk]
+                if defer_m == "on":
+                    rows = [R25.defer_row(r, {"exclusion_reason": "; ".join(r.get("exhaustion_reasons") or ["failed the exhaustion gate"])}) if id(r) in sk else r for r in rows]
+                    deferred_syms = [r["symbol"] for r in skipped]
+                    skipped = []
+                else:
+                    if defer_m == "shadow":
+                        deferred_syms = [r["symbol"] for r in skipped]
+                    rows = [r for r in rows if id(r) not in sk]
         invalidated = []
         if inv_mode == "on":                                                             # R-72: a row with no valid leg leaves WATCHLIST for EXCLUDED (kind `invalidated`), with its reason, logged per symbol
             keep = []
@@ -776,6 +802,20 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             rows.sort(key=lambda r: (-(r["status"] == "ready"), -(r.get("setup_state") == "armed"), -bool(r.get("v3_coiling")), -r["score"]))
         skipped.sort(key=lambda r: -r["score"])
         excluded.sort(key=lambda r: -r["score"])
+        if R25.mode("regime_sizing") == "shadow" and r25_regime_acc:                       # R-125 shadow log lines (no row byte changes)
+            R25.log_shadow("REGSIZE", hn, {"n": len(r25_regime_acc), "size_before": round(sum(m for m, _, _ in r25_regime_acc), 3),
+                                           "size_after": round(sum(R25.regime_apply(m, rm, False, D1L.FLOOR_R)[0] for m, rm, _ in r25_regime_acc), 3),
+                                           "states": dict(Counter(st_ for _, _, st_ in r25_regime_acc))})
+        if defer_m != "off":
+            R25.log_shadow("EXHDEFER", hn, {"mode": defer_m, "n": len(deferred_syms), "symbols": deferred_syms[:40]})
+        at_m = R25.mode("actionable_tier")
+        if at_m != "off":                                                                # R-125 gap 3: the tier among the rows that can still become a trade
+            at_map, at_n = R25.actionable_tiers(rows)
+            if at_m == "on":
+                for r in rows:
+                    r["actionable_tier"], r["actionable_n"] = at_map.get(id(r)), at_n
+            else:
+                R25.log_shadow("ACTTIER", hn, {"n_actionable": at_n, "conviction_rows": len(rows), "cross": dict(Counter(f"{r.get('tier')}>{at_map.get(id(r))}" for r in rows if id(r) in at_map))})
         counts = {"universe": len(syms), "no_history": c["no_history"], "no_bar_on_as_of_day": c["no_bar_on_as_of_day"], "failed_quality": c["failed_quality"],
                   "quality_reasons": dict(gate_reasons.most_common(6)), "thin_coverage": c["thin_coverage"], "stage_unknown": c["stage_unknown"], "failed_stage": c["failed_stage"],
                   "below_tier_cut": c["below_tier_cut"], "passed_layers_1_9": len(cand) - c["below_tier_cut"], "not_actionable": nact, "risk_pct_exceeds_cap": len(rejects), "risk_too_wide": len(rejects), "levels_unavailable": no_lv, "l13_fallback": c["l13_fallback"],
@@ -787,6 +827,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                   "range_size_multipliers": dict(TT.SIZE),
                   "size_reduced": sum(1 for r in rows if (r.get("range_size_multiplier") or 1.0) < 1.0), "armed_exempt": sum(1 for r in rows if r.get("range_exempt")),
                   "trigger_type_counts": dict(Counter(r.get("trigger_group") for r in rows if r["status"] == "watchlist" and r.get("trigger_group")))}
+        if defer_m == "on":                                                              # R-125: only present when the deferral is on, so an off / shadow run is the same bytes
+            counts["exhaustion_deferred"] = len(deferred_syms)
+        if at_m == "on":
+            counts["actionable_tier"] = {"n": at_n, "by_tier": dict(Counter(r.get("actionable_tier") for r in rows if "actionable_tier" in r and r.get("actionable_tier")))}
         if inv_mode == "on":                                                             # only present when the gate is on, so an off run is the same bytes
             counts["invalidated"] = {"rows": len(invalidated), "by_kind": dict(Counter(r["invalid_kind"] for r in invalidated)), "cap_counts_as_invalid": inv_cap,
                                      "converted": sum(1 for r in invalidated if r.get("d1_converted")), "far_from_trigger": sum(1 for r in rows if r.get("far_from_trigger"))}
