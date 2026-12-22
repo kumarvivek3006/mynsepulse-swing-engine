@@ -8,6 +8,7 @@ Each detector looks at one symbol on one closed bar and returns a CANDIDATE with
   SURGE_DET_POCKET_PIVOT off | shadow short, 60 sessions. Stage 2, within 3 % of the 52-week high or of the top of a base, volume over the biggest down-day of 10 sessions, close in the top quarter of the day. Valid 2 sessions.
   SURGE_DET_EVENT      off | shadow   short, 20 sessions. Gap over 4 % AND volume over 5x the 20-day average, close in the top half of the day. Valid 3 sessions; no fill more than 5 % over the gap-day close.
   `on` does not exist: a detector goes live only after it validates AND the owner orders it.
+NO FAILED-SETUP EXIT (owner, 23 Dec 00:56 IST, R-133): the only price exit before T1 is the structural stop; `exit_rules.failed_setup` is always null. A close back inside the base ended 87 % of replayed breakouts.
 REPLAY RESULT (23 Dec, `research_21dec/r131_*`, handover R-131): read it before proposing any of these for live.
 
 DECISIONS TAKEN WHERE THE ORDER LEAVES ROOM (each is a constant below or named here):
@@ -82,7 +83,7 @@ def targets(entry: float, stop: float, structural: float | None, structural_name
     return {"t1": t1, "t1_basis": basis, "rr_t1": (t1 - entry) / r, "t2": t2, "t2_basis": b2}
 
 
-def _candidate(name, b, j, entry, stop, tg, feats, fail_level, fail_rule, extra) -> dict | None:
+def _candidate(name, b, j, entry, stop, tg, feats, ref_level, extra) -> dict | None:
     if not (0 < stop < entry):
         return None
     sp = SPEC[name]
@@ -91,7 +92,7 @@ def _candidate(name, b, j, entry, stop, tg, feats, fail_level, fail_rule, extra)
     return {"detector_type": name, "natural_horizon": sp["natural_horizon"], "horizon": sp["horizon"], "arm_state": "ARMED", "arm_expiry": sp["order_valid"], "entry": rd(entry), "stop": rd(stop),
             "t1": rd(tg["t1"]), "t2": rd(tg["t2"]), "t1_basis": tg["t1_basis"], "t2_basis": tg["t2_basis"], "rr_t1": rd(tg["rr_t1"]), "risk_pct": rd(100.0 * (entry - stop) / entry), "confidence": conf,
             "confidence_status": "provisional", "confidence_breakdown": {k: {"score": v, "weight": round(1.0 / len(feats), 3)} for k, v in feats.items()},
-            "exit_rules": {"stop": rd(stop), "t1": "sell half, stop to entry", "t2": "trail the rest", "time_stop_sessions": sp["time_stop"], "time_stop_if_below_r": 1.0, "failed_setup": fail_rule, "fail_level": rd(fail_level)},
+            "exit_rules": {"stop": rd(stop), "t1": "sell half, stop to entry", "t2": "trail the rest", "time_stop_sessions": sp["time_stop"], "time_stop_if_below_r": 1.0, "failed_setup": None}, "ref_level": rd(ref_level),
             "volume_confirm_x": 1.5, "last_close": rd(b.c[j]), **extra}
 
 
@@ -125,8 +126,7 @@ def breakout(b, j: int, rs: float | None = None) -> dict | None:
     feats = {"base_length": _score(length, 15, 60), "base_depth": _score(-depth, -0.25, -0.05), "dry_up": _score(-dry, -1.0, -0.5), "tight_closes": _score(-tight, -0.07, -0.02), "pivot_proximity": _score(c / pivot, 0.97, 1.0)}
     if rs is not None and np.isfinite(rs):
         feats["rs_percentile"] = round(float(rs), 1)
-    return _candidate("breakout", b, j, entry, stop, tg, feats, pivot, "close back inside the base (under the pivot)",
-                      {"pivot": round(pivot, 2), "base_low": round(base_low, 2), "base_len": int(length), "base_depth_pct": round(100 * depth, 1), "dry_up_x": round(dry, 2)})
+    return _candidate("breakout", b, j, entry, stop, tg, feats, pivot, {"pivot": round(pivot, 2), "base_low": round(base_low, 2), "base_len": int(length), "base_depth_pct": round(100 * depth, 1), "dry_up_x": round(dry, 2)})
 
 
 def pullback(b, j: int, rs: float | None = None) -> dict | None:
@@ -163,8 +163,7 @@ def pullback(b, j: int, rs: float | None = None) -> dict | None:
              "ma_stack": 100.0 if b.ema20[j] > b.sma50[j] > b.sma150[j] > b.sma200[j] else 50.0}
     if rs is not None and np.isfinite(rs):
         feats["rs_percentile"] = round(float(rs), 1)
-    return _candidate("pullback", b, j, entry, stop, tg, feats, None, "close under the 20-day EMA",
-                      {"swing_high": round(hi, 2), "pullback_low": round(lo, 2), "retracement_pct": round(100 * retr, 1), "depth_atr": round(datr, 2), "reclaim_volume_x": round(vr, 2), "sessions_under_ema": int(under)})
+    return _candidate("pullback", b, j, entry, stop, tg, feats, None, {"swing_high": round(hi, 2), "pullback_low": round(lo, 2), "retracement_pct": round(100 * retr, 1), "depth_atr": round(datr, 2), "reclaim_volume_x": round(vr, 2), "sessions_under_ema": int(under)})
 
 
 def spring(b, j: int, rs: float | None = None) -> dict | None:
@@ -192,8 +191,7 @@ def spring(b, j: int, rs: float | None = None) -> dict | None:
         feats = {"undercut_depth": _score(-depth, -0.05, 0.0), "reclaim_volume": _score(vr, 1.5, 3.0), "time_to_reclaim": _score(-(j - k), -3, 0), "base_tightness": _score(-(top - sup) / float(cl.mean()), -0.30, -0.10)}
         if rs is not None and np.isfinite(rs):
             feats["rs_percentile"] = round(float(rs), 1)
-        return _candidate("spring", b, j, entry, stop, targets(entry, stop, top, "base top", top + (top - sup), "measured move", 2.0), feats, low, "close under the spring low",
-                          {"spring_low": round(low, 2), "support": round(sup, 2), "base_top": round(top, 2), "undercut_pct": round(100 * depth, 2), "undercut_atr": round((sup - low) / atr, 2), "reclaim_volume_x": round(vr, 2), "stage": st})
+        return _candidate("spring", b, j, entry, stop, targets(entry, stop, top, "base top", top + (top - sup), "measured move", 2.0), feats, low, {"spring_low": round(low, 2), "support": round(sup, 2), "base_top": round(top, 2), "undercut_pct": round(100 * depth, 2), "undercut_atr": round((sup - low) / atr, 2), "reclaim_volume_x": round(vr, 2), "stage": st})
     return None
 
 
@@ -219,8 +217,7 @@ def pocket_pivot(b, j: int, rs: float | None = None) -> dict | None:
     feats = {"location": _score(-min(d52, dtop), -0.03, 0.0), "volume_ratio": _score(vx, 1.0, 2.5), "close_position": _score(b.close_pos[j], 0.75, 1.0), "trend": 100.0 if b.ema20[j] > b.sma50[j] > b.sma200[j] else 50.0}
     if rs is not None and np.isfinite(rs):
         feats["rs_percentile"] = round(float(rs), 1)
-    return _candidate("pocket_pivot", b, j, entry, stop, targets(entry, stop, top40 + (top40 - lo40), "base top plus base height", lo40 + 1.618 * (top40 - lo40), "1.618 extension"), feats, float(b.l[j]), "close under the pocket-pivot day's low",
-                      {"location": "52-week high" if d52 <= PP_NEAR else "base top", "volume_over_down_day_x": round(vx, 2), "clv": round(2 * float(b.close_pos[j]) - 1, 2)})
+    return _candidate("pocket_pivot", b, j, entry, stop, targets(entry, stop, top40 + (top40 - lo40), "base top plus base height", lo40 + 1.618 * (top40 - lo40), "1.618 extension"), feats, float(b.l[j]), {"location": "52-week high" if d52 <= PP_NEAR else "base top", "volume_over_down_day_x": round(vx, 2), "clv": round(2 * float(b.close_pos[j]) - 1, 2)})
 
 
 def event(b, j: int, rs: float | None = None) -> dict | None:
@@ -234,8 +231,7 @@ def event(b, j: int, rs: float | None = None) -> dict | None:
     feats = {"gap_size": _score(b.gap_pct[j], 4, 12), "volume_ratio": _score(vr, 5, 15), "close_position": _score(b.close_pos[j], 0.5, 1.0)}
     tg = targets(entry, stop, res[0][0] if res else None, res[0][1] if res else "no resistance above", None)
     tg.update(t2=None, t2_basis="none: half trails the 10-day EMA")
-    c = _candidate("event", b, j, entry, stop, tg, feats, float(b.l[j]), "close under the gap day's low",
-                   {"gap_pct": round(float(b.gap_pct[j]), 2), "volume_x": round(vr, 1), "max_fill": round(float(b.c[j]) * (1.0 + EV_NOCHASE), 2)})
+    c = _candidate("event", b, j, entry, stop, tg, feats, float(b.l[j]), {"gap_pct": round(float(b.gap_pct[j]), 2), "volume_x": round(vr, 1), "max_fill": round(float(b.c[j]) * (1.0 + EV_NOCHASE), 2)})
     if c is not None:
         c["exit_rules"]["t2"] = "trail half on closes under the 10-day EMA"
     return c

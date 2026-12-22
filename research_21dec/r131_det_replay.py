@@ -12,7 +12,7 @@ import surge_v3_csv as CV                                                       
 import surge_detectors as D                                                         # noqa: E402
 
 COST = 0.005
-FAIL = sys.argv[3] if len(sys.argv) > 3 else "close"      # failed-setup rule: close (the order) | half_atr (close more than 0.5 ATR beyond the level) | none (structural stop only)
+FAIL = sys.argv[3] if len(sys.argv) > 3 else "none"      # failed-setup rule: close (the first order, withdrawn 23 Dec) | half_atr (close more than 0.5 ATR beyond the level) | none (structural stop only)
 RNG = np.random.default_rng(131)
 
 
@@ -99,7 +99,7 @@ def main(csv_dir, out_path):
                     shift = e / trig
                     m1 = max((c["t1"] - e) / (e - st), D.RR_FLOOR); t1 = e + m1 * (e - st)
                     t2 = c["t2"] if c["t2"] is not None and c["t2"] > t1 else e + 3 * (e - st) if m1 < 3 and name != "event" else None
-                    pv = c["exit_rules"]["fail_level"]
+                    pv = c["ref_level"]
                     res = simulate(b, k0, e, st, t1, t2, name, pv)
                     if res is None:
                         continue

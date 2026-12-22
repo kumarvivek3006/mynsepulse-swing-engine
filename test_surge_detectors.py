@@ -88,7 +88,7 @@ b, j = bars(df), len(df) - 1
 x = D.spring(b, j)
 check("a shallow undercut reclaimed on 2x volume in a flat (Stage 1) base", x is not None and x["stage"] in (1, 2), str(x))
 if x:
-    check("stop = spring low - 1 ATR; failure is a close under the spring low; 5-session order; long horizon", abs(x["stop"] - (x["spring_low"] - b.atr14[j])) < 0.02 and x["exit_rules"]["fail_level"] == x["spring_low"] and x["arm_expiry"] == 5 and x["natural_horizon"] == 250)
+    check("stop = spring low - 1 ATR; 5-session order; long horizon", abs(x["stop"] - (x["spring_low"] - b.atr14[j])) < 0.02 and x["ref_level"] == x["spring_low"] and x["arm_expiry"] == 5 and x["natural_horizon"] == 250)
 d2 = df.copy(); d2.iloc[-2, d2.columns.get_loc("low")] = sup * 0.80
 check("a 20 % undercut is not a spring", D.spring(bars(d2), j) is None)
 d3 = df.copy(); d3.iloc[-1, d3.columns.get_loc("volume")] = 1e6
@@ -131,6 +131,7 @@ for s in sorted(data.frames)[:40]:
             tot += 1; same += f(full, q) == f(cut, q)
 check("every detector gives the same answer with the future removed", same == tot, f"{same}/{tot}")
 hits = [i for i in range(400, len(ctx.panels.cal), 5) if D.scan(ctx, i, list(D.FN))]
+check("no candidate carries a failed-setup exit: the structural stop only", all(r["exit_rules"]["failed_setup"] is None and "fail_level" not in r["exit_rules"] and r["exit_rules"]["stop"] == r["stop"] for i in hits for r in D.scan(ctx, i, list(D.FN))))
 check("scan finds candidates with valid geometry", bool(hits) and all(r["stop"] < r["entry"] < r["t1"] and (r["t2"] is None or r["t2"] > r["t1"]) and r["rr_t1"] >= 1.49 for i in hits for r in D.scan(ctx, i, list(D.FN))), str(len(hits)))
 
 
