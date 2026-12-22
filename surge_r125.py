@@ -116,5 +116,48 @@ def actionable_tiers(rows: list[dict]) -> tuple[dict[int, str | None], int]:
     return out, n
 
 
+_range_buf: list[dict] = []
+
+RANGE_DDL = """
+create table if not exists surge_range_shadow (
+  as_of date not null, symbol text not null, horizon text not null,
+  tier text, converted boolean, armed boolean, range_band text, range_mult real,
+  size_without_range real, size_with_range real, regime_mult real,
+  created_at timestamptz default now(),
+  primary key (as_of, symbol, horizon)
+);
+"""
+
+
+def buffer_range(rec: dict) -> None:
+    """R-125 (owner 22 Dec 22:17 IST): the range band is held OFF live; its size is logged beside the live size, per row, for the forward comparison (does range-band sizing improve top-third E[R] of closed trades?)."""
+    _range_buf.append(rec)
+
+
+def flush_range(conn) -> int:
+    """Write the buffered range-size records (idempotent upsert on the day's key). Never raises into the report."""
+    recs = list(_range_buf)
+    _range_buf.clear()
+    if not recs:
+        return 0
+    try:
+        with conn.cursor() as cur:
+            cur.execute(RANGE_DDL)
+            cur.executemany(
+                "insert into surge_range_shadow (as_of, symbol, horizon, tier, converted, armed, range_band, range_mult, size_without_range, size_with_range, regime_mult) "
+                "values (%(as_of)s, %(symbol)s, %(horizon)s, %(tier)s, %(converted)s, %(armed)s, %(range_band)s, %(range_mult)s, %(size_without_range)s, %(size_with_range)s, %(regime_mult)s) "
+                "on conflict (as_of, symbol, horizon) do update set tier=excluded.tier, converted=excluded.converted, armed=excluded.armed, range_band=excluded.range_band, range_mult=excluded.range_mult, "
+                "size_without_range=excluded.size_without_range, size_with_range=excluded.size_with_range, regime_mult=excluded.regime_mult", recs)
+        conn.commit()
+        return len(recs)
+    except Exception:                                                           # noqa: BLE001
+        log.exception("SURGE|R125|RANGESIZE|flush failed (report unaffected)")
+        try:
+            conn.rollback()
+        except Exception:                                                       # noqa: BLE001
+            pass
+        return 0
+
+
 def log_shadow(kind: str, hn: str, payload: dict) -> None:
     log.info("SURGE|R125|%s|SHADOW|%s", kind, json.dumps({"h": hn, **payload}, sort_keys=True, separators=(",", ":"), default=str))

@@ -74,6 +74,12 @@ for tt in ("off", "on"):
     check("regime sizing on: no size rises above its off value", all(r2["size_multiple"] <= r1["size_multiple"] + 1e-9 for r1, r2 in zip(all_rows(base), rr) if (r1["symbol"], r1["horizon"]) == (r2["symbol"], r2["horizon"])))
     check("regime sizing on: the conviction score, tier and levels are untouched", all((r1["score"], r1["tier"], r1["stop_price"], r1["t1_price"]) == (r2["score"], r2["tier"], r2["stop_price"], r2["t1_price"])
                                                                               for r1, r2 in zip(rb, rr) if (r1["symbol"], r1["horizon"]) == (r2["symbol"], r2["horizon"])))
+    import surge_r125 as R25_
+    R25_._range_buf.clear()
+    sh_rg = run(SURGE_RANGE_SIZING="shadow")
+    buf = list(R25_._range_buf); R25_._range_buf.clear()
+    check("range shadow: rows byte-identical to off", json.dumps(sh_rg, sort_keys=True, default=str) == json.dumps(base, sort_keys=True, default=str))
+    check("range shadow: one record per sized row, with the size without and with the range", len(buf) > 0 and all(r["size_with_range"] <= r["size_without_range"] + 1e-9 for r in buf) and any(r["size_with_range"] < r["size_without_range"] for r in buf), str(len(buf)))
     rg_on = run(SURGE_RANGE_SIZING="on")
     rg = all_rows(rg_on)
     idx = {(r["symbol"], r["horizon"]): r for r in rb}

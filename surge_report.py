@@ -712,6 +712,10 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
                 r25_rng_mult = 1.0 if armed else TT.size_multiplier(rng_f.get("range_position_52w"))
                 r25_rng_new, r25_rng_dec = R25.range_apply(mult, r25_rng_mult, bool(conv), bool(armed), D1L.FLOOR_R)
                 r25_range_acc.append((mult, r25_rng_mult, TT.range_band(rng_f.get("range_position_52w")) or "unknown"))
+                if R25.mode("range_sizing") == "shadow":
+                    R25.buffer_range({"as_of": str(as_of), "symbol": s, "horizon": hn, "tier": tier, "converted": bool(conv), "armed": bool(armed),
+                                      "range_band": TT.range_band(rng_f.get("range_position_52w")) or "unknown", "range_mult": r25_rng_mult, "size_without_range": mult,
+                                      "size_with_range": r25_rng_new, "regime_mult": _r(res["regime"].size_mult, 2)})
                 if R25.mode("range_sizing") == "on" and r25_rng_dec is not None:
                     mult, r25_rng_applied = r25_rng_new, True
             if R25.mode("regime_sizing") != "off":                                       # R-125 gap 1: the regime multiplier was logged but never applied to the size
@@ -1013,6 +1017,8 @@ def run(conn=None, trigger: str = "manual") -> dict:
                 conn.rollback()
                 return False
         out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m), is_holiday=is_holiday))
+        if R25.mode("range_sizing") == "shadow":
+            R25.flush_range(conn)                                                         # R-125: range-band shadow comparison into swing.surge_range_shadow (never raises)
         if RW.mode() == "shadow":
             RW.flush(conn)                                                               # R-125: the buffered shadow records into swing.surge_rework_shadow (never raises)
         try:                                                                           # 79e24f4 comparator: only when Phase 1 is `on`; logs what 79e24f4 would have surfaced, never touches `out`

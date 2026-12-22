@@ -97,5 +97,27 @@ check("decomposition string for a READY row", dec["formula"] == "0.5R tier x 0.6
 R_off = {k: R.mode(k) for k in ("range_sizing",)}
 check("range_sizing mode defaults to off", R_off["range_sizing"] == "off")
 
+print("6. range shadow store")
+class FakeCur:
+    def __init__(self, log): self.log = log
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, sql, *a): self.log.append(("x", sql.strip().split()[0:3]))
+    def executemany(self, sql, recs): self.log.append(("many", len(recs)))
+class FakeConn:
+    def __init__(self): self.log, self.commits = [], 0
+    def cursor(self): return FakeCur(self.log)
+    def commit(self): self.commits += 1
+    def rollback(self): self.log.append("rollback")
+c = FakeConn()
+check("empty buffer: nothing written", R.flush_range(c) == 0 and c.log == [])
+R.buffer_range({"as_of": "2026-12-23", "symbol": "AAA", "horizon": "near", "tier": "A", "converted": False, "armed": False, "range_band": "98-100", "range_mult": 0.25, "size_without_range": 1.0, "size_with_range": 0.25, "regime_mult": 1.0})
+check("one buffered record is written once and the buffer clears", R.flush_range(c) == 1 and c.commits == 1 and R.flush_range(c) == 0)
+class BadConn(FakeConn):
+    def cursor(self): raise RuntimeError("db down")
+R.buffer_range({"as_of": "2026-12-23", "symbol": "AAA", "horizon": "near"})
+b = BadConn()
+check("a failing write never raises into the report", R.flush_range(b) == 0)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
