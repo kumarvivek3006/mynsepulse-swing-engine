@@ -408,12 +408,16 @@ def layer_accumulation(ctx, sym, i, horizon) -> LayerResult:
     if b is None or j is None or j < ACC_MIN_BARS:
         return LayerResult("accumulation", reason="not enough price history", missing=["history"])
     parts, miss = {}, []
+    import surge_acc_v2 as AV2                                                           # R-128: SURGE_ACC_V2 off | shadow | on (default off)
+    av2 = AV2.mode()
+    v2p = {}                                                                             # the v2 versions of the parts that change; the rest are shared with live
     drift, flat = _obv_flat(b, j)
     if drift is None:
         miss.append("acc_obv")
     else:
         s = _ramp(drift, 0.0, 0.25)
         parts["obv"] = s if flat else 0.5 * s
+        v2p["obv"] = s                                                                   # v2: no halving on trending stocks; a weak drift already scores low
     d = _dryup(b, j)
     if d is None:
         miss.append("acc_dryup")
@@ -423,6 +427,8 @@ def layer_accumulation(ctx, sym, i, horizon) -> LayerResult:
         parts["dryup"] = s if in_base else 0.5 * s
     age = _spring(b, j)
     parts["spring"] = 0.0 if age is None else float(100.0 * (1.0 - age / 30.0))
+    if av2 != "off":
+        v2p["spring"] = AV2.spring_score(AV2.spring_context(b, j))                       # v2: base + volume + trend context; no qualifying spring = 50
     hl = _higher_lows(b, j)
     if hl is None:
         miss.append("acc_higher_lows")
@@ -436,6 +442,8 @@ def layer_accumulation(ctx, sym, i, horizon) -> LayerResult:
             s = _ramp(delta, 0.0, 8.0)
             s = s if flat else 0.5 * s
             parts["delivery"] = s if ACC_DELIV_SIGN >= 0 else 100.0 - s
+            s2 = _ramp(delta, 0.0, 8.0)                                                  # v2: no halving
+            v2p["delivery"] = s2 if ACC_DELIV_SIGN >= 0 else 100.0 - s2
             ddelta = round(delta, 2)
         else:
             miss.append("acc_delivery")
@@ -446,6 +454,18 @@ def layer_accumulation(ctx, sym, i, horizon) -> LayerResult:
         newp, rd = COIL.ingredient_parts(b, j, ctx.deliv(sym))
         parts.update(newp)
         wmap, extra = COIL.ACC2_W, {"ingredients": rd}
+    if av2 != "off":
+        parts_live = dict(parts)
+        parts_v2 = {**parts, **{k: v for k, v in v2p.items() if v is not None}}
+        wv = {k: wmap[k] for k in parts_v2 if wmap.get(k, 0) > 0}
+        sc_v2 = sum(wv[k] * parts_v2[k] for k in wv) / sum(wv.values()) if wv else None
+        wl = {k: wmap[k] for k in parts_live if wmap.get(k, 0) > 0}
+        sc_live = sum(wl[k] * parts_live[k] for k in wl) / sum(wl.values()) if wl else None
+        if av2 == "shadow":
+            if horizon == "near":                                                        # one horizon only: the layer inputs are the same for every horizon
+                AV2.buffer(ctx.day(i), sym, "accumulation", sc_live, sc_v2)
+        else:
+            parts = parts_v2
     w = {k: wmap[k] for k in parts if wmap.get(k, 0) > 0}
     if not w:
         return LayerResult("accumulation", reason="no accumulation input", missing=miss)
@@ -497,6 +517,7 @@ def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
     DII is a weaker stand-in for mutual funds (the database holds the DII total only); block deals are not in any feed, so they are named as a gap, not guessed."""
     d = ctx.day(i)
     parts, miss, det = {}, ["block_deals"], {}
+    sm_v2p = None                                                                          # R-128: the v2 value of the delivery-spike part (None when not scored)
     b, j = ctx.bars(sym), ctx.bi(sym, i)
     sp = _deliv_spikes(ctx, sym, j) if (b is not None and j is not None) else None
     coil_on = COIL.on()
@@ -505,11 +526,15 @@ def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
     else:
         net = sp[0] - sp[1]
         s = _ramp(net, -2.0, 4.0)
+        import surge_acc_v2 as AV2s                                                      # R-128: no net spikes is neutral (50), not 33
+        sm_v2 = AV2s.delivery_spike_score(net) if AV2s.mode() != "off" else None
         if coil_on:
             det["spikes_up"], det["spikes_down"] = sp                 # recorded, not scored: "no up-spikes" is the absence of a signal, not bearish evidence (it pinned the layer at 0)
         else:
             parts["deliv_spikes"] = s if SM_DELIV_SIGN >= 0 else 100.0 - s
             det["spikes_up"], det["spikes_down"] = sp
+            if sm_v2 is not None:
+                sm_v2p = sm_v2 if SM_DELIV_SIGN >= 0 else 100.0 - sm_v2
     if coil_on and b is not None and j is not None:
         dcx = COIL.delivery_context(ctx.deliv(sym), b, j)
         sc = COIL.deliv_ctx_score(dcx)
@@ -552,6 +577,15 @@ def layer_smart_money(ctx, sym, i, horizon) -> LayerResult:
         return LayerResult("smart_money", reason="no smart-money input (block deals: no feed)", missing=miss, detail=det)
     cov = sum(w.values()) / sum(smw.values())
     score = sum(w[k] * parts[k] for k in w) / sum(w.values())
+    if sm_v2p is not None and "deliv_spikes" in parts:                                     # R-128: SURGE_ACC_V2 shadow records the v2 score beside live; on replaces the part
+        import surge_acc_v2 as AV2m
+        p2 = {**parts, "deliv_spikes": sm_v2p}
+        sc2 = sum(w[k] * p2[k] for k in w) / sum(w.values())
+        if AV2m.mode() == "shadow":
+            if horizon == "near":
+                AV2m.buffer(d, sym, "smart_money", score, sc2)
+        else:
+            parts, score = p2, sc2
     det.update({"parts": {k: round(v, 1) for k, v in parts.items()}, "coverage": round(cov, 3), "delivery_sign": SM_DELIV_SIGN, "dii_is_mf_proxy": True})
     return LayerResult("smart_money", score=float(score), reason=f"coverage {cov:.0%}; block deals not available", missing=miss, detail=det)
 

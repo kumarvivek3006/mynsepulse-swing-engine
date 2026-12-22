@@ -1019,6 +1019,9 @@ def run(conn=None, trigger: str = "manual") -> dict:
         out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m), is_holiday=is_holiday))
         if R25.mode("range_sizing") == "shadow":
             R25.flush_range(conn)                                                         # R-125: range-band shadow comparison into swing.surge_range_shadow (never raises)
+        import surge_acc_v2 as AV2
+        if AV2.mode() == "shadow":
+            AV2.flush(conn)                                                               # R-128: accumulation / smart-money v2 shadow into swing.surge_accv2_shadow (never raises)
         if RW.mode() == "shadow":
             RW.flush(conn)                                                               # R-125: the buffered shadow records into swing.surge_rework_shadow (never raises)
         try:                                                                           # 79e24f4 comparator: only when Phase 1 is `on`; logs what 79e24f4 would have surfaced, never touches `out`
