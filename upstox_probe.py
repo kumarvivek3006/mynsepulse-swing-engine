@@ -88,6 +88,33 @@ def shape(body) -> tuple[str, int | None, list[str]]:
     return type(data).__name__, None, []
 
 
+CAT_KEYS = (("promoter", ("promoter",)), ("fii", ("fii", "fpi", "foreign")), ("dii", ("dii", "mutual", "insurance", "domestic inst")), ("public", ("public", "retail", "non-institution")))
+
+
+def share_detail(body) -> list[dict]:
+    """Share-holdings body -> [{cat, n, first, last}] per category row (history length and the first / last period). [] when the shape is not the documented list of {category, history}."""
+    data = (body or {}).get("data") if isinstance(body, dict) else None
+    out = []
+    if isinstance(data, list):
+        for it in data:
+            if not isinstance(it, dict):
+                continue
+            hist = [h for h in (it.get("history") or []) if isinstance(h, dict)]
+            per = sorted(str(h.get("period")) for h in hist if h.get("period") is not None and h.get("value") is not None)
+            out.append({"cat": str(it.get("category")), "n": len(per), "first": per[0] if per else None, "last": per[-1] if per else None})
+    return out
+
+
+def data_sample(body, chars: int = 200) -> str:
+    """The first data item as compact JSON, cut short: proof the endpoint returns real values (public financial data; the token is scrubbed by the caller)."""
+    data = (body or {}).get("data") if isinstance(body, dict) else None
+    item = data[0] if isinstance(data, list) and data else data
+    try:
+        return json.dumps(item, separators=(",", ":"), default=str)[:chars]
+    except (TypeError, ValueError):
+        return "-"
+
+
 def _default_get(url: str, headers: dict):
     import requests
     return requests.get(url, headers=headers, timeout=TIMEOUT_SECONDS, allow_redirects=False)
@@ -98,6 +125,7 @@ class Prober:
         self.tok, self.get, self.sleep = tok, get or _default_get, sleep
         self.lines: list[str] = []
         self.stats: dict[str, dict[str, int]] = {}
+        self.sh: dict[str, list[dict]] = {}
 
     def call(self, dataset: str, name: str, path: str, query: str = "") -> dict | None:
         """One GET; logs the line; returns the parsed body on a 200, else None. Never raises."""
@@ -121,6 +149,20 @@ class Prober:
                 + ("" if status == 200 else f"|body={_clean(body, self.tok, BODY_CHARS)}"))
         self.lines.append(line)
         log.info("%s", line)
+        if status == 200 and parsed is not None:
+            try:
+                if "SHAREHOLDING" in name:                                       # owner's follow-up 22 Dec 20:54 IST: categories, history length and period range per ISIN
+                    det = share_detail(parsed)
+                    self.sh[name] = det
+                    dl = f"UPSTOX|PROBE|SHAREHOLDING_DETAIL|{name}|cats=" + ";".join(f"{d['cat']}:{d['n']}:{d['first']}..{d['last']}" for d in det)
+                    self.lines.append(_clean(dl, self.tok, 600))
+                    log.info("%s", self.lines[-1])
+                elif any(k in name for k in ("INCOME", "BALANCE", "CASHFLOW", "KEY_RATIOS")):
+                    dl = f"UPSTOX|PROBE|DATA|{name}|sample={data_sample(parsed)}"
+                    self.lines.append(_clean(dl, self.tok, 400))
+                    log.info("%s", self.lines[-1])
+            except Exception:                                                    # noqa: BLE001
+                log.exception("UPSTOX|PROBE|detail failed for %s", name)
         return parsed if status == 200 else None
 
     def summary(self, dataset: str) -> str:
@@ -135,6 +177,25 @@ class Prober:
 def _expiries(contracts) -> list[str]:
     rows = (contracts or {}).get("data") or []
     return sorted({str(r.get("expiry"))[:10] for r in rows if isinstance(r, dict) and r.get("expiry")})
+
+
+def sh_coverage(sh: dict[str, list[dict]]) -> str:
+    """One line: how many probed ISINs returned share-holdings, how many carry all four categories (promoter / FII / DII / public) with at least 8 quarters, the history depth range and the newest period."""
+    n = len(sh)
+    full, depths, newest, oldest = 0, [], [], []
+    for det in sh.values():
+        cats = {}
+        for d in det:
+            for key, words in CAT_KEYS:
+                if any(w in d["cat"].lower() for w in words):
+                    cats[key] = d
+        if len(cats) == 4 and all(c["n"] >= 8 for c in cats.values()):
+            full += 1
+        for d in det:
+            if d["n"]:
+                depths.append(d["n"]); newest.append(d["last"]); oldest.append(d["first"])
+    return (f"UPSTOX|PROBE|SHAREHOLDING_COVERAGE|isins_with_data={sum(1 for v in sh.values() if any(d['n'] for d in v))}/{n}|four_categories_8q={full}/{n}|"
+            f"quarters_min={min(depths) if depths else None}|quarters_max={max(depths) if depths else None}|oldest={min(oldest) if oldest else None}|newest={max(newest) if newest else None}")
 
 
 def run(isins: list[tuple[str, str]] | None = None, env=None, get=None, sleep=time.sleep) -> list[str] | None:
@@ -167,6 +228,7 @@ def run(isins: list[tuple[str, str]] | None = None, env=None, get=None, sleep=ti
         p.call("fundamentals", f"COV_INCOME_Q_{sym}", f"{FUND}/{isin}/income-statement", "type=consolidated&time_period=quarterly&fs=true")
         p.call("fundamentals", f"COV_SHAREHOLDING_{sym}", f"{FUND}/{isin}/share-holdings")
     p.summary("fundamentals")
+    p.lines.append(sh_coverage(p.sh)); log.info("%s", p.lines[-1])
     # ---- F&O
     contracts = p.call("fno", "FNO_OPTION_CONTRACT_INDEX", "/v2/option/contract", f"instrument_key={NIFTY}")
     exp = _expiries(contracts)

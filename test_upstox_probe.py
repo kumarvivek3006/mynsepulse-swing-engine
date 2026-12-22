@@ -37,6 +37,9 @@ def fake_get(url, headers):
         return R(200, {"status": "success", "data": {"name": "RELIANCE", "isin": "INE002A01018", "sector": "Energy"}})
     if "income-statement" in url:
         return R(200, {"status": "success", "data": [{"period": "2026-09-30", "revenue": 1.0, "net_profit": 2.0, "nested": {"eps": 3.0}}]})
+    if "share-holdings" in url:
+        return R(200, {"status": "success", "data": [{"category": c, "history": [{"period": f"2025-{m:02d}-30", "value": 10.5} for m in (3, 6, 9, 12)] + [{"period": f"2024-{m:02d}-30", "value": 9.5} for m in (3, 6, 9, 12)]}
+                                                      for c in ("Promoters", "FII", "DII", "Public")]})
     if "key-ratios" in url:
         return R(403, f"{{\"status\":\"error\",\"errors\":[{{\"message\":\"Not allowed with {TOK} on this plan\"}}]}}")
     if "/option/contract" in url:
@@ -72,6 +75,12 @@ logging.getLogger("upstox_probe").setLevel(logging.INFO)
 lines = UP.run([("RELIANCE", "INE002A01018"), ("HDFCBANK", "INE040A01034")], env, fake_get, sleep=lambda s: None)
 check("returns lines, and the same lines were logged", lines is not None and recs == lines)
 check("only GET calls with the Bearer header", all(hd["Authorization"] == f"Bearer {TOK}" for _, hd in calls) and len(calls) > 15)
+det = [l for l in lines if "SHAREHOLDING_DETAIL" in l]
+cov = [l for l in lines if "SHAREHOLDING_COVERAGE" in l]
+check("share-holdings detail: one line per ISIN with categories, quarters and period range", len(det) == 2 and "Promoters:8:2024-03-30..2025-12-30" in det[0] and "FII:8" in det[0], str(det[:1]))
+check("share-holdings coverage line: all four categories with 8 quarters on both ISINs", len(cov) == 1 and "four_categories_8q=2/2" in cov[0] and "quarters_max=8" in cov[0] and "oldest=2024-03-30" in cov[0] and "newest=2025-12-30" in cov[0], str(cov))
+dat = [l for l in lines if "|DATA|" in l]
+check("income statement returns a data sample line; a 403 key-ratios gives none", any("INCOME" in l and "net_profit" in l for l in dat) and not any("KEY_RATIOS" in l for l in dat), str(dat[:2]))
 check("the token appears in no log line", all(TOK not in l for l in lines))
 check("a 200 line carries shape, n and fields", any(l.startswith("UPSTOX|PROBE|FUND_INCOME_Q|status=200") and "n=1" in l and "nested.eps" in l for l in lines))
 check("a 403 line carries the status and a cleaned body prefix", any(l.startswith("UPSTOX|PROBE|FUND_KEY_RATIOS|status=403") and "***" in l and "body=" in l for l in lines))
