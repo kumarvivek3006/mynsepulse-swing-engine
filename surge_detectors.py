@@ -297,3 +297,21 @@ def run_shadow(ctx, conn, regime: str | None = None) -> int:
         except Exception:                                                                 # noqa: BLE001
             pass
         return 0
+
+
+def read_signals(conn, days: int = 1) -> dict:
+    """The stored candidates of the latest `days` report days, best confidence first within each detector. A missing table (never switched on) is an empty answer, not an error."""
+    out = {"detectors": {n: mode(n) for n in DETECTORS}, "validated": [], "as_of": None, "signals": []}
+    with conn.cursor() as cur:
+        cur.execute("select to_regclass('surge_detector_signals')")
+        if cur.fetchone()[0] is None:
+            return out
+        cols = ("as_of", "symbol", "detector_type", "natural_horizon", "arm_state", "arm_expiry", "entry", "stop", "t1", "t2", "risk_pct", "rr_t1", "confidence", "sector", "detail")
+        cur.execute(f"select {', '.join(cols)} from surge_detector_signals where as_of in (select distinct as_of from surge_detector_signals order by as_of desc limit %s) "
+                    "order by as_of desc, detector_type, confidence desc nulls last, symbol", (max(1, min(int(days), 10)),))
+        for r in cur.fetchall():
+            d = dict(zip(cols, r))
+            det = d.pop("detail")
+            out["signals"].append({**(json.loads(det) if isinstance(det, str) else det or {}), **d, "as_of": str(d["as_of"])})
+    out["as_of"] = out["signals"][0]["as_of"] if out["signals"] else None
+    return out

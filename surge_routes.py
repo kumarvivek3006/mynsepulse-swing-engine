@@ -149,6 +149,18 @@ def register(app, require_internal_key, store=None):
             return UpstoxClient(store=store).quotes(keys)
         return SL.build(rep, rows, fetch, extra_symbols=held)
 
+    @app.get("/jobs/surge-detectors")
+    def surge_detectors_read(request: Request, days: int = 1):
+        """R-131: the parallel detectors' stored candidates (shadow, read-only) with each detector's switch state. Empty lists when never switched on."""
+        require_internal_key(request)
+        import surge_detectors as DET
+        from ingest import connect
+        conn = connect()
+        try:
+            return DET.read_signals(conn, days)
+        finally:
+            conn.close()
+
     @app.get("/jobs/surge-trades")
     def surge_trades_read(request: Request):
         """Item 9b: open and recently closed trades with their event log and trail-history line; origin auto = "algorithmic", user = "your trade". {"mode": "off"} with the switch off."""

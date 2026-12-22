@@ -63,16 +63,19 @@ check("more than 3 % under the pivot: no order", D.breakout(bars(frame(c2, rg, v
 check("no dry-up: no order", D.breakout(bars(frame(c, rg, np.r_[np.full(330, 1e6), np.full(10, 2e6)])), j) is None)
 
 print("3. pullback (20-day EMA reclaim)")
-dip = np.array([200, 199, 197, 195.5, 189, 187]); c = np.r_[np.linspace(100, 201, 300), dip, 196]
+dip = np.array([200, 199.5, 199, 198.5, 193, 191]); c = np.r_[np.linspace(100, 201, 300), dip, 199]
 b, j = bars(frame(c)), len(c) - 1
 x = D.pullback(b, j)
 check("a dip under the EMA reclaimed today", x is not None and b.c[j - 1] <= b.ema20[j - 1] and b.c[j] > b.ema20[j], str(x))
 if x:
     check("entry over the reclaim high, stop = pullback low - 0.75 ATR, valid 2 sessions", abs(x["entry"] - b.h[j] * 1.0025) < 0.02 and abs(x["stop"] - (x["pullback_low"] - 0.75 * b.atr14[j])) < 0.02 and x["arm_expiry"] == 2)
-c2 = np.r_[c, 198]
+c2 = np.r_[c, 200.5]
 check("the day after the reclaim is not a second signal", D.pullback(bars(frame(c2)), j + 1) is None)
-c3 = np.r_[np.linspace(100, 201, 300), dip, 187, 187, 187, 197]
+c3 = np.r_[np.linspace(100, 201, 300), dip, 191, 191, 191, 199]
 check("under the EMA for more than 3 sessions: no signal", D.pullback(bars(frame(c3)), len(c3) - 1) is None)
+
+c4 = np.r_[np.linspace(100, 201, 300), [200, 199, 197, 195.5, 180, 178], 199]
+check("a dip far deeper than the 38-62 % band and 3 ATR: no signal", D.pullback(bars(frame(c4)), len(c4) - 1) is None)
 
 print("4. spring")
 rs_ = np.random.default_rng(2)
@@ -156,5 +159,24 @@ D.scan = lambda c, i, n: real(c, hits[0], n)
 cn = Conn()
 check("shadow: creates the table, replaces the day and writes once", D.run_shadow(ctx, cn) > 0 and cn.commits == 1 and cn.g[:2] == ["create", "delete"], str(cn.g))
 check("a failing database never raises", D.run_shadow(ctx, Conn(True)) == 0)
+
+
+class RCur(Cur):
+    def __init__(s, rows): s.rows, s.n = rows, 0
+    def execute(s, q, *a): s.n += 1
+    def fetchone(s): return (("surge_detector_signals",) if s.rows is not None else (None,))
+    def fetchall(s): return s.rows
+
+
+class RConn:
+    def __init__(s, rows): s.c = RCur(rows)
+    def cursor(s): return s.c
+
+
+r = D.read_signals(RConn(None))
+check("read: a missing table is an empty answer", r["signals"] == [] and r["as_of"] is None and set(r["detectors"]) == set(D.DETECTORS) and r["validated"] == [])
+import datetime as _dt
+r = D.read_signals(RConn([(_dt.date(2026, 12, 23), "AAA", "spring", 250, "ARMED", 5, 10.0, 9.0, 11.5, 12.0, 10.0, 1.5, 60.0, "IT", {"spring_low": 9.2})]))
+check("read: rows carry the detail fields and a string date", r["as_of"] == "2026-12-23" and r["signals"][0]["spring_low"] == 9.2 and "detail" not in r["signals"][0])
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
