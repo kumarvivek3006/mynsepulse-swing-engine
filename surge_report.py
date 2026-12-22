@@ -1025,6 +1025,12 @@ def run(conn=None, trigger: str = "manual") -> dict:
         out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m), is_holiday=is_holiday))
         if R25.mode("range_sizing") == "shadow":
             R25.flush_range(conn)                                                         # R-125: range-band shadow comparison into swing.surge_range_shadow (never raises)
+        try:                                                                           # R-131: parallel setup detectors (SURGE_DET_*: off | shadow); own table and log only, never touches `out`
+            import surge_detectors as DET
+            if DET.active():
+                DET.run_shadow(ctx, conn)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|DET|ERROR (the report is unaffected)")
         if TV2.mode() == "shadow":
             TV2.flush(conn)                                                               # R-127: setup tags v2 shadow into swing.surge_tags_v2_shadow (never raises)
         import surge_acc_v2 as AV2
