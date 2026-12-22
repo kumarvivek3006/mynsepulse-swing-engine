@@ -1047,6 +1047,11 @@ def run(conn=None, trigger: str = "manual") -> dict:
             WK.apply(out)
         except Exception:                                                              # noqa: BLE001
             log.exception("SURGE|WEAK|ERROR (the report is stored without the weak-conviction marks)")
+        try:                                                                           # R-130 (owner, 23 Dec): near / medium converted rows other than Stage 1 alone are 0R watch-only (SURGE_D1_SPLIT off | shadow | on)
+            import surge_d1_split as DS
+            DS.apply(out)
+        except Exception:                                                              # noqa: BLE001
+            log.exception("SURGE|D1SPLIT|ERROR (converted rows after the failure keep their D1 size)")
         if TRI.mode() != "off":                                                        # the three tiers (owner 15 Dec 04:12 IST); never able to fail the report: on an error the report is stored with every row in `watchlist`
             try:
                 TRI.apply(conn, out)

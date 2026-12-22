@@ -525,7 +525,7 @@ def register_fire(conn, rec: dict) -> int | None:
             size = effective_size(conn, tr["symbol"], tr["horizon"])
             if size is not None and size <= 0:
                 _log_activity(conn, day, tr["symbol"], tr["horizon"], "zero_size_fire_not_traded", tr["signal_key"], tr["entry_price"], None,
-                              f"fire at {_fmt(tr['entry_price'])} on a size-0 row (weak conviction): watch-only, no trade opened")
+                              f"fire at {_fmt(tr['entry_price'])} on a size-0 row (weak conviction, D1 split or invalidated): watch-only, no trade opened")
                 log.info("SURGE|TRADES|SIZE_ZERO_SKIPPED %s", json.dumps({"symbol": tr["symbol"], "horizon": tr["horizon"], "entry": tr["entry_price"], "signal_key": tr["signal_key"]}, sort_keys=True, default=str))
                 return None
         if one_open_per_horizon():                                            # owner ruling 2: one open trade per symbol and horizon; a fresh trigger is logged, not opened
