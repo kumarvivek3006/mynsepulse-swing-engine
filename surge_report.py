@@ -49,6 +49,7 @@ import surge_triage as TRI                                                      
 import surge_legs as LEGS                                                           # R-72: pre-entry validity per trigger leg (SURGE_INVALID_GATE: off | shadow | on; off = the report without this module)
 import surge_rework as RW                                                           # R-125 conviction rework (SURGE_REWORK: off | shadow | on; default off = the report without this module)
 import surge_r125 as R25                                                            # R-125 sequence-gap fixes: regime sizing, exhaustion deferral, actionable tier (each off | shadow | on; default off = the report without this module)
+import surge_tags_v2 as TV2                                                           # R-127 setup tags v2 (SURGE_TAGS_V2: off | shadow; default off = the report without this module)
 import surge_d1_live as D1L                                                         # D1-LIVE conversions (SURGE_P0_D1_LIVE and per-conversion switches; all OFF by default; owner's approval needed to switch)
 
 log = logging.getLogger("surge.report")
@@ -706,6 +707,11 @@ def compute(ctx, horizons=S.HORIZONS, prog=None, is_holiday=None) -> dict:
             if v3c_live is not None:                                                     # SURGE_V3C_STOP=on: the cap size-down (the row is surfaced, never rejected, when its wider stop is over the live cap)
                 v3c_live["size_before"] = mult
                 mult = V3C.live_size(mult, v3c_live)
+            if TV2.mode() == "shadow":                                                   # R-127: setup tags v2 beside the live tag; nothing on the row moves
+                try:
+                    TV2.buffer(as_of, s, hn, "armed" if armed else trig["status"], tier, TV2.assess(b, j, None, False, None))
+                except Exception:                                                        # noqa: BLE001
+                    log.exception("%stags v2 shadow failed for %s", LOG_PREFIX, s)
             r25_dec = None
             r25_size_in, r25_rng_applied, r25_rng_mult = mult, False, None
             if R25.mode("range_sizing") != "off":                                        # R-125 gap 4: the range band's multiplier is shown on the card but was only applied to a D1-converted row's natural size
@@ -1019,6 +1025,8 @@ def run(conn=None, trigger: str = "manual") -> dict:
         out.update(compute(ctx, prog=lambda m: log.info("%sprogress %s", LOG_PREFIX, m), is_holiday=is_holiday))
         if R25.mode("range_sizing") == "shadow":
             R25.flush_range(conn)                                                         # R-125: range-band shadow comparison into swing.surge_range_shadow (never raises)
+        if TV2.mode() == "shadow":
+            TV2.flush(conn)                                                               # R-127: setup tags v2 shadow into swing.surge_tags_v2_shadow (never raises)
         import surge_acc_v2 as AV2
         if AV2.mode() == "shadow":
             AV2.flush(conn)                                                               # R-128: accumulation / smart-money v2 shadow into swing.surge_accv2_shadow (never raises)
