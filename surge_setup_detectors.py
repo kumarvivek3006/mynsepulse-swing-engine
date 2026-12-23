@@ -1,3 +1,4 @@
+# DIAGNOSTIC / REDUNDANT (owner's directive of 23 Dec 2026, R-157): the R-142 detectors are kept as a diagnostic reference only. The active setup code is surge_setup_v2/. Not imported by the live path.
 """
 surge_setup_detectors.py — R-142 THE SEVEN SETUPS (owner's order of 23 Dec 2026, verbatim in research_21dec/r142_order_23dec.txt; resolutions in r142_prereg_23dec.md).
 detect(b, t, piv, ctx) for each setup returns, when bar t is the setup's trigger bar (its CORE fired), a dict with every critical gate (pass / fail), the soft confirmations,

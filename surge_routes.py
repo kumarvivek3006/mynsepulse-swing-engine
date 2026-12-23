@@ -149,6 +149,25 @@ def register(app, require_internal_key, store=None):
             return UpstoxClient(store=store).quotes(keys)
         return SL.build(rep, rows, fetch, extra_symbols=held)
 
+    @app.get("/jobs/surge-setups-v2")
+    def surge_setups_v2_read(request: Request, days: int = 5):
+        """R-152: setup v2 forward-monitoring rows (setup_v2_* namespace). Rows only for live_ui setups with SURGE_SETUP_V2_UI=on. Display only: no order is ever placed."""
+        require_internal_key(request)
+        from surge_setup_v2 import report_integration as SV2
+        from ingest import connect
+        conn = connect()
+        try:
+            return SV2.read_payload(conn, days)
+        finally:
+            conn.close()
+
+    @app.post("/jobs/surge-setups-v2/scan")
+    def surge_setups_v2_scan(request: Request):
+        """R-152: run the setup v2 daily scan now (same job as the 19:50 IST slot). Refuses when every setup is off."""
+        require_internal_key(request)
+        from surge_setup_v2 import report_integration as SV2
+        return SV2.scan_job()
+
     @app.get("/jobs/surge-detectors")
     def surge_detectors_read(request: Request, days: int = 1):
         """R-131: the parallel detectors' stored candidates (shadow, read-only) with each detector's switch state. Empty lists when never switched on."""

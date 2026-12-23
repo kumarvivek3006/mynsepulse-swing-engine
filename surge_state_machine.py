@@ -1,3 +1,4 @@
+# DIAGNOSTIC / REDUNDANT (owner's directive of 23 Dec 2026, R-157): the R-138 state machine is kept as a shadow diagnostic only; setup v2 uses surge_setup_v2/state_machine.py. Not imported by setup v2.
 """
 surge_state_machine.py — R-138 STATE CLASSIFIER (owner's file of 23 Dec 2026, 02:46 IST). Every stock, every day, is in exactly one state. Rules: research_21dec/r138_prereg_23dec.md.
   S1 Stage 1 base   S2 early Stage 2   S3 late Stage 2   S4 Stage 3 distribution   S5 Stage 4 downtrend   S6 base forming (0 = not enough history)

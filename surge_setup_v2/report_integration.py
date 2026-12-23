@@ -1,0 +1,150 @@
+"""
+Switches, the route payload (setup_v2_* namespace) and the scheduling of setup v2. The Surge report itself is NOT modified: v2 runs its own daily job and serves
+its own endpoint (/jobs/surge-setups-v2), so the report payload and its golden hash cannot change whatever the switches say.
+
+SURGE_SETUP_V2_ENGINE = off | shadow | live_ui (default off). SURGE_SETUP_V2_<SETUP> = off | shadow | live_ui overrides the master per setup (unset = follow the master).
+SURGE_SETUP_V2_UI = off | on (default off): the page shows rows only when this is on AND the row's setup runs in live_ui. There is no execute mode: display only.
+Jobs: daily scan once 10 minutes after start and Mon-Fri 19:50 IST; trigger poll every 15 minutes 09:15-15:30 IST (live_ui setups only).
+"""
+from __future__ import annotations
+
+import logging
+import os
+import threading
+from datetime import datetime, timedelta
+
+from . import SETUPS
+from .orchestrator import SWITCH_KEY
+
+log = logging.getLogger("surge.setup_v2")
+MODES = ("off", "shadow", "live_ui")
+_scan_lock, _poll_lock = threading.Lock(), threading.Lock()
+
+
+def master(env=None) -> str:
+    v = ((os.environ if env is None else env).get("SURGE_SETUP_V2_ENGINE", "off") or "off").strip().lower()
+    return v if v in MODES else "off"
+
+
+def setup_mode(name: str, env=None) -> str:
+    e = os.environ if env is None else env
+    v = (e.get(f"SURGE_SETUP_V2_{SWITCH_KEY[name]}") or "").strip().lower()
+    return v if v in MODES else master(e)
+
+
+def modes(env=None) -> dict:
+    return {n: setup_mode(n, env) for n in SETUPS}
+
+
+def enabled(env=None) -> dict:
+    return {n: m for n, m in modes(env).items() if m != "off"}
+
+
+def ui_on(env=None) -> bool:
+    return ((os.environ if env is None else env).get("SURGE_SETUP_V2_UI", "off") or "off").strip().lower() == "on"
+
+
+# ------------------------------------------------------------------ jobs
+def scan_job() -> dict:
+    en = enabled()
+    if not en:
+        return {"skipped": "all setups off"}
+    if not _scan_lock.acquire(blocking=False):
+        return {"skipped": "already running"}
+    try:
+        from ingest import connect
+        import surge_data as SD
+        from . import watchlist_flow as WF
+        conn = connect()
+        try:
+            ctx = SD.build_ctx(conn)
+            return WF.daily_scan(conn, ctx, en)
+        finally:
+            conn.close()
+    finally:
+        _scan_lock.release()
+
+
+def poll_job() -> dict:
+    from . import watchlist_flow as WF
+    live = [n for n, m in modes().items() if m == "live_ui"]
+    now = datetime.now(WF.IST)
+    if not live:
+        return {"skipped": "no live_ui setup"}
+    if not WF.in_window(now):
+        return {"skipped": "outside_market_hours"}
+    if not _poll_lock.acquire(blocking=False):
+        return {"skipped": "already running"}
+    try:
+        from ingest import connect
+        conn = connect()
+        try:
+            try:
+                import market_calendar as MC
+                if MC.is_trading_holiday(conn, now.date()):
+                    return {"skipped": "holiday"}
+            except Exception:                                                          # noqa: BLE001
+                conn.rollback()
+            from upstox_client import TokenStore, UpstoxClient
+            store = TokenStore()
+            if store.valid_token() is None:
+                raise RuntimeError("token_invalid")
+            return WF.poll(conn, UpstoxClient(store=store).quotes, now, live)
+        finally:
+            conn.close()
+    finally:
+        _poll_lock.release()
+
+
+def schedule(scheduler, guarded, ist) -> None:
+    if not enabled():
+        log.info("surge_setup_v2 not scheduled (SURGE_SETUP_V2_ENGINE=off, no setup override)")
+        return
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.date import DateTrigger
+    scheduler.add_job(guarded, DateTrigger(run_date=datetime.now(ist) + timedelta(minutes=10), timezone=ist), args=["surge_setup_v2_scan", scan_job], id="surge_setup_v2_scan_once",
+                      replace_existing=True, misfire_grace_time=900)
+    scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour=19, minute=50, timezone=ist), args=["surge_setup_v2_scan", scan_job], id="surge_setup_v2_scan_daily",
+                      replace_existing=True, misfire_grace_time=1800)
+    if any(m == "live_ui" for m in modes().values()):
+        scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour="9-15", minute="0,15,30,45", timezone=ist), args=["surge_setup_v2_poll", poll_job],
+                          id="surge_setup_v2_poll", replace_existing=True, misfire_grace_time=300)
+    log.info("Scheduled surge_setup_v2 (modes %s, ui %s): scan once 10 minutes after start + Mon-Fri 19:50 IST; poll %s", modes(), ui_on(),
+             "every 15 minutes 09:15-15:30 IST" if any(m == "live_ui" for m in modes().values()) else "off (no live_ui setup)")
+
+
+# ------------------------------------------------------------------ route payload (setup_v2_* namespace)
+def read_payload(conn, days: int = 5) -> dict:
+    """What /surge/setups-v2 shows. Rows only for live_ui setups and only with SURGE_SETUP_V2_UI=on; shadow rows stay in the tables."""
+    md = modes()
+    vis = [n for n, m in md.items() if m == "live_ui"] if ui_on() else []
+    out = {"setup_v2_engine": master(), "setup_v2_ui": "on" if ui_on() else "off", "setup_v2_switches": md, "setup_v2_visible_setups": vis, "setup_v2_as_of": None,
+           "setup_v2_armed": [], "setup_v2_fired": [], "setup_v2_closed": [], "setup_v2_forming": [], "setup_v2_rejected": [], "setup_v2_skipped": [], "setup_v2_heartbeat": {},
+           "setup_v2_note": "Forward monitoring test. Display only: the engine never places an order. Place any order yourself on your broker."}
+    with conn.cursor() as cur:
+        cur.execute("select to_regclass('surge_setup_v2_state')")
+        if cur.fetchone()[0] is None:
+            return out
+        cur.execute("select key, at, body from surge_setup_v2_heartbeat")
+        out["setup_v2_heartbeat"] = {k: {"at": str(a), **(b or {})} for k, a, b in cur.fetchall()}
+        if not vis:
+            return out
+        cols = ("symbol", "setup", "setup_date", "state", "as_of", "entry", "stop0", "stop_now", "t1", "t2", "inval", "rr", "size_r", "soft_score", "horizon", "valid", "sessions_waited",
+                "fired_at", "fired_price", "fire_source", "fill_price", "fill_kind", "fill_date", "t1_hit", "t2_hit", "sessions_held", "exit_price", "exit_reason", "exit_date", "realized_r", "reason", "detail")
+        cur.execute(f"select {', '.join(cols)} from surge_setup_v2_state where setup = any(%s) and (state in ('ARMED', 'FIRED') or as_of >= current_date - %s) order by setup_date desc, symbol",
+                    (vis, days * 2))
+        for r in cur.fetchall():
+            d = {k: (str(v) if k in ("setup_date", "as_of", "fill_date", "exit_date", "fired_at") and v is not None else v) for k, v in zip(cols, r)}
+            key = {"ARMED": "setup_v2_armed", "FIRED": "setup_v2_fired", "CLOSED": "setup_v2_closed", "INVALIDATED": "setup_v2_skipped"}.get(d["state"])
+            if key:
+                out[key].append(d)
+        cur.execute("select max(as_of) from surge_setup_v2_signals")
+        last = cur.fetchone()[0]
+        out["setup_v2_as_of"] = None if last is None else str(last)
+        if last is not None:
+            cur.execute("select symbol, setup, stage, reasons, waiting, entry, stop, t1, rr, detail from surge_setup_v2_signals where as_of = %s and setup = any(%s) and stage in ('FORMING', 'REJECTED') "
+                        "order by setup, symbol", (last, vis))
+            for s, st, stg, rs, w, e, sp, t1, rr, det in cur.fetchall():
+                row = {"symbol": s, "setup": st, "stage": stg, "reasons": rs, "waiting": w, "entry": e, "stop": sp, "t1": t1, "rr": rr}
+                out["setup_v2_forming" if stg == "FORMING" else "setup_v2_rejected"].append(row)
+    return out

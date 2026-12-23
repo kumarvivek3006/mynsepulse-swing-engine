@@ -835,6 +835,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("sue_desk not scheduled (live scheduler unaffected)")
 
+    try:                                              # 23 Dec 2026 (R-152): setup v2 forward monitoring (surge_setup_v2/); SURGE_SETUP_V2_ENGINE=off by default: nothing is scheduled
+        from surge_setup_v2 import report_integration as SV2
+        SV2.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("surge_setup_v2 not scheduled (live scheduler unaffected)")
+
     try:                                              # 17 Dec 2026 (R-97): survivor-free price history from the NSE bhavcopy archive (whole months, arrays per security); nothing in the live report reads it; BHAV_ARCHIVE=off disables
         import bhav_archive
         bhav_archive.schedule(_scheduler, _guarded, IST)
