@@ -1,0 +1,113 @@
+TWO DECISIONS — Railway fix + 7-setup next step.
+
+============================================================
+DECISION 1 — RAILWAY RE-LINK (do now, before 09:00 IST)
+============================================================
+You try connect-source first. If it does not work within 5 minutes, I will do browser steps.
+
+1. Try Railway connect-source action to re-link the scanner service to kumarvivek3006/mynsepulse-swing-engine on branch main. Report exact error if it fails.
+2. If connect-source succeeds: wait for deploy of ca8e5ed, confirm new deploy hash + golden hash fa3684fb...ab703 unchanged, then make the one approved variables call (all switches per plan). Report deploy hash, switch state confirmation, golden hash.
+3. If connect-source fails or no deploy starts within 5 minutes: tell me — I will do GitHub Settings → Applications → Railway → Configure → add repo, then Railway → scanner → Settings → Source → connect repo → branch main. I will tell you when done.
+4. Timeline: fix before 09:00 IST. After that, variables after 15:45.
+5. You correctly held back the variables call — that was right. Do not set variables until new deploy is live and verified.
+
+============================================================
+DECISION 2 — 7-SETUP RESULT (R-142) — DIAGNOSTIC + SUE IN PARALLEL
+============================================================
+Accept the 28-trade result as honest — underpowered, not failed. You did not loosen gates. Good discipline. The look-ahead bug you caught with the new test is a good example of the no-repainting rule doing its job.
+
+Reject option A (forward shadow only): 3-4 trades/year → years to verdict.
+Reject option C (stop setup track, SUE only): 4 of 7 setups are genuinely new; 2 more re-tested with full detail; not tested with adequate sample. SUE runs in parallel, not instead.
+Accept option B extended — pre-registered diagnostic with gate relaxation.
+
+============================================================
+DIAGNOSTIC DESIGN — pre-register as diagnostic only
+============================================================
+Pre-register all 5 variants before running. Diagnostic never flips live. Never a "pass" — informs next decision.
+
+Variant 1 (V1) — SETUP MECHANICS ONLY:
+- Setup detection + critical trigger confirmation only
+- NO outer gates (regime, sector, structure, MTF)
+- NO RSI gate, NO candle pattern check, NO Fib confluence
+- NO R:R gate
+- This tests: does the setup pattern itself have edge when nothing is filtered?
+- Report: n detected, n filled, E[R], CI vs matched random + same-trend + same-sector + same-setup-not-picked, both halves, per-setup breakdown
+
+Variant 2 (V2) — V1 + OUTER GATES:
+- Add regime + sector + structure + MTF gates (still no RSI/candle/Fib/R:R)
+- Report: does each outer gate add value (E[R] change) or reduce sample (n change)?
+
+Variant 3 (V3) — V2 + RSI + CANDLE + FIB:
+- Add RSI 50-75, candle pattern, Fib confluence
+- Report: do these confirmations add value or just reduce sample?
+
+Variant 4 (V4) — V3 + R:R >= 1.5:
+- Full sequence (approximately R-142 baseline with slight relaxation)
+- Report: E[R], n, CI vs controls
+
+Variant 5 (V5) — PER-CRITICAL-CONFIRMATION ABLATION:
+- From V3, remove ONE critical confirmation at a time (regime gate, sector gate, structure gate, MTF gate, RSI gate, candle check, Fib check, each setup-specific critical gate)
+- Report per gate: what does removing it do to n and E[R]?
+- Which gates are load-bearing (removing hurts), which are noise (removing has no effect on E[R], only adds sample)?
+
+FUNNEL DIAGNOSTIC (per setup per phase):
+- How many stock-days reach each phase (Phase 1 → Phase 13)
+- Where does the sample die for each of the 7 setups?
+- Which setups never fire even at V1? (breakout-pullback, Wyckoff — do they fire when gates relaxed?)
+- Report per setup: pass-through rate at each gate
+
+============================================================
+TESTING PROTOCOL
+============================================================
+- Pre-register all 5 variants + funnel diagnostic + controls before running
+- Same 8-year survivor-free data (512-stock OHLC — you noted bhavcopy lacks highs/lows before Oct 2026; that is correct, use the OHLC file for these tests, note limitation)
+- Controls per variant: matched random + same-trend + same-sector + same-setup-not-picked
+- Both halves positive, year stability >= 5/7
+- FDR correction across all diagnostic cells (BH q=0.10) — you will have more cells now, so FDR is critical
+- Report: which variant shows edge (if any), which setup × gate combination has the strongest signal
+
+============================================================
+INTERPRETATION MATRIX — what each result means
+============================================================
+- V1 (setup only) shows edge → setup mechanics work; gates kill sample without killing edge. Next: find minimal gate set that preserves edge.
+- V1 fails, V3 passes → setup needs confirmations to work. Confirmations are load-bearing — keep.
+- V1 fails, V3 fails, V4 passes → full sequence validated; build more setups with same gates.
+- V1 fails AND V3 fails AND V4 fails → the 7 setups are truly tested and produce no cost-surviving edge. Honest verdict: price-action setups on NSE large caps do not work even with relaxed gates.
+- V1 shows edge but V2 fails → outer gates kill alpha; gate rules are wrong for these setups.
+
+The critical question: does the setup mechanics alone have edge? If yes → gates need tuning. If no → the setups are dead.
+
+============================================================
+IN PARALLEL — SUE DESK (do not delay)
+============================================================
+Build the SUE long-only earnings-surprise desk in shadow, pre-registered:
+- Universe: liquid NSE 500 with XBRL filings
+- Signal: SUE top decile (seasonal random walk)
+- Entry: next session open after filing date
+- Hold: 60 sessions primary (120 variant)
+- Sizing: equal weight 1R; max 20 concurrent; max 4 per sector
+- Exit: time-based at 60 sessions OR stop (pre-register −1.5 ATR or −8%)
+- Controls: matched random, same-sector, REACTION PROXY on corrected prices, momentum-matched
+- Validation bar R-133
+- Close the reaction-proxy comparison on corrected prices — critical question: does SUE add incremental edge over earnings-day reaction?
+- Forward shadow from first filing cycle
+- This is the validated lead — do not delay for the diagnostic
+
+============================================================
+HANDOVER
+============================================================
+- R-142 to R-147: recorded (28 trades, underpowered, no loosening of gates, look-ahead bug fixed)
+- R-148: diagnostic design pre-registered (5 variants + funnel + interpretation matrix)
+- R-149: SUE desk pre-registered (shadow build)
+- Note: the 2 setups that never fired (breakout-pullback, Wyckoff) — diagnostic should test whether they fire with gates relaxed
+
+============================================================
+REPORT BACK
+============================================================
+1. Railway fix status (connect-source result or escalates to me)
+2. Deploy of ca8e5ed confirmed + golden hash + variables call done
+3. Switch states confirmed after variables call
+4. Diagnostic pre-registration commit
+5. Diagnostic results per variant (V1-V5) + funnel diagnostic
+6. SUE desk pre-registration commit + shadow build status
+7. Which setup × gate combination shows edge (if any)
