@@ -43,16 +43,16 @@ check("exit session not there yet -> None", S.exit_with_stop(o[:50], c[:50], 5, 
 
 print("4. portfolio caps")
 d1 = date(2025, 7, 1)
-rows = [{"entry_date": d1, "sue": float(i), "sector": f"s{i % 10}", "exit_s8": None, "skip_reason": None} for i in range(21)]
+rows = [{"entry_date": d1, "sue": float(i), "sector": f"s{i % 10}", "exit_date60": None, "skip_reason": None} for i in range(21)]
 S.portfolio(rows)
 check("21 the same day: 20 taken, lowest SUE skipped", sum(r["taken"] for r in rows) == 20 and rows[0]["skip_reason"] == "max_open_20")
-rows = [{"entry_date": d1, "sue": float(i), "sector": "bank", "exit_s8": None, "skip_reason": None} for i in range(5)]
+rows = [{"entry_date": d1, "sue": float(i), "sector": "bank", "exit_date60": None, "skip_reason": None} for i in range(5)]
 S.portfolio(rows)
 check("5 in one sector: 4 taken", sum(r["taken"] for r in rows) == 4 and rows[0]["skip_reason"] == "max_sector_4")
-rows = [{"entry_date": d1, "sue": 1.0, "sector": "bank", "exit_s8": d1 + timedelta(days=3), "skip_reason": None} for _ in range(4)] + [{"entry_date": d1 + timedelta(days=5), "sue": 1.0, "sector": "bank", "exit_s8": None, "skip_reason": None}]
+rows = [{"entry_date": d1, "sue": 1.0, "sector": "bank", "exit_date60": d1 + timedelta(days=3), "skip_reason": None} for _ in range(4)] + [{"entry_date": d1 + timedelta(days=5), "sue": 1.0, "sector": "bank", "exit_date60": None, "skip_reason": None}]
 S.portfolio(rows)
 check("a closed position frees its slot", rows[-1]["taken"] is True)
-rows = [{"entry_date": d1, "sue": 1.0, "sector": "x", "exit_s8": None, "skip_reason": "illiquid"}]
+rows = [{"entry_date": d1, "sue": 1.0, "sector": "x", "exit_date60": None, "skip_reason": "illiquid"}]
 S.portfolio(rows)
 check("an illiquid row does not compete", rows[0].get("taken") is None)
 
@@ -84,7 +84,7 @@ conn.commit()
 with conn.cursor() as cur: cur.execute("set search_path to suedesk")
 out = S.run(conn, today=days[-1])
 with conn.cursor() as cur:
-    cur.execute("select symbol, decile, mode, taken, skip_reason, ret60, ret60_s8, entry_date from sue_desk_shadow order by symbol")
+    cur.execute("select symbol, decile, mode, taken, skip_reason, ret60, ret60_s8, entry_date, exit_date60, mfe60, mae60, mae_path, r60, exit_reason_s8 from sue_desk_shadow order by symbol")
     rs = cur.fetchall()
 names = {r[0] for r in rs}
 check("only D10 filings stored (even-numbered symbols and THIN)", names == {s for k, s in enumerate(syms) if k % 2 == 0 or s == "THIN"}, str(sorted(names)))
@@ -93,6 +93,10 @@ check("THIN is illiquid and not taken", any(r[0] == "THIN" and r[4] == "illiquid
 check("entry = first session after the filing date", all(r[7] == days[201] for r in rs))
 check("bank sector capped at 4 (S00, S02, S04 = 3 here: all taken)", sum(1 for r in rs if r[0] in ("S00", "S02", "S04") and r[3]) == 3)
 check("marks present (60-session no-stop and -8% stop)", all(r[5] is not None and r[6] is not None for r in rs if r[0] != "THIN"))
+import json as _j
+check("primary is the 60-session time exit with no stop (exit = entry + 60 sessions)", all(r[8] == days[261] for r in rs if r[0] != "THIN"), str([r[8] for r in rs][:2]))
+check("MFE >= 0 >= MAE, 12-point MAE path, R on the 8 % unit", all(r[9] >= 0 >= r[10] and len(_j.loads(r[11])) == 12 and abs(r[12] - r[5] / 0.08) < 1e-4 for r in rs if r[0] != "THIN"))
+check("stop variant carries its exit reason", all(r[13] in ("stop", "time") for r in rs if r[0] != "THIN"))
 check("summary counts", out["written"] == len(rs) and out["first_run"] is True, str(out))
 with conn.cursor() as cur:
     cur.execute("update sue_desk_shadow set ret60 = 0.123 where symbol = 'S00'")

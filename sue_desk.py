@@ -8,9 +8,10 @@ Declared rule (fixed before the build):
   decile = point-in-time against the 'ok' SUEs filed in the 120 calendar days before the filing date (same day excluded), >= 400 references, else unscored; D10 = signal.
   entry = open of the first session strictly after the filing date.
   universe = swing.symbols, 20-session median traded value >= Rs 10 crore and previous close >= Rs 10 on the session before entry (variant floor Rs 1 crore recorded as liq_cr).
-  hold 60 sessions primary (120 variant), exit at the open of session entry + H.
-  stop primary -8 % on closes, exit next open; variants -1.5 x ATR(14) and no stop.
-  portfolio: <= 20 open, <= 4 per sector, by entry date then SUE high first; skipped rows keep their marks.
+  PRIMARY (owner amendment of 23 Dec 2026 12:4x IST, R-149a): hold 60 sessions, exit at the open of session entry + 60, NO STOP.
+  variants (recorded beside it): -8 % close stop (exit next open), -1.5 x ATR(14) close stop, 120-session hold (no stop).
+  per trade: entry / exit price, return, R multiple on a notional 8 % unit (no stop means no natural R), MFE / MAE over the 60 sessions (close basis), MAE path every 5 sessions, exit reasons.
+  portfolio: <= 20 open, <= 4 per sector, by entry date then SUE high first; a position occupies its slot until its 60-session time exit; skipped rows keep their marks.
   backfill: the first run writes rows for filings from 2025-05-01 (out of sample vs R-115 / R-137), mode 'backfill'; later rows: 'forward' when detected before the entry session, else 'late'.
 Table swing.sue_desk_shadow (self-creating, RLS on). Logs SUE|DESK|ROW and SUE|DESK|SUMMARY. Runs 20 minutes after start and Mon-Fri 20:15 IST.
 """
@@ -37,7 +38,8 @@ COST = 0.005
 DDL = ["""create table if not exists sue_desk_shadow (
             symbol text not null, quarter_end date not null, filing_date date not null, sue real not null, pct real not null, decile int not null, refs int not null,
             entry_date date, entry_open real, prev_close real, liq_cr real, atr14 real, sector text, mode text not null, taken boolean, skip_reason text,
-            ret60 real, ret120 real, ret60_s8 real, hit_s8 boolean, exit_s8 date, ret60_atr real, hit_atr boolean, ew60 real, ew120 real,
+            exit_date60 date, exit_open60 real, ret60 real, r60 real, mfe60 real, mae60 real, mae_path text, ret120 real,
+            ret60_s8 real, hit_s8 boolean, exit_s8 date, exit_reason_s8 text, ret60_atr real, hit_atr boolean, exit_reason_atr text, ew60 real, ew120 real,
             detected_on date not null, updated_at timestamptz not null default now(), primary key (symbol, quarter_end))""",
        "alter table sue_desk_shadow enable row level security"]
 
@@ -93,11 +95,11 @@ def exit_with_stop(o, c, e, H, stop):
 
 
 def portfolio(rows: list[dict]) -> None:
-    """Sets taken / skip_reason in place. rows need entry_date, sue, sector, exit_s8 (None = still open). Only universe rows (skip_reason None) compete."""
+    """Sets taken / skip_reason in place. rows need entry_date, sue, sector, exit_date60 (the primary time exit; None = still open). Only universe rows (skip_reason None) compete."""
     open_: list[dict] = []
     for r in sorted([r for r in rows if r.get("skip_reason") is None and r.get("entry_date") is not None], key=lambda r: (r["entry_date"], -r["sue"])):
         d = r["entry_date"]
-        open_ = [x for x in open_ if x["exit_s8"] is None or x["exit_s8"] > d]
+        open_ = [x for x in open_ if x["exit_date60"] is None or x["exit_date60"] > d]
         if len(open_) >= MAX_OPEN:
             r["taken"], r["skip_reason"] = False, "max_open_20"
         elif sum(1 for x in open_ if x["sector"] == r["sector"]) >= MAX_SECTOR:
@@ -116,7 +118,7 @@ def build_row(sym, qe, fd, sue, pct, dec, refs, px, sector, today, cum, backfill
     dts, o, h, l, c, v = px
     e = bisect.bisect_right(dts, fd)
     r = {"symbol": sym, "quarter_end": qe, "filing_date": fd, "sue": float(sue), "pct": pct, "decile": dec, "refs": refs, "sector": sector, "taken": None, "skip_reason": None,
-         "entry_date": None, "entry_open": None, "prev_close": None, "liq_cr": None, "atr14": None, "exit_s8": None}
+         "entry_date": None, "entry_open": None, "prev_close": None, "liq_cr": None, "atr14": None, "exit_s8": None, "exit_date60": None}
     if e < 21:
         r["skip_reason"] = "no_history"; return r
     r["prev_close"] = float(c[e - 1])
@@ -137,13 +139,20 @@ def build_row(sym, qe, fd, sue, pct, dec, refs, px, sector, today, cum, backfill
             ew = _ew_between(cum, dts[e - 1], dts[x[2]] if x[2] < len(dts) else None)
             if ew is not None:
                 r[f"ew{H}"] = ew
+    x = exit_with_stop(o, c, e, 60, None)
+    if x:
+        r["exit_date60"], r["exit_open60"] = dts[x[2]], float(o[x[2]])
+        r["r60"] = r["ret60"] / STOP_PCT
+        path = [c[k] / o[e] - 1.0 for k in range(e, e + 60)]
+        r["mfe60"], r["mae60"] = float(max(path)), float(min(path))
+        r["mae_path"] = json.dumps([round(float(min(path[:k])), 4) for k in range(5, 61, 5)])
     x = exit_with_stop(o, c, e, 60, o[e] * (1 - STOP_PCT))
     if x:
-        r["ret60_s8"], r["hit_s8"], r["exit_s8"] = x[0] - COST, x[1], dts[x[2]]
+        r["ret60_s8"], r["hit_s8"], r["exit_s8"], r["exit_reason_s8"] = x[0] - COST, x[1], dts[x[2]], "stop" if x[1] else "time"
     if r["atr14"]:
         x = exit_with_stop(o, c, e, 60, o[e] - STOP_ATR * r["atr14"])
         if x:
-            r["ret60_atr"], r["hit_atr"] = x[0] - COST, x[1]
+            r["ret60_atr"], r["hit_atr"], r["exit_reason_atr"] = x[0] - COST, x[1], "stop" if x[1] else "time"
     return r
 
 
@@ -193,13 +202,14 @@ def run(conn, today: date | None = None) -> dict:
         if s in px:
             r = build_row(s, q, fd, v, pct, d_, refs, px[s], sectors.get(s), today, cum, md == "backfill"); r["mode"] = md; r["_update"] = True; rows.append(r)
     with conn.cursor() as cur:                                                                     # the portfolio is recomputed over every stored row plus the new ones (decisions use only exits known by each entry date)
-        cur.execute("select symbol, quarter_end, entry_date, sue, sector, exit_s8, skip_reason from sue_desk_shadow")
-        stored = {(a, b): {"symbol": a, "quarter_end": b, "entry_date": c, "sue": d, "sector": e, "exit_s8": f, "skip_reason": None if g in ("max_open_20", "max_sector_4") else g} for a, b, c, d, e, f, g in cur.fetchall()}
+        cur.execute("select symbol, quarter_end, entry_date, sue, sector, exit_date60, skip_reason from sue_desk_shadow")
+        stored = {(a, b): {"symbol": a, "quarter_end": b, "entry_date": c, "sue": d, "sector": e, "exit_date60": f, "skip_reason": None if g in ("max_open_20", "max_sector_4") else g} for a, b, c, d, e, f, g in cur.fetchall()}
     for r in rows:
         stored[(r["symbol"], r["quarter_end"])] = r
     allr = list(stored.values()); portfolio(allr)
     cols = ("filing_date", "sue", "pct", "decile", "refs", "entry_date", "entry_open", "prev_close", "liq_cr", "atr14", "sector", "mode", "taken", "skip_reason",
-            "ret60", "ret120", "ret60_s8", "hit_s8", "exit_s8", "ret60_atr", "hit_atr", "ew60", "ew120")
+            "exit_date60", "exit_open60", "ret60", "r60", "mfe60", "mae60", "mae_path", "ret120",
+            "ret60_s8", "hit_s8", "exit_s8", "exit_reason_s8", "ret60_atr", "hit_atr", "exit_reason_atr", "ew60", "ew120")
     with conn.cursor() as cur:
         for r in allr:
             vals = [r.get(k) for k in cols]
@@ -215,10 +225,10 @@ def run(conn, today: date | None = None) -> dict:
                 log.info("SUE|DESK|ROW %s", json.dumps({k: r.get(k) for k in ("symbol", "filing_date", "sue", "decile", "entry_date", "mode", "taken", "skip_reason")}, default=str))
     conn.commit()
     with conn.cursor() as cur:
-        cur.execute("""select count(*), count(*) filter (where taken), count(ret60) filter (where taken), avg(ret60_s8) filter (where taken), avg(ret60 - ew60) filter (where taken),
+        cur.execute("""select count(*), count(*) filter (where taken), count(ret60) filter (where taken), avg(ret60) filter (where taken), avg(ret60 - ew60) filter (where taken),
                               count(*) filter (where mode = 'backfill'), count(*) filter (where mode = 'forward') from sue_desk_shadow""")
         n, nt, n60, m8, x60, nb, nf = cur.fetchone()
-    out.update({"rows": n, "taken": nt, "taken_with_60": n60, "mean_ret60_s8": None if m8 is None else round(float(m8), 4), "mean_excess60_vs_ew": None if x60 is None else round(float(x60), 4),
+    out.update({"rows": n, "taken": nt, "taken_with_60": n60, "mean_ret60_nostop": None if m8 is None else round(float(m8), 4), "mean_excess60_vs_ew": None if x60 is None else round(float(x60), 4),
                 "backfill_rows": nb, "forward_rows": nf})
     log.info("SUE|DESK|SUMMARY %s", json.dumps(out, default=str))
     return out
