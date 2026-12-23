@@ -3,7 +3,7 @@ SETUP V2 — the 15 wiring guardrails (owner's file of 23 Dec 2026, Section B) p
     python -m surge_setup_v2.tests.test_setup_v2          (Postgres part: env SETUPV2_TEST_DSN, default host=/tmp/pg port=5544 dbname=suetest user=postgres; skipped if unreachable)
 """
 from __future__ import annotations
-import ast, math, os, subprocess, sys
+import ast, json, math, os, subprocess, sys
 from datetime import date, datetime, timedelta, timezone
 import numpy as np
 
@@ -392,7 +392,7 @@ if conn is not None:
 
     ctx = Ctx(rows)
     with conn.cursor() as cur: cur.execute("set search_path to sv2")
-    out = WF.daily_scan(conn, ctx, {"BOS_RETEST": "live_ui"})
+    out = WF.daily_scan(conn, ctx, {"BOS_RETEST": "live_ui"}, today=bfull.date[-1].astype(object))
     with conn.cursor() as cur:
         cur.execute("select setup, stage, reasons from surge_setup_v2_signals"); sig = cur.fetchall()
         cur.execute("select state, entry, setup from surge_setup_v2_state"); st = cur.fetchall()
@@ -413,7 +413,7 @@ if conn is not None:
     q_low = lambda keys: {"NSE_EQ:TB": {"instrument_token": "NSE_EQ|TB", "last_price": entry - 0.5, "ohlc": {"open": entry - 1}, "symbol": "TB"}}
     p1 = WF.poll(conn, q_low, now, ["BOS_RETEST"])
     check("e2e", "trigger poll reads the ARMED row; LTP under entry -> no fire", p1["armed"] == 1 and p1["fired"] == [])
-    q_hi = lambda keys: {"NSE_EQ:TB": {"instrument_token": "NSE_EQ|TB", "last_price": entry + 0.3, "ohlc": {"open": entry - 1}, "symbol": "TB"}}
+    q_hi = lambda keys: {"NSE_EQ:TB": {"instrument_token": "NSE_EQ|TB", "last_price": entry + 0.3, "ohlc": {"open": entry - 1}}}             # no "symbol" field: matched by token
     p2 = WF.poll(conn, q_hi, now + timedelta(minutes=15), ["BOS_RETEST"])
     with conn.cursor() as cur:
         cur.execute("select state, fire_source, fill_price, fill_date from surge_setup_v2_state"); r = cur.fetchone()
@@ -421,7 +421,7 @@ if conn is not None:
     check("e2e", "the poll refuses outside 09:15-15:30", not WF.in_window(datetime(nxt.year, nxt.month, nxt.day, 9, 0, tzinfo=WF.IST)) and not WF.in_window(datetime(nxt.year, nxt.month, nxt.day, 15, 45, tzinfo=WF.IST)))
     rows2 = rows + [(entry - 1, entry + 1, entry - 1.5, entry + 0.5, 3e6), (entry + 0.5, entry + 1.0, entry - 0.2, entry + 0.8, 3e6)]
     ctx2 = Ctx(rows2)
-    WF.daily_scan(conn, ctx2, {"BOS_RETEST": "live_ui"})
+    WF.daily_scan(conn, ctx2, {"BOS_RETEST": "live_ui"}, today=ctx2.b.date[-1].astype(object))
     with conn.cursor() as cur:
         cur.execute("select state, sessions_held, exit_reason from surge_setup_v2_state where setup_date = %s", (bfull.date[-1].astype(object),)); r = cur.fetchone()
     check("e2e", "EOD advance of the FIRED row: one session held after the fill bar, still open", r[0] == "FIRED" and r[1] == 1, str(r))
@@ -434,6 +434,53 @@ if conn is not None:
     check("e2e", "shadow -> computed and logged but not shown on the page", RI.read_payload(conn)["setup_v2_fired"] == [])
     for k in ("SURGE_SETUP_V2_ENGINE", "SURGE_SETUP_V2_UI"):
         os.environ.pop(k, None)
+    # stale bar after the close: no new ARMED row, a visible reason instead
+    with conn.cursor() as cur:
+        cur.execute("delete from surge_setup_v2_state"); cur.execute("delete from surge_setup_v2_signals")
+    conn.commit()
+    nxtd = bfull.date[-1].astype(object) + timedelta(days=1)
+    while nxtd.weekday() >= 5:
+        nxtd += timedelta(days=1)
+    o3 = WF.daily_scan(conn, Ctx(rows), {"BOS_RETEST": "live_ui"}, today=nxtd)
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from surge_setup_v2_state"); n_state = cur.fetchone()[0]
+        cur.execute("select reasons from surge_setup_v2_signals"); rs_ = cur.fetchall()
+    check("e2e", "a stale bar (today's not loaded after the close) arms nothing and says why", o3["stale"] and n_state == 0 and (o3["new_armed"] == 0), str((o3["stale"], n_state, rs_)))
+    # Upstox fundamentals: collector with a fake API, stored bodies read back by the scan
+    from surge_setup_v2 import upstox_fundamentals as UF, fundamentals_parse as FPP
+    import logging as _lg, io as _io
+    buf = _io.StringIO(); hnd = _lg.StreamHandler(buf); _lg.getLogger().addHandler(hnd); _lg.getLogger().setLevel(_lg.INFO)
+    os.environ["UPSTOX_ANALYTICS_TOKEN"] = "SECRET-TOKEN-123456"
+
+    class R_:
+        def __init__(self, code, body): self.status_code, self.text = code, json.dumps(body)
+    bodies_ = {"key-ratios": [{"name": "P/E", "company_value": "20", "sector_value": "18"}, {"name": "ROE", "company_value": "18.5", "sector_value": "14"}, {"name": "Debt to Equity", "company_value": "0.4", "sector_value": "0.6"}],
+               "cash-flow": {"cash_flow": [{"category": "operating", "history": [{"value": 120, "period": "Mar 2026"}, {"value": 100, "period": "Mar 2025"}]}]},
+               "income-statement": {"income_statement": [{"category": "net_profit", "history": [{"value": 10, "period": "Sep 2026"}, {"value": 12, "period": "Jun 2026"}, {"value": 11, "period": "Mar 2026"}]}]},
+               "share-holdings": [{"category": "promoters", "history": [{"value": 50.0, "period": "Sep 2026"}, {"value": 53.5, "period": "Mar 2026"}, {"value": 52.0, "period": "Jun 2026"}]}],
+               "corporate-actions": [{"name": "Dividend", "expiry_date": "2026-12-01", "event_details": []}]}
+    calls = []
+    def fake_get(url, headers):
+        calls.append((url, headers))
+        ep = url.split("/")[-1].split("?")[0]
+        return R_(200, {"status": "success", "data": bodies_[ep]})
+    out_f = UF.collect(conn, get=fake_get, sleep=lambda x: None, pairs=[("TB", "INE000TB0001")])
+    check("fundamentals", "collector: five endpoints per symbol, all 200, stored", out_f["calls"] == 5 and out_f["ok"] == 5)
+    check("fundamentals", "the token is sent as the Bearer and never logged", all(h["Authorization"] == "Bearer SECRET-TOKEN-123456" for _, h in calls) and "SECRET-TOKEN" not in buf.getvalue())
+    out_f2 = UF.collect(conn, get=fake_get, sleep=lambda x: None, pairs=[("TB", "INE000TB0001")])
+    check("fundamentals", "fresh bodies are not fetched again within 6 days", out_f2["calls"] == 0)
+    sm = FPP.summarise(UF.load(conn)["TB"], date(2026, 12, 23))
+    check("fundamentals", "parsed: ROE 18.5 (sector 14), D/E 0.4, CFO positive 2 periods, net profit 11 -> 12 -> 10 (no 2-quarter decline), promoter 53.5 -> 50 (cut > 2)",
+          sm["roe"] == 18.5 and sm["roe_sector"] == 14 and sm["de"] == 0.4 and sm["cfo_pos2"] is True and sm["earnings_decline_2q"] is False and sm["promoter_cut_over_2"] is True
+          and sm["corporate_action_30d"] is False, str(sm))
+    fq, fl = WF.fundamentals_info(Ctx(rows), "TB", date(2026, 12, 23), {}, sm)
+    check("fundamentals", "Upstox inputs give the Wyckoff quality gate a value (True here) and confirm the promoter-cut flag", fq is True and fl["promoter_cut_over_2"] is True and "pledge_over_10" not in fl, str((fq, fl)))
+    fq2, _ = WF.fundamentals_info(Ctx(rows), "TB", date(2026, 12, 23), {}, {**sm, "de": 2.0})
+    check("fundamentals", "D/E 2.0 -> quality False (the Wyckoff gate then rejects)", fq2 is False)
+    fq3, fl3 = WF.fundamentals_info(Ctx(rows), "TB", date(2026, 12, 23), {}, {})
+    check("fundamentals", "no data anywhere -> quality None (fundamentals_no_data), no flag confirmed", fq3 is None and not any(v is True for v in fl3.values()))
+    os.environ.pop("UPSTOX_ANALYTICS_TOKEN", None); _lg.getLogger().removeHandler(hnd)
+    check("fundamentals", "no token -> the collector skips loudly, nothing fetched", UF.collect(conn, get=fake_get, sleep=lambda x: None, pairs=[("TB", "X")]).get("skipped") == "no token")
     with conn.cursor() as cur:
         cur.execute("drop schema sv2 cascade")
     conn.commit(); conn.close()

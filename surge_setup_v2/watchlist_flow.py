@@ -88,33 +88,39 @@ def universe(ctx, i: int) -> list[str]:
     return [s for tv, s in rows[:UNIVERSE_N] if tv >= LIQ_CR]
 
 
-def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict) -> tuple[bool | None, dict]:
-    """(quality for the Wyckoff gate / promoter, red flags). ROE is not stored: ROCE stands in for it (stated in the architecture doc)."""
-    fq, flags = None, {}
+def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict | None = None) -> tuple[bool | None, dict]:
+    """(quality for the Wyckoff gate / promoter, red flags). Sources, first non-missing wins: swing.fundamentals_quarterly / swing.shareholding, then the Upstox
+    Analytics bodies (`up` = fundamentals_parse.summarise of this symbol). Quality = ROE > 12 and D/E < 1.5 and operating cash flow positive in the last two
+    periods and, when the pledge is known, no pledge. A missing input leaves quality None (the Wyckoff gate then rejects with fundamentals_no_data)."""
+    up = up or {}
+    flags = {}
     F = ctx.fund.get(s); S = ctx.share.get(s)
     rows = F.last_n(d, 3) if F else []
     sh = S.last_n(d, 3) if S else []
-    if rows:
-        last = rows[-1]
-        roce, de = last.get("roce_pct"), last.get("debt_equity")
-        cfo = [r.get("operating_cashflow") for r in rows[-2:]]
-        pledge = sh[-1].get("promoter_pledge_pct") if sh else None
-        if roce is not None and de is not None and all(x is not None for x in cfo) and pledge is not None:
-            fq = bool(roce > 12 and de < 1.5 and all(x > 0 for x in cfo) and pledge <= 0.0)
-        eps = [r.get("eps") for r in rows]
-        if len(eps) == 3 and all(x is not None for x in eps) and de is not None:
-            flags["earnings_decline_and_leverage"] = bool(eps[2] < eps[1] < eps[0] and de > 1.5)
-        med = sector_median_roce.get(ctx.panels.sector_of.get(s))
-        if roce is not None and de is not None and med is not None:
-            flags["weak_roce_leverage"] = bool(roce < 10 and de > 1.5 and med > 12)
-    if sh:
-        p = sh[-1].get("promoter_pledge_pct")
-        if p is not None:
-            flags["pledge_over_10"] = bool(p > 10)
-        if len(sh) >= 3 and sh[-1].get("promoter_pct") is not None and sh[-3].get("promoter_pct") is not None:
-            flags["promoter_cut_over_2"] = bool(sh[-3]["promoter_pct"] - sh[-1]["promoter_pct"] > 2.0)
-    flags["corporate_action_30d"] = None                                                # no data source yet: never confirmed
-    flags["asm_gsm"] = None
+    last = rows[-1] if rows else {}
+    roe = last.get("roce_pct") if last.get("roce_pct") is not None else up.get("roe")
+    de = last.get("debt_equity") if last.get("debt_equity") is not None else up.get("de")
+    cfo_db = [r.get("operating_cashflow") for r in rows[-2:]]
+    cfo = (all(x > 0 for x in cfo_db) if len(cfo_db) == 2 and all(x is not None for x in cfo_db) else up.get("cfo_pos2"))
+    pledge = sh[-1].get("promoter_pledge_pct") if sh else None
+    fq = None
+    if roe is not None and de is not None and cfo is not None:
+        fq = bool(roe > 12 and de < 1.5 and cfo and (pledge is None or pledge <= 0.0))
+    eps = [r.get("eps") for r in rows]
+    dec = (eps[2] < eps[1] < eps[0]) if (len(eps) == 3 and all(x is not None for x in eps)) else up.get("earnings_decline_2q")
+    if dec is not None and de is not None:
+        flags["earnings_decline_and_leverage"] = bool(dec and de > 1.5)
+    med = up.get("roe_sector") if up.get("roe_sector") is not None else sector_median_roce.get(ctx.panels.sector_of.get(s))
+    if roe is not None and de is not None and med is not None:
+        flags["weak_roce_leverage"] = bool(roe < 10 and de > 1.5 and med > 12)
+    if pledge is not None:
+        flags["pledge_over_10"] = bool(pledge > 10)
+    if len(sh) >= 3 and sh[-1].get("promoter_pct") is not None and sh[-3].get("promoter_pct") is not None:
+        flags["promoter_cut_over_2"] = bool(sh[-3]["promoter_pct"] - sh[-1]["promoter_pct"] > 2.0)
+    elif up.get("promoter_cut_over_2") is not None:
+        flags["promoter_cut_over_2"] = up["promoter_cut_over_2"]
+    flags["corporate_action_30d"] = up.get("corporate_action_30d")
+    flags["asm_gsm"] = None                                                             # no data source: never confirmed
     return fq, flags
 
 
@@ -147,7 +153,12 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     i = len(P.cal) - 1
     d = P.cal[i].date()
     day = np.datetime64(d, "D")
-    out = {"as_of": str(d), "advanced": 0, "fired_eod": 0, "closed": 0, "expired": 0, "invalidated": 0, "new_armed": 0, "forming": 0, "rejected": 0, "universe": 0}
+    today = today or datetime.now(IST).date()
+    now_ist = datetime.now(IST)
+    stale = bool(today.weekday() < 5 and d < today and (today < now_ist.date() or now_ist.time() >= dtime(15, 30)))
+    if stale:                                                                           # the session after bar d is already over: a row armed on d could only have filled in a session nobody saw it for
+        log.warning("SURGE|SETUPV2|STALE the latest daily bar is %s on %s after the close: today's bar is not loaded yet; no new ARMED rows from this scan", d, today)
+    out = {"as_of": str(d), "stale": stale, "advanced": 0, "fired_eod": 0, "closed": 0, "expired": 0, "invalidated": 0, "new_armed": 0, "forming": 0, "rejected": 0, "universe": 0}
     # 1. advance open rows through the bars after their last update
     with conn.cursor() as cur:
         cur.execute("select symbol, setup, setup_date, state, as_of, entry, stop0, stop_now, t1, t2, inval, horizon, valid, sessions_waited, fill_price, fill_date, t1_hit, t2_hit, banked_r, high_since_t2, sessions_held "
@@ -195,13 +206,23 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     rg = regime_ok(ctx)
     comp = P.sector_comp
     srank = (comp.iloc[-1] / comp.iloc[-64] - 1.0).rank(pct=True) if len(comp) > 64 else None
+    from . import fundamentals_parse as FP, upstox_fundamentals as UF
+    try:
+        bodies = UF.load(conn)
+    except Exception:                                                                   # noqa: BLE001
+        conn.rollback(); bodies = {}
+        log.exception("SURGE|SETUPV2|FUND load failed: fundamentals gates read no data")
+    upf = {s: FP.summarise(bodies[s], d) for s in names if s in bodies}
     med = {}
     for s in names:
         F = ctx.fund.get(s)
         r = F.latest(d) if F else None
-        if r and r.get("roce_pct") is not None:
-            med.setdefault(P.sector_of.get(s), []).append(float(r["roce_pct"]))
+        v = r.get("roce_pct") if r and r.get("roce_pct") is not None else (upf.get(s) or {}).get("roe")
+        if v is not None:
+            med.setdefault(P.sector_of.get(s), []).append(float(v))
     med = {k: float(np.median(v)) for k, v in med.items() if v}
+    out["fundamentals"] = {"symbols_with_upstox": len(upf), "with_quality_inputs": sum(1 for u in upf.values() if u.get("roe") is not None and u.get("de") is not None and u.get("cfo_pos2") is not None),
+                           "ratio_names": sorted({n for u in upf.values() for n in u.get("ratio_names", [])})[:12]}
     ev = event_blocks(conn, names, d)
     ix = ctx.data.index_close if ctx.data is not None else None
     with conn.cursor() as cur:
@@ -216,7 +237,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
             Pv = Pivots(b)
             ic = ix.reindex([np.datetime64(x, "ns") for x in b.date]).ffill().to_numpy() if ix is not None else None
             sec = P.sector_of.get(s)
-            fq, flags = fundamentals_info(ctx, s, d, med)
+            fq, flags = fundamentals_info(ctx, s, d, med, upf.get(s))
             info = {"regime": rg, "stage": stage(b, t), "weekly_up": weekly_up(b, t, ic), "sector_strong": None if srank is None or sec not in srank.index else bool(srank[sec] >= 0.5),
                     "rs_pct": float(P.rs_pct[s].iloc[i]) if s in P.rs_pct.columns and fin(P.rs_pct[s].iloc[i]) else None,
                     "ma_slopes": bool(b.sma50_up[t] and b.sma200_up[t]), "chart_pattern": bool((fin(b.atr_contr20[t]) and b.atr_contr20[t] < 0.85) or np.any(b.bb_squeeze[max(0, t - 9):t + 1])),
@@ -224,6 +245,9 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
             for cand in scan_symbol(b, t, info, list(setups_mode), Pv):
                 st_ = cand["stage"]
                 key = (s, cand["setup"])
+                if st_ == "ARMED" and stale:
+                    cand = {**cand, "stage": "REJECTED", "reasons": ["stale_bar_session_already_over"]}
+                    st_ = "REJECTED"
                 if st_ == "ARMED":
                     la = last_arm.get(key)
                     if key in busy:
@@ -304,13 +328,19 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str]) -> dict:
     quotes = fetch_quotes([k for _, k in keyed])
     parsed, unmatched = SL.parse_quotes(keyed, quotes)
     ltp = {q["symbol"]: q["ltp"] for q in parsed}
-    opens = {}
-    for v in (quotes or {}).values():
+    by_tok, by_sym = {}, {}
+    for rk, v in (quotes or {}).items():                                               # matched the way surge_live.parse_quotes matches prices: by instrument token, else by symbol
         if isinstance(v, dict):
-            sym = str(v.get("symbol") or "").upper()
-            op = (v.get("ohlc") or {}).get("open")
-            if sym and op:
-                opens[sym] = float(op)
+            tok = v.get("instrument_token") or v.get("instrument_key")
+            if tok:
+                by_tok[tok] = v
+            by_sym[str(v.get("symbol") or str(rk).split(":")[-1]).upper()] = v
+    opens = {}
+    for sym, key in keyed:
+        q = by_tok.get(key) or by_sym.get(sym.upper()) or {}
+        op = (q.get("ohlc") or {}).get("open")
+        if op:
+            opens[sym.upper()] = float(op)
     out["quotes"], out["missing"] = len(ltp), unmatched
     if rows and not ltp:
         _beat(conn, "poll", {**out, "error": "no quotes"})

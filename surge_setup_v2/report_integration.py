@@ -65,6 +65,18 @@ def scan_job() -> dict:
         _scan_lock.release()
 
 
+def fund_job() -> dict:
+    if not enabled():
+        return {"skipped": "all setups off"}
+    from ingest import connect
+    from . import upstox_fundamentals as UF
+    conn = connect()
+    try:
+        return UF.collect(conn)
+    finally:
+        conn.close()
+
+
 def poll_job() -> dict:
     from . import watchlist_flow as WF
     live = [n for n, m in modes().items() if m == "live_ui"]
@@ -106,10 +118,14 @@ def schedule(scheduler, guarded, ist) -> None:
                       replace_existing=True, misfire_grace_time=900)
     scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour=19, minute=50, timezone=ist), args=["surge_setup_v2_scan", scan_job], id="surge_setup_v2_scan_daily",
                       replace_existing=True, misfire_grace_time=1800)
+    scheduler.add_job(guarded, DateTrigger(run_date=datetime.now(ist) + timedelta(minutes=3), timezone=ist), args=["surge_setup_v2_fund", fund_job], id="surge_setup_v2_fund_once",
+                      replace_existing=True, misfire_grace_time=900)
+    scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour=18, minute=45, timezone=ist), args=["surge_setup_v2_fund", fund_job], id="surge_setup_v2_fund_daily",
+                      replace_existing=True, misfire_grace_time=1800)
     if any(m == "live_ui" for m in modes().values()):
         scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour="9-15", minute="0,15,30,45", timezone=ist), args=["surge_setup_v2_poll", poll_job],
                           id="surge_setup_v2_poll", replace_existing=True, misfire_grace_time=300)
-    log.info("Scheduled surge_setup_v2 (modes %s, ui %s): scan once 10 minutes after start + Mon-Fri 19:50 IST; poll %s", modes(), ui_on(),
+    log.info("Scheduled surge_setup_v2 (modes %s, ui %s): Upstox fundamentals once 3 minutes after start + Mon-Fri 18:45 IST; scan once 10 minutes after start + Mon-Fri 19:50 IST; poll %s", modes(), ui_on(),
              "every 15 minutes 09:15-15:30 IST" if any(m == "live_ui" for m in modes().values()) else "off (no live_ui setup)")
 
 
@@ -120,6 +136,7 @@ def read_payload(conn, days: int = 5) -> dict:
     vis = [n for n, m in md.items() if m == "live_ui"] if ui_on() else []
     out = {"setup_v2_engine": master(), "setup_v2_ui": "on" if ui_on() else "off", "setup_v2_switches": md, "setup_v2_visible_setups": vis, "setup_v2_as_of": None,
            "setup_v2_armed": [], "setup_v2_fired": [], "setup_v2_closed": [], "setup_v2_forming": [], "setup_v2_rejected": [], "setup_v2_skipped": [], "setup_v2_heartbeat": {},
+           "setup_v2_activity": [], "setup_v2_daily": [],
            "setup_v2_note": "Forward monitoring test. Display only: the engine never places an order. Place any order yourself on your broker."}
     with conn.cursor() as cur:
         cur.execute("select to_regclass('surge_setup_v2_state')")
@@ -131,13 +148,20 @@ def read_payload(conn, days: int = 5) -> dict:
             return out
         cols = ("symbol", "setup", "setup_date", "state", "as_of", "entry", "stop0", "stop_now", "t1", "t2", "inval", "rr", "size_r", "soft_score", "horizon", "valid", "sessions_waited",
                 "fired_at", "fired_price", "fire_source", "fill_price", "fill_kind", "fill_date", "t1_hit", "t2_hit", "sessions_held", "exit_price", "exit_reason", "exit_date", "realized_r", "reason", "detail")
-        cur.execute(f"select {', '.join(cols)} from surge_setup_v2_state where setup = any(%s) and (state in ('ARMED', 'FIRED') or as_of >= current_date - %s) order by setup_date desc, symbol",
-                    (vis, days * 2))
+        cur.execute(f"select {', '.join(cols)}, updated_at from surge_setup_v2_state where setup = any(%s) and (state in ('ARMED', 'FIRED') or as_of >= current_date - %s) "
+                    "order by updated_at desc, symbol", (vis, max(days, 60)))
         for r in cur.fetchall():
-            d = {k: (str(v) if k in ("setup_date", "as_of", "fill_date", "exit_date", "fired_at") and v is not None else v) for k, v in zip(cols, r)}
+            d = {k: (str(v) if k in ("setup_date", "as_of", "fill_date", "exit_date", "fired_at", "updated_at") and v is not None else v) for k, v in zip(cols + ("updated_at",), r)}
             key = {"ARMED": "setup_v2_armed", "FIRED": "setup_v2_fired", "CLOSED": "setup_v2_closed", "INVALIDATED": "setup_v2_skipped"}.get(d["state"])
             if key:
                 out[key].append(d)
+            if d["as_of"] is not None and len(out["setup_v2_activity"]) < 200:
+                out["setup_v2_activity"].append({k: d[k] for k in ("symbol", "setup", "setup_date", "state", "as_of", "updated_at", "fired_at", "fired_price", "fill_price",
+                                                                    "exit_reason", "exit_date", "realized_r", "reason", "entry")})
+        cur.execute("select as_of, setup, stage, count(*) from surge_setup_v2_signals where as_of in (select distinct as_of from surge_setup_v2_signals order by as_of desc limit 15) "
+                    "group by 1, 2, 3 order by 1 desc, 2, 3")
+        for a_, st_, stg, n_ in cur.fetchall():
+            out["setup_v2_daily"].append({"as_of": str(a_), "setup": st_, "stage": stg, "n": int(n_)})
         cur.execute("select max(as_of) from surge_setup_v2_signals")
         last = cur.fetchone()[0]
         out["setup_v2_as_of"] = None if last is None else str(last)

@@ -1,0 +1,152 @@
+"""
+Pure parsers for the Upstox Analytics fundamentals bodies (shapes confirmed by the 23 Dec 2026 probe):
+  key-ratios         list[{name, company_value, sector_value}] (7 rows)
+  cash-flow          {cash_flow: [{category: operating | investing | financing, history: [{value, period}]}], full_statement: [...]} (yearly)
+  income-statement   {income_statement: [{category, history: [{value, period}]}], full_statement: [{particular, history?...}]} (quarterly)
+  share-holdings     list[{category: promoters | fii | other_dii | mutual_funds | retail_and_other, history: [{value, period}]}] (4 quarters)
+  corporate-actions  list[{name, expiry_date, amount, ratio, event_details: [{name, value}]}]
+Every helper returns None when the body or the field is missing: a missing field never confirms a red flag and never passes a gate.
+"""
+from __future__ import annotations
+
+import re
+from datetime import date, datetime
+
+_MON = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+
+
+def _f(x) -> float | None:
+    if x is None:
+        return None
+    try:
+        s = str(x).replace(",", "").replace("%", "").strip()
+        return float(s) if s not in ("", "-", "NA", "N/A", "null") else None
+    except ValueError:
+        return None
+
+
+def _period_key(p) -> tuple:
+    """'Sep 2026' -> (2026, 9); unknown -> (0, 0)."""
+    m = re.match(r"\s*([A-Za-z]{3})[a-z]*\s+(\d{4})", str(p or ""))
+    return (int(m.group(2)), _MON.get(m.group(1).lower(), 0)) if m else (0, 0)
+
+
+def _hist(items, pick) -> list[float] | None:
+    """Values of the first item whose category / particular / name matches `pick`, oldest first."""
+    if not isinstance(items, list):
+        return None
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        label = str(it.get("category") or it.get("particular") or it.get("name") or "")
+        if pick(label):
+            h = it.get("history")
+            if not isinstance(h, list):
+                return None
+            rows = [(_period_key(x.get("period")), _f(x.get("value"))) for x in h if isinstance(x, dict)]
+            rows = [r for r in rows if r[1] is not None]
+            rows.sort(key=lambda r: r[0])
+            return [v for _, v in rows] or None
+    return None
+
+
+def ratio(body, *patterns) -> tuple[float | None, float | None, str | None]:
+    """(company value, sector value, matched name) of the first key ratio whose name matches any pattern (case-insensitive)."""
+    if not isinstance(body, list):
+        return None, None, None
+    for row in body:
+        if not isinstance(row, dict):
+            continue
+        n = str(row.get("name") or "")
+        if any(re.search(p, n, re.I) for p in patterns):
+            return _f(row.get("company_value")), _f(row.get("sector_value")), n
+    return None, None, None
+
+
+def roe(body):
+    return ratio(body, r"\bROE\b", r"return\s+on\s+equity")
+
+
+def debt_equity(body):
+    return ratio(body, r"debt\s*(to|/)\s*equity", r"\bD\s*/\s*E\b")
+
+
+def ratio_names(body) -> list[str]:
+    return [str(r.get("name")) for r in body if isinstance(r, dict)] if isinstance(body, list) else []
+
+
+def cfo_positive_last2(body) -> bool | None:
+    """Operating cash flow > 0 in the last two reported periods (yearly from this endpoint)."""
+    if not isinstance(body, dict):
+        return None
+    h = _hist(body.get("cash_flow"), lambda s: s.lower().startswith("operat"))
+    if not h or len(h) < 2:
+        return None
+    return bool(h[-1] > 0 and h[-2] > 0)
+
+
+def earnings_series(body) -> list[float] | None:
+    """Quarterly EPS when the statement carries it, else quarterly net profit; oldest first."""
+    if not isinstance(body, dict):
+        return None
+    h = _hist(body.get("full_statement"), lambda s: bool(re.search(r"\bEPS\b|earnings\s+per\s+share", s, re.I)))
+    if h:
+        return h
+    return _hist(body.get("income_statement"), lambda s: bool(re.search(r"net[_\s]*profit|\bpat\b|net[_\s]*income", s, re.I)))
+
+
+def earnings_declined_2q(body) -> bool | None:
+    e = earnings_series(body)
+    if not e or len(e) < 3:
+        return None
+    return bool(e[-1] < e[-2] < e[-3])
+
+
+def promoter_series(body) -> list[float] | None:
+    return _hist(body, lambda s: s.lower().startswith("promoter"))
+
+
+def promoter_cut_over_2(body) -> bool | None:
+    """Promoter holding down more than 2 points over the last two quarters (latest vs two quarters earlier)."""
+    p = promoter_series(body)
+    if not p or len(p) < 3:
+        return None
+    return bool(p[-3] - p[-1] > 2.0)
+
+
+RESTRUCTURE = re.compile(r"merger|demerger|amalgamation|arrangement|restructur|scheme|spin[\s-]*off|delist|buy[\s-]*back|takeover|open\s+offer", re.I)
+
+
+def _date(x) -> date | None:
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d %b %Y", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(str(x)[:19], fmt).date()
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def corporate_action_30d(body, d: date) -> bool | None:
+    """A merger / demerger / restructuring type action dated within 30 days either side of d. A list with none -> False; no body -> None."""
+    if not isinstance(body, list):
+        return None
+    for a in body:
+        if not isinstance(a, dict):
+            continue
+        text = " ".join([str(a.get("name") or "")] + [str(e.get("name") or "") + " " + str(e.get("value") or "") for e in (a.get("event_details") or []) if isinstance(e, dict)])
+        if not RESTRUCTURE.search(text):
+            continue
+        dates = [_date(a.get("expiry_date"))] + [_date(e.get("value")) for e in (a.get("event_details") or []) if isinstance(e, dict)]
+        if any(x is not None and abs((x - d).days) <= 30 for x in dates):
+            return True
+    return False
+
+
+def summarise(bodies: dict, d: date) -> dict:
+    """All the fields setup v2 uses, from the stored bodies of one symbol (missing -> None)."""
+    kr = bodies.get("key-ratios")
+    r, r_sec, r_name = roe(kr)
+    de, _, de_name = debt_equity(kr)
+    return {"roe": r, "roe_sector": r_sec, "roe_name": r_name, "de": de, "de_name": de_name, "ratio_names": ratio_names(kr),
+            "cfo_pos2": cfo_positive_last2(bodies.get("cash-flow")), "earnings_decline_2q": earnings_declined_2q(bodies.get("income-statement")),
+            "promoter_cut_over_2": promoter_cut_over_2(bodies.get("share-holdings")), "corporate_action_30d": corporate_action_30d(bodies.get("corporate-actions"), d)}
