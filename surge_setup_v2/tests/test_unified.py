@@ -98,6 +98,15 @@ cr = CR.surge_row({**ca, "symbol": "X"}, b, t, dict(INFO), "X")
 check("desk", "the card row carries the Swing Desk state and the structure / decision / levels / exit in its expandable details",
       cr["desk_state"] in ("armed", "skipped") and any(k.startswith("Structure:") for k in cr["layer_breakdown"]) and "Decision tree" in cr["layer_breakdown"] and "Exit" in cr["layer_breakdown"], str((cr["desk_state"], list(cr["layer_breakdown"]))))
 
+_bb = S.bars(C.CASES["BOS_RETEST"][0]()[:-3]); _tt = _bb.n - 1
+_fm = [c for c in O.scan_symbol(_bb, _tt, dict(INFO), list(SETUPS)) if c["stage"] == "FORMING"]
+for _c in _fm:
+    _cr = CR.surge_row({**_c, "symbol": "X", "weak": False}, _bb, _tt, dict(INFO), "X")
+    _pe = (_c.get("proj") or {}).get("entry")
+    _near = bool(_pe and abs(_pe / float(_bb.c[_tt]) - 1.0) <= 0.05)
+    check("desk", f"R-165 fix: forming {_c['setup']} (no setup bar yet) with trend + RS is Core Watchlist when within 5 % of its trigger, else 0R",
+          _cr["desk_state"] == ("watchlist" if _near else "watch_only"), str((_cr["desk_state"], _pe, float(_bb.c[_tt]))))
+
 print("4. Swing family: base from swing points, structural stop and targets (audit R1, R2, S1, S2)")
 rows = base_rows(); b = S.bars(rows); t = b.n - 1; P = Pivots(b, plateau=True)
 base = U.find_base(b, P, t)

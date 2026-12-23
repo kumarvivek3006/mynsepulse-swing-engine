@@ -119,7 +119,7 @@ GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payloa
 |---|---|
 | armed | ARMED |
 | late | Swing-family LATE |
-| watchlist (Core Watchlist) | Tier 0 passed, core >= 3 of 4, not WEAK, within 5 % of the trigger |
+| watchlist (Core Watchlist) | Tier 0 passed, core >= 3 of 4 (a FORMING setup row: trend AND relative strength, since its quality and volume are judged on the setup bar that has not formed; R-165), not WEAK, within 5 % of the trigger |
 | watch_only (0R watch-only) | Every other forming row |
 | skipped | REJECTED |
 

@@ -130,13 +130,18 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
     close = float(b.c[t])
     ent = (pj or {}).get("entry") if pj is not None else c.get("entry")
     near_trigger = bool(ent and close > 0 and abs(ent / close - 1.0) <= 0.05)
+    # R-165 fix: a FORMING setup row has no setup bar yet, so its setup-quality and volume checks cannot pass (they are judged on that bar) and its core
+    # could never reach 3 of 4 - no setup row could ever be on the Core Watchlist (23 Dec scan: 0 of 116). For those rows the core is the two checks that
+    # exist before the bar: trend AND relative strength. Swing-family rows have their base and volume already and keep 3 of 4.
+    _it = co.get("items") or {}
+    core_ready = bool(co.get("ok") or (c.get("stage") == "FORMING" and c.get("family") != "swing" and _it.get("trend") and _it.get("relative_strength")))
     if c.get("stage") == "REJECTED":
         desk = "skipped"
     elif c.get("stage") == "ARMED":
         desk = "armed"
     elif c.get("late"):
         desk = "late"
-    elif co.get("ok") and not c.get("weak") and near_trigger:
+    elif core_ready and not c.get("weak") and near_trigger:
         desk = "watchlist"
     else:
         desk = "watch_only"
