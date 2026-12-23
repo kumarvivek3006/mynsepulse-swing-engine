@@ -119,6 +119,8 @@ def finish(cand: dict, b, t: int, P, info: dict) -> dict:
         else:
             pj.update({k: lv.get(k) for k in ("t1", "t2", "rr", "risk_pct", "t1_rule", "t2_rule", "open_air")})
         cand["proj"] = pj
+        if dec["tier0_fails"]:                                                           # R-163: a hard-gate failure on a forming row is Skipped too
+            cand.update({"stage": "REJECTED", "reasons": list(dec["tier0_fails"])})
         return cand
     reasons = list(dec["decision_reasons"])
     if "reject" in lv:

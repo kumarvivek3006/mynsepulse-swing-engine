@@ -90,6 +90,18 @@ def surge_row(c: dict, b, t: int, info: dict, sector: str | None) -> dict:
     return row
 
 
+STRUCTURE = {
+    "SW_BASE_BREAKOUT": "Base breakout (Swing Desk structure): a consolidation framed by a confirmed swing high (the pivot), at least 10 sessions long and at most 35 % deep; buy-stop just above the pivot; stop under the base's last contraction low with the validated buffer; target the base's measured move or the next real resistance.",
+    "BOS_RETEST": "Break of structure and retest: a confirmed swing high broke on volume, price came back to it and held above; a 15-minute close above the buy-stop confirms the entry.",
+    "ORDER_BLOCK": "Order block: the last down bar before a displacement impulse that broke the prior swing high; price returns into that bar's range and reacts; 15-minute confirmation.",
+    "LIQUIDITY_SWEEP": "Liquidity sweep: price dips under a confirmed swing low (taking the stops there) and reclaims it within three bars; 15-minute confirmation.",
+    "FVG_FILL": "Fair-value gap fill: a strong bar left a gap between bar 1's high and bar 3's low; price fills at least half of it and a continuation bar closes strong; 15-minute confirmation.",
+    "PULLBACK": "Pullback in a strong trend: after an advance, price pulls back to the 20-day EMA on drying volume and turns up with a reversal candle.",
+    "BO_PULLBACK": "Breakout pullback: a tight base broke out on volume and the pivot retest held on low volume.",
+    "WYCKOFF_ACC": "Wyckoff accumulation: selling climax, automatic rally, a spring under the range and its reclaim, a sign of strength, then a low-volume last point of support.",
+}
+
+
 def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
     """R-163 (SURGE_UNIFIED=on): the card carries the decision tree, structural levels only, the real exit rule, conviction and the Swing Desk's layer scores."""
     from . import exits as X, unified as U
@@ -109,11 +121,36 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
     warn = dec.get("warnings") or []
     tilt_txt = "; ".join(dec.get("tilts") or [])
     t1b = (pj or c).get("t1_rule") or c.get("t1_name")
+    # The Swing Desk's state for this row (owner 24 Dec 00:03 IST: signals only under the Swing sub-categories)
+    close = float(b.c[t])
+    ent = (pj or {}).get("entry") if pj is not None else c.get("entry")
+    near_trigger = bool(ent and close > 0 and abs(ent / close - 1.0) <= 0.05)
+    if c.get("stage") == "REJECTED":
+        desk = "skipped"
+    elif c.get("stage") == "ARMED":
+        desk = "armed"
+    elif c.get("late"):
+        desk = "late"
+    elif co.get("ok") and not c.get("weak") and near_trigger:
+        desk = "watchlist"
+    else:
+        desk = "watch_only"
+    sinfo = STRUCTURE.get(c["setup"], "")
+    lb = {f"Structure: {LABEL.get(c['setup'], c['setup'])}": {"score": None, "note": sinfo + (f" This stock: {thesis}" if thesis else ""), "missing": []},
+          "Decision tree": {"score": conv, "note": ("Tier 0 passed" if not dec.get("tier0_fails") else "Tier 0 failed: " + ", ".join(x.replace("t0_", "").replace("_", " ") for x in dec["tier0_fails"]))
+                            + (f"; core {co.get('passed')} of 4 (" + ", ".join(f"{'✓' if v else '✗'} {k.replace('_', ' ')}" for k, v in (co.get('items') or {}).items()) + ")" if co else "")
+                            + (f"; tilts: {tilt_txt}" if tilt_txt else "") + ("; WEAK: bottom third of today's rows" if c.get("weak") else "") + (f"; {'; '.join(warn)}" if warn else ""), "missing": []},
+          "Levels": {"score": None, "note": f"stop: {c.get('stop_basis') or STOP_BASIS.get(c['setup'])}; T1: {'open air, trail only' if open_air else t1b}" + (f"; T2: {(pj or c).get('t2_rule')}" if (pj or c).get('t2_rule') else "")
+                     + ("; probable levels: the setup bar has not formed yet" if pj is not None else ""), "missing": []},
+          "Exit": {"score": None, "note": X.plan_text(h), "missing": []}}
+    lb.update({k: {"score": v, "note": "Swing Desk layer score" if c.get("family") == "swing" or (info.get("layer_scores") or {}).get(k) is not None else "proxy", "missing": []}
+               for k, v in (dec.get("composite_inputs") or {}).items()})
     row.update({
+        "desk_state": desk, "setup_state": {"armed": "armed", "late": "late", "watchlist": "watchlist", "watch_only": "watchlist", "skipped": "rejected"}[desk],
         "horizon": "near" if h <= 40 else "medium" if h <= 130 else "long", "time_stop_sessions": h,
         "trigger_label": "Buy-stop" if c.get("stage") == "ARMED" else ("Probable buy-stop" if pj is not None else None),
         "levels_projected": pj is not None, "levels_method": "probable (setup bar not formed yet)" if pj is not None else "structural",
-        "score": conv, "tier": tier_, "size_multiple": None, "size_note": None, "coverage_pct": None,
+        "score": conv, "tier": tier_, "actionable_tier": tier_, "size_note": None, "coverage_pct": None,
         "stop_basis": c.get("stop_basis") or STOP_BASIS.get(c["setup"]),
         "t1_basis": "open air: no structural level above, trail only" if open_air else t1b, "t2_basis": (pj or c).get("t2_rule"),
         "trail_plan": X.plan_text(h),
@@ -121,11 +158,10 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
         "arming_criteria_detail": co.get("items") or {}, "arming_criteria_met": co.get("passed"), "arming_criteria_total": 4 if co else None,
         "exhaustion_reasons": warn, "exhaustion_excluded_reason": ", ".join(reasons) if c.get("stage") == "REJECTED" else None,
         "exclusion_kind": "surge_tier_0" if any(r.startswith("t0_") for r in (c.get("reasons") or [])) else ("surge_core" if c.get("stage") == "REJECTED" else None),
-        "layer_breakdown": {k: {"score": v, "note": "Swing Desk layer score" if c.get("family") == "swing" or (info.get("layer_scores") or {}).get(k) is not None else "proxy", "missing": []}
-                            for k, v in (dec.get("composite_inputs") or {}).items()},
+        "layer_breakdown": lb, "size_multiple": 0 if desk == "watch_only" else None,
         "surge_unified": {"family": c.get("family"), "tier0_fails": dec.get("tier0_fails"), "core": co, "tilts": dec.get("tilts"), "tilt_points": dec.get("tilt_points"),
                           "composite": dec.get("composite"), "conviction": conv, "weak": bool(c.get("weak")), "warnings": warn, "open_air": open_air, "probable": pj is not None,
-                          "sue_decile": info.get("sue_decile"), "late": bool(c.get("late")), "swing_tier": c.get("swing_tier"), "swing_horizon": c.get("swing_horizon")},
+                          "sue_decile": info.get("sue_decile"), "late": bool(c.get("late")), "swing_tier": c.get("swing_tier"), "swing_horizon": c.get("swing_horizon"), "desk_state": desk},
     })
     if warn and c.get("stage") != "REJECTED":
         row["trigger_condition"] = (row.get("trigger_condition") or "") + " | " + "; ".join(warn)

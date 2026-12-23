@@ -86,6 +86,18 @@ rows_w = [{"conviction": v} for v in (10, 20, 30, 40, 50, 60)]
 U.weak_third(rows_w)
 check("tree", "bottom third flagged WEAK, nothing removed", [r["weak"] for r in rows_w] == [True, True, False, False, False, False] and len(rows_w) == 6)
 
+print("3b. forming rows go through the tree; every row gets a Swing Desk state (owner 24 Dec 00:03 IST)")
+rows_f = C.CASES["BOS_RETEST"][0](); bf = S.bars(rows_f[:-3]); tf = bf.n - 1
+forms = [c for c in O.scan_symbol(bf, tf, dict(INFO), list(SETUPS)) if c["stage"] == "FORMING"]
+check("desk", "a forming setup carries the decision tree", (not forms) or all(c.get("decision") for c in forms), str([c["setup"] for c in forms]))
+rej = [c for c in O.scan_symbol(bf, tf, dict(INFO, surveillance=True), list(SETUPS)) if c.get("decision")]
+check("desk", "a forming row failing a hard gate is Skipped (REJECTED with the Tier-0 reason)", all(c["stage"] == "REJECTED" and "t0_asm_gsm_surveillance" in c["reasons"] for c in rej), str([(c["setup"], c["stage"]) for c in rej]))
+rows = C.CASES["FVG_FILL"][0](); b = S.bars(rows); t = b.n - 1
+ca = O.scan_symbol(b, t, dict(INFO), ["FVG_FILL"])[0]
+cr = CR.surge_row({**ca, "symbol": "X"}, b, t, dict(INFO), "X")
+check("desk", "the card row carries the Swing Desk state and the structure / decision / levels / exit in its expandable details",
+      cr["desk_state"] in ("armed", "skipped") and any(k.startswith("Structure:") for k in cr["layer_breakdown"]) and "Decision tree" in cr["layer_breakdown"] and "Exit" in cr["layer_breakdown"], str((cr["desk_state"], list(cr["layer_breakdown"]))))
+
 print("4. Swing family: base from swing points, structural stop and targets (audit R1, R2, S1, S2)")
 rows = base_rows(); b = S.bars(rows); t = b.n - 1; P = Pivots(b, plateau=True)
 base = U.find_base(b, P, t)

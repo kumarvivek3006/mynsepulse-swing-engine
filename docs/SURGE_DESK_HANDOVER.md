@@ -111,6 +111,20 @@ GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payloa
 | No resistance within 1R | +2 |
 | RSI outside 50–75 | −2, plus a warning (owner: RSI is a warning) |
 
+**Where it runs (R-164).** The tree runs on every armed and forming row of both families. A Tier-0 failure on a forming row moves it to Skipped.
+
+**Swing Desk state of each row** (`surge_row.desk_state`, R-164):
+
+| State | Rule |
+|---|---|
+| armed | ARMED |
+| late | Swing-family LATE |
+| watchlist (Core Watchlist) | Tier 0 passed, core >= 3 of 4, not WEAK, within 5 % of the trigger |
+| watch_only (0R watch-only) | Every other forming row |
+| skipped | REJECTED |
+
+The Surge Trade Desk uses the Swing Desk's own canonical desk and chips, so a signal appears only under those sub-categories.
+
 **Conviction** = the R-123 STRICT composite plus tilts, on a 0–100 scale.
 - **Weights:** near: RS 52.5 / price action 47.5. Medium: RS 55.6 / price action 32.5 / accumulation 11.9. Long: RS 27.2 / technical 40.1 / price action 32.8.
 - **Inputs:** the Swing Desk's layer scores when the symbol is in the Swing report. Otherwise the RS percentile and a price-action proxy (weekly up, rising 50 / 200 averages, above the 20 EMA).
@@ -227,6 +241,9 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 
 - **Frame (owner, 23 Dec 23:34 IST):** the shell mirrors the Swing Desk — the same sidebar and logo block, market clock with a live dot, sticky blurred header with title and subtitle, a refresh button with "Last refreshed", the mobile header icon and NSE Pulse shortcut, and a 5-column mobile bottom bar.
 - **Pages:** Trade Desk, Today's Activity, Open Trades, Forming & Probable, Skipped & Flags, My Trades, Performance, Daily Log, Detectors, Health.
+- **Trade Desk (R-164):** the Swing Desk's canonical desk, with the same chips (All, Active, Fires today, Ready, Core Watchlist, 0R watch-only, Skipped, Actionable A/B), horizon tabs and one card per symbol.
+- **Card details (R-164):** the structure type, decision tree, levels' basis and exit rule are in the card's expandable details list.
+- **Desk switch (R-164):** NSE Pulse / Swing Desk / Surge Desk shows on phones.
 - **Cards:**
   - Every card is the Swing Desk's own card component (unchanged), fed with the Swing-shaped row.
   - Beneath it, forming / rejected / open-air cards show the levels strip.

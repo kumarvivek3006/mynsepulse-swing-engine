@@ -32,6 +32,11 @@ def scan_symbol(b, t: int, info: dict, setups, P=None) -> list[dict]:
             pj = project(name, cand, b, t, P)                                          # R-162: display-only projected levels at the zone; never an entry
             if pj is not None:
                 cand["proj"] = pj
+            if U.on():                                                                   # R-163 (owner 24 Dec 00:03 IST): the tree runs on forming rows too; a hard-gate failure is Skipped
+                dec = U.decide(cand, info, float(b.rsi14[t]) if fin(b.rsi14[t]) else None, SPEC[name]["h"])
+                cand.update({"family": "setup", "decision": dec, "conviction": dec["conviction"], "size_r": None, "horizon": SPEC[name]["h"]})
+                if dec["tier0_fails"]:
+                    cand.update({"stage": "REJECTED", "reasons": list(dec["tier0_fails"])})
             out.append(cand)
             continue
         bad = [k for k in ("entry", "stop", "atr", "close") if not fin(cand.get(k))]
