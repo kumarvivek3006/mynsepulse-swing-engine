@@ -104,8 +104,28 @@ for _c in _fm:
     _cr = CR.surge_row({**_c, "symbol": "X", "weak": False}, _bb, _tt, dict(INFO), "X")
     _pe = (_c.get("proj") or {}).get("entry")
     _near = bool(_pe and abs(_pe / float(_bb.c[_tt]) - 1.0) <= 0.05)
-    check("desk", f"R-165 fix: forming {_c['setup']} (no setup bar yet) with trend + RS is Core Watchlist when within 5 % of its trigger, else 0R",
-          _cr["desk_state"] == ("watchlist" if _near else "watch_only"), str((_cr["desk_state"], _pe, float(_bb.c[_tt]))))
+    check("desk", f"R-165 fix: forming {_c['setup']} (no setup bar yet) with trend + RS is Core Watchlist when within 5 % of its trigger and its probable levels pass (R-168), else 0R",
+          _cr["desk_state"] == ("watchlist" if (_near and not (_c.get("proj") or {}).get("note")) else "watch_only"), str((_cr["desk_state"], _pe, float(_bb.c[_tt]), (_c.get("proj") or {}).get("note"))))
+
+print("3c. R-168: forming / late rows whose probable levels fail go to 0R with the reason; 52-week high + uptrend = Breakout watch (owner 24 Dec 03:16-03:29 IST)")
+_bb2 = S.bars(C.CASES["BOS_RETEST"][0]()[:-3]); _t2 = _bb2.n - 1
+_f2 = [c for c in O.scan_symbol(_bb2, _t2, dict(INFO), list(SETUPS)) if c["stage"] == "FORMING" and isinstance(c.get("proj"), dict)]
+if _f2:
+    _c0 = _f2[0]
+    def _row(note, rule, t1, rr):
+        pj = dict(_c0["proj"], note=note, t1_rule=rule, t1=t1, rr=rr)
+        pe = float(_bb2.c[_t2])
+        pj["entry"] = pe
+        return CR.surge_row({**_c0, "proj": pj, "symbol": "X", "weak": False}, _bb2, _t2, dict(INFO), "X")
+    _r1 = _row("rr_below_min_structural", "52-week high", float(_bb2.c[_t2]) * 1.02, 0.6)
+    check("desk", "probable levels fail R:R against the 52-week high, trend up -> 0R watch-only labelled 'Breakout watch' with the high",
+          _r1["desk_state"] == "watch_only" and _r1.get("breakout_watch") and "Breakout watch" in (_r1.get("desk_note") or "") and _r1["size_multiple"] == 0, str((_r1["desk_state"], _r1.get("desk_note"))))
+    _r2 = _row("rr_below_min_structural", "swing high 2026-11-30", float(_bb2.c[_t2]) * 1.01, 0.4)
+    check("desk", "probable levels fail R:R against a swing high -> 0R with the reason, no breakout label", _r2["desk_state"] == "watch_only" and "R:R below" in (_r2.get("desk_note") or "") and not _r2.get("breakout_watch"), str(_r2.get("desk_note")))
+    _r3 = _row("risk_over_limit_structure_too_far", None, None, None)
+    check("desk", "probable stop over the risk limit -> 0R 'stop too far'", _r3["desk_state"] == "watch_only" and "stop too far" in (_r3.get("desk_note") or ""), str(_r3.get("desk_note")))
+    _r4 = _row(None, "swing high", float(_bb2.c[_t2]) * 1.2, 2.5)
+    check("desk", "probable levels pass -> stays Core Watchlist, no note", _r4["desk_state"] == "watchlist" and not _r4.get("desk_note"), str((_r4["desk_state"], _r4.get("desk_note"))))
 
 print("4. Swing family: base from swing points, structural stop and targets (audit R1, R2, S1, S2)")
 rows = base_rows(); b = S.bars(rows); t = b.n - 1; P = Pivots(b, plateau=True)

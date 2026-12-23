@@ -120,7 +120,7 @@ GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payloa
 | armed | ARMED |
 | late | Swing-family LATE |
 | watchlist (Core Watchlist) | Tier 0 passed, core >= 3 of 4 (a FORMING setup row: trend AND relative strength, since its quality and volume are judged on the setup bar that has not formed; R-165), not WEAK, within 5 % of the trigger |
-| watch_only (0R watch-only) | Every other forming row |
+| watch_only (0R watch-only) | Every other forming row, including a forming / late row whose probable levels fail the risk or R:R rule (R-168); the card says why, and "Breakout watch: wait for a close above the 52-week high X" when the 52-week high blocked an uptrending pullback |
 | skipped | REJECTED |
 
 The Surge Trade Desk uses the Swing Desk's own canonical desk and chips, so a signal appears only under those sub-categories.

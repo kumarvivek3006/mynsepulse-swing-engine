@@ -145,6 +145,25 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
         desk = "watchlist"
     else:
         desk = "watch_only"
+    # R-168 (owner, 24 Dec 03:16-03:29 IST, SYRMA in both Ready and Core Watchlist): a forming / late row goes to Core Watchlist or Ready only when its probable
+    # levels pass the same risk and R:R rules an armed row must pass (23 Dec: 52 of 57 Core Watchlist rows and 4 of 4 Late rows already failed them). Otherwise
+    # 0R watch-only with the reason. When the level that failed it is the 52-week high and the trend is up, the card says "Breakout watch" with that high:
+    # the pullback has too little room, the trade is the break of the high (open air after it, R-165).
+    desk_note, breakout_level = None, None
+    lv_fail = pj.get("note") if pj is not None else None
+    if desk in ("watchlist", "late") and lv_fail in ("risk_over_limit_structure_too_far", "rr_below_min_structural", "bad_levels"):
+        desk = "watch_only"
+        _rr = pj.get("rr")
+        if lv_fail == "rr_below_min_structural" and "52-week high" in str(pj.get("t1_rule") or "") and (co.get("items") or {}).get("trend") and fin(pj.get("t1")):
+            breakout_level = round(float(pj["t1"]), 2)
+            desk_note = (f"Breakout watch: wait for a close above the 52-week high {breakout_level:.2f}"
+                         + (f" (the pullback has only {_rr:.1f}R to it)" if fin(_rr) else ""))
+        elif lv_fail == "rr_below_min_structural":
+            desk_note = f"0R: R:R below the minimum to the first resistance{f' ({_rr:.1f}R)' if fin(_rr) else ''}" + (f", {pj.get('t1_rule')}" if pj.get("t1_rule") else "")
+        elif lv_fail == "risk_over_limit_structure_too_far":
+            desk_note = f"0R: stop too far, risk {pj.get('risk_pct'):.1f} % over the limit (structure too far)" if fin(pj.get("risk_pct")) else "0R: stop too far (structure too far)"
+        else:
+            desk_note = "0R: levels could not be set"
     sinfo = STRUCTURE.get(c["setup"], "")
     if str(c.get("variant") or "").startswith("zone"):
         sinfo = ("Pullback in a strong trend, support-zone version: after an advance, price pulls back into a support zone (20 EMA, 50-day average, 38.2-61.8 % "
@@ -155,12 +174,12 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
                             + (f"; core {co.get('passed')} of 4 (" + ", ".join(f"{'✓' if v else '✗'} {k.replace('_', ' ')}" for k, v in (co.get('items') or {}).items()) + ")" if co else "")
                             + (f"; tilts: {tilt_txt}" if tilt_txt else "") + ("; WEAK: bottom third of today's rows" if c.get("weak") else "") + (f"; {'; '.join(warn)}" if warn else ""), "missing": []},
           "Levels": {"score": None, "note": f"stop: {c.get('stop_basis') or STOP_BASIS.get(c['setup'])}; T1: {'open air, trail only' if open_air and not t1_proj else t1b}" + (f"; T2: {(pj or c).get('t2_rule')}" if (pj or c).get('t2_rule') else "")
-                     + ("; probable levels: the setup bar has not formed yet" if pj is not None else ""), "missing": []},
+                     + ("; probable levels: the setup bar has not formed yet" if pj is not None else "") + (f"; {desk_note}" if desk_note else ""), "missing": []},
           "Exit": {"score": None, "note": X.plan_text(h), "missing": []}}
     lb.update({k: {"score": v, "note": "Swing Desk layer score" if c.get("family") == "swing" or (info.get("layer_scores") or {}).get(k) is not None else "proxy", "missing": []}
                for k, v in (dec.get("composite_inputs") or {}).items()})
     row.update({
-        "desk_state": desk, "setup_state": {"armed": "armed", "late": "late", "watchlist": "watchlist", "watch_only": "watchlist", "skipped": "rejected"}[desk],
+        "desk_state": desk, **({"desk_note": desk_note} if desk_note else {}), **({"breakout_watch": breakout_level} if breakout_level is not None else {}), "setup_state": {"armed": "armed", "late": "late", "watchlist": "watchlist", "watch_only": "watchlist", "skipped": "rejected"}[desk],
         "horizon": "near" if h <= 40 else "medium" if h <= 130 else "long", "time_stop_sessions": h,
         "trigger_label": "Buy-stop" if c.get("stage") == "ARMED" else ("Probable buy-stop" if pj is not None else None),
         "levels_projected": pj is not None, "levels_method": "probable (setup bar not formed yet)" if pj is not None else "structural",
@@ -175,10 +194,12 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
         "layer_breakdown": lb, "size_multiple": 0 if desk == "watch_only" else None,
         "surge_unified": {"family": c.get("family"), "tier0_fails": dec.get("tier0_fails"), "core": co, "tilts": dec.get("tilts"), "tilt_points": dec.get("tilt_points"),
                           "composite": dec.get("composite"), "conviction": conv, "weak": bool(c.get("weak")), "warnings": warn, "open_air": open_air, "probable": pj is not None, **({"t1_projection": True} if t1_proj else {}),
-                          "sue_decile": info.get("sue_decile"), "late": bool(c.get("late")), "swing_tier": c.get("swing_tier"), "swing_horizon": c.get("swing_horizon"), "desk_state": desk},
+                          "sue_decile": info.get("sue_decile"), "late": bool(c.get("late")), **({"breakout_watch": breakout_level} if breakout_level is not None else {}), "swing_tier": c.get("swing_tier"), "swing_horizon": c.get("swing_horizon"), "desk_state": desk},
     })
     if warn and c.get("stage") != "REJECTED":
         row["trigger_condition"] = (row.get("trigger_condition") or "") + " | " + "; ".join(warn)
+    if desk_note:
+        row["trigger_condition"] = desk_note + (" | " + row["trigger_condition"] if row.get("trigger_condition") else "")
     if pj is not None and row.get("trigger_condition"):
         row["trigger_condition"] = row["trigger_condition"].replace("Projected levels:", "Probable levels:")
     return row
