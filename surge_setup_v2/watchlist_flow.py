@@ -15,6 +15,7 @@ from .definitions import SPEC, fin, stage, weekly_up
 from .orchestrator import scan_symbol, SWITCH_KEY
 from .pivot_detector import Pivots
 from .state_machine import ARMED, FIRED, CLOSED, step_armed, step_fired
+from . import card_row as CR
 
 log = logging.getLogger("surge.setup_v2")
 UNIVERSE_N, LIQ_CR = 250, 10.0
@@ -243,11 +244,20 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                     "ma_slopes": bool(b.sma50_up[t] and b.sma200_up[t]), "chart_pattern": bool((fin(b.atr_contr20[t]) and b.atr_contr20[t] < 0.85) or np.any(b.bb_squeeze[max(0, t - 9):t + 1])),
                     "fund_quality": fq, "red_flags": flags, "event_block": ev.get(s), "liquid": True}
             for cand in scan_symbol(b, t, info, list(setups_mode), Pv):
+                cand["symbol"] = s
+                try:
+                    cand["surge_row"] = CR.surge_row(cand, b, t, info, sec)                  # the Swing Desk card shape (owner, 23 Dec 18:42 IST)
+                except Exception:                                                     # noqa: BLE001
+                    log.exception("SURGE|SETUPV2|card row %s %s", s, cand.get("setup"))
                 st_ = cand["stage"]
                 key = (s, cand["setup"])
                 if st_ == "ARMED" and stale:
                     cand = {**cand, "stage": "REJECTED", "reasons": ["stale_bar_session_already_over"]}
                     st_ = "REJECTED"
+                    try:
+                        cand["surge_row"] = CR.surge_row(cand, b, t, info, sec)
+                    except Exception:                                                 # noqa: BLE001
+                        pass
                 if st_ == "ARMED":
                     la = last_arm.get(key)
                     if key in busy:
@@ -268,7 +278,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
         except Exception:                                                               # noqa: BLE001
             log.exception("SURGE|SETUPV2|ERROR|%s", s)
     keep = ("level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
-            "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg")
+            "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row")
 
     def jd(c):
         return json.dumps({k: c.get(k) for k in keep if k in c}, default=lambda v: v.item() if hasattr(v, "item") else str(v))

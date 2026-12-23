@@ -8,6 +8,7 @@ Jobs: daily scan once 10 minutes after start and Mon-Fri 19:50 IST; trigger poll
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import threading
@@ -150,8 +151,19 @@ def read_payload(conn, days: int = 5) -> dict:
                 "fired_at", "fired_price", "fire_source", "fill_price", "fill_kind", "fill_date", "t1_hit", "t2_hit", "sessions_held", "exit_price", "exit_reason", "exit_date", "realized_r", "reason", "detail")
         cur.execute(f"select {', '.join(cols)}, updated_at from surge_setup_v2_state where setup = any(%s) and (state in ('ARMED', 'FIRED') or as_of >= current_date - %s) "
                     "order by updated_at desc, symbol", (vis, max(days, 60)))
+        from . import card_row as CR
         for r in cur.fetchall():
             d = {k: (str(v) if k in ("setup_date", "as_of", "fill_date", "exit_date", "fired_at", "updated_at") and v is not None else v) for k, v in zip(cols + ("updated_at",), r)}
+            det = d.get("detail") if isinstance(d.get("detail"), dict) else (json.loads(d["detail"]) if isinstance(d.get("detail"), str) else {})
+            row = dict(det.get("surge_row") or {}) or None
+            if row is not None:
+                row["arm_expiry_sessions"] = max(0, (d.get("valid") or 0) - (d.get("sessions_waited") or 0)) if d["state"] == "ARMED" else row.get("arm_expiry_sessions")
+                if d["state"] in ("FIRED", "CLOSED"):
+                    row.update({"status": "ready", "trigger_status": "confirmed", "fill_status": "filled" if d.get("fill_price") else None, "fill_date": d.get("fill_date"),
+                                "trigger_date": d.get("fill_date"), "fill_price_estimate": d.get("fill_price"), "estimated_fill": d.get("fill_price")})
+            d["surge_row"] = row
+            if d["state"] in ("FIRED", "CLOSED"):
+                d["surge_trade"] = CR.surge_trade(d, row)
             key = {"ARMED": "setup_v2_armed", "FIRED": "setup_v2_fired", "CLOSED": "setup_v2_closed", "INVALIDATED": "setup_v2_skipped"}.get(d["state"])
             if key:
                 out[key].append(d)
@@ -169,6 +181,7 @@ def read_payload(conn, days: int = 5) -> dict:
             cur.execute("select symbol, setup, stage, reasons, waiting, entry, stop, t1, rr, detail from surge_setup_v2_signals where as_of = %s and setup = any(%s) and stage in ('FORMING', 'REJECTED') "
                         "order by setup, symbol", (last, vis))
             for s, st, stg, rs, w, e, sp, t1, rr, det in cur.fetchall():
-                row = {"symbol": s, "setup": st, "stage": stg, "reasons": rs, "waiting": w, "entry": e, "stop": sp, "t1": t1, "rr": rr}
+                dd = det if isinstance(det, dict) else (json.loads(det) if isinstance(det, str) else {})
+                row = {"symbol": s, "setup": st, "stage": stg, "reasons": rs, "waiting": w, "entry": e, "stop": sp, "t1": t1, "rr": rr, "surge_row": dd.get("surge_row")}
                 out["setup_v2_forming" if stg == "FORMING" else "setup_v2_rejected"].append(row)
     return out

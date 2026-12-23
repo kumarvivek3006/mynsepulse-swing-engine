@@ -94,7 +94,14 @@ def de_from_balance(body) -> float | None:
             h = _hist([it], lambda s: True)
             if h:
                 debt += h[-1]; found = True
-    return round(debt / (ta - tl), 4) if found else None
+    if found:
+        return round(debt / (ta - tl), 4)
+    for it in body.get("full_statement") or []:                                        # Upstox carries no borrowings line: non-current liabilities stand in for debt (a proxy, stated)
+        if isinstance(it, dict) and re.search(r"non[\s-]*current\s+liabilit", str(it.get("particular") or ""), re.I):
+            h = _hist([it], lambda s: True)
+            if h:
+                return round(h[-1] / (ta - tl), 4)
+    return None
 
 
 def ratio_names(body) -> list[str]:
@@ -174,7 +181,7 @@ def summarise(bodies: dict, d: date) -> dict:
     r, r_sec, r_name = roe(kr)
     de, _, de_name = debt_equity(kr)
     if de is None:
-        de, de_name = de_from_balance(bodies.get("balance-sheet")), "balance sheet: borrowings / (assets - liabilities)"
+        de, de_name = de_from_balance(bodies.get("balance-sheet")), "balance sheet: borrowings (else non-current liabilities) / (assets - liabilities)"
     return {"roe": r, "roe_sector": r_sec, "roe_name": r_name, "de": de, "de_name": de_name, "ratio_names": ratio_names(kr),
             "cfo_pos2": cfo_positive_last2(bodies.get("cash-flow")), "earnings_decline_2q": earnings_declined_2q(bodies.get("income-statement")),
             "promoter_cut_over_2": promoter_cut_over_2(bodies.get("share-holdings")), "corporate_action_30d": corporate_action_30d(bodies.get("corporate-actions"), d)}

@@ -208,7 +208,7 @@ check("golden_hash", "surge_report.py never imports surge_setup_v2 (the payload 
 
 print("9. no collision")
 banned = {"surge_setup_detectors", "surge_state_machine", "surge_detectors", "surge_report", "surge_signal_sequence", "surge_pivot_detector", "surge_triggers", "surge_triage", "surge_d1_live"}
-pure = ("definitions", "pivot_detector", "gates", "state_machine", "orchestrator", "bos_retest", "order_block", "liquidity_sweep", "fvg_fill", "pullback", "bo_pullback", "wyckoff_acc")
+pure = ("definitions", "pivot_detector", "gates", "state_machine", "orchestrator", "card_row", "bos_retest", "order_block", "liquidity_sweep", "fvg_fill", "pullback", "bo_pullback", "wyckoff_acc")
 pkg = os.path.join(ROOT, "surge_setup_v2")
 for f in sorted(os.listdir(pkg)):
     if not f.endswith(".py"):
@@ -348,6 +348,21 @@ check("rr", "T2 = the 1.272 extension of the leg when it is above T1", r["t2"] =
 r = L(100.0, 95.0, None, [], (90.0, 100.0))
 check("rr", "T2 = entry + 2R when the extension is not above T1", r["t2"] == 110.0)
 
+print("16a. Swing Desk card shapes")
+from surge_setup_v2 import card_row as CRM
+rows, b, t, c = CAND["BOS_RETEST"]
+full = O.scan_symbol(b, t, info_for("BOS_RETEST"), ["BOS_RETEST"])[0]
+full["symbol"] = "TB"
+sr = CRM.surge_row(full, b, t, info_for("BOS_RETEST"), "Banks")
+need = ("symbol", "horizon", "status", "entry_price", "stop_price", "t1_price", "t2_price", "risk_pct", "rr_to_t1", "atr14", "stop_basis", "trail_plan", "key_thesis", "trigger_condition",
+        "setup_state", "arming_criteria_detail", "arm_order_price", "time_stop_sessions", "sector_name", "stage", "rsi_14", "range_position_52w", "layer_breakdown", "triage")
+check("cards", "SurgeRow carries every field the Swing setup card reads", all(k in sr for k in need), str([k for k in need if k not in sr]))
+check("cards", "levels on the card equal the v2 levels; layers left empty (not invented)", sr["entry_price"] == full["entry"] and sr["stop_price"] == full["stop"] and sr["t1_price"] == full["t1"] and sr["layer_breakdown"] == {})
+check("cards", "horizon from the setup's time stop: BOS retest 60 -> medium, sweep 40 -> near, Wyckoff 250 -> long", CRM.horizon("BOS_RETEST") == "medium" and CRM.horizon("LIQUIDITY_SWEEP") == "near" and CRM.horizon("WYCKOFF_ACC") == "long")
+tr = CRM.surge_trade({"symbol": "TB", "setup": "BOS_RETEST", "setup_date": "2026-12-23", "state": "CLOSED", "fill_price": 100.0, "entry": 100.0, "stop0": 95.0, "stop_now": 100.0, "t1": 107.5, "t2": 110.0,
+                      "horizon": 60, "sessions_held": 12, "t1_hit": True, "exit_reason": "breakeven_stop", "exit_price": 100.0, "realized_r": 0.75, "exit_date": "2026-12-30"}, sr)
+check("cards", "SurgeTrade for a closed row: CLOSED, stopped, closed R, time stop counts", tr["state"] == "CLOSED" and tr["exit_reason"] == "stopped" and tr["closed_r"] == 0.75 and tr["time_stop"]["remaining"] == 48 and tr["r_unit"] == 5.0)
+
 print("16. switches")
 e = {"SURGE_SETUP_V2_ENGINE": "off"}
 check("switches", "master off -> all seven off", RI.enabled(e) == {})
@@ -402,7 +417,8 @@ if conn is not None:
     else:
         check("e2e", f"ARMED state stored (rejections: {sig[0][2] if sig else None})", sig and sig[0][1] == "REJECTED", str(sig))
         with conn.cursor() as cur:                                                       # the gate data of the synthetic context may reject: store the row directly to exercise the poll
-            cur.execute("insert into surge_setup_v2_state (symbol, setup, setup_date, state, as_of, mode, entry, stop0, t1, inval, horizon, valid) values ('TB','BOS_RETEST',%s,'ARMED',%s,'live_ui',%s,%s,%s,%s,60,3)",
+            cur.execute("insert into surge_setup_v2_state (symbol, setup, setup_date, state, as_of, mode, entry, stop0, t1, inval, horizon, valid, detail) values ('TB','BOS_RETEST',%s,'ARMED',%s,'live_ui',%s,%s,%s,%s,60,3,"
+                        "(select detail from surge_setup_v2_signals limit 1))",
                         (bfull.date[-1].astype(object), bfull.date[-1].astype(object), round(bfull.h[-1] * 1.0025, 4), 102.0, 110.0, 102.0))
         conn.commit()
     entry = round(bfull.h[-1] * 1.0025, 4)
@@ -428,6 +444,11 @@ if conn is not None:
     os.environ["SURGE_SETUP_V2_ENGINE"], os.environ["SURGE_SETUP_V2_UI"] = "live_ui", "on"
     pay = RI.read_payload(conn)
     check("e2e", "route payload in the setup_v2_* namespace shows the FIRED row when live_ui + UI on", all(k.startswith("setup_v2_") for k in pay) and len(pay["setup_v2_fired"]) == 1)
+    fr = pay["setup_v2_fired"][0] if pay["setup_v2_fired"] else {}
+    sr, stt = fr.get("surge_row") or {}, fr.get("surge_trade") or {}
+    check("cards", "a fired row carries the Swing Desk card shapes: SurgeRow (status ready, levels, thesis, trail plan) and SurgeTrade (ACTIVE, entry, stops, targets)",
+          sr.get("status") == "ready" and sr.get("entry_price") and sr.get("stop_price") and sr.get("t1_price") and sr.get("key_thesis") and sr.get("trail_plan") and sr.get("horizon") in ("near", "medium", "long")
+          and stt.get("state") == "ACTIVE" and stt.get("entry_price") and stt.get("initial_stop") and stt.get("current_t1") and stt.get("setup") == sr, str((sorted(sr)[:5], stt.get("state"))))
     os.environ["SURGE_SETUP_V2_UI"] = "off"
     check("e2e", "UI off -> no rows on the page (tables keep them)", RI.read_payload(conn)["setup_v2_fired"] == [])
     os.environ["SURGE_SETUP_V2_ENGINE"] = "shadow"; os.environ["SURGE_SETUP_V2_UI"] = "on"
