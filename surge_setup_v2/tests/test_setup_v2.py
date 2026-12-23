@@ -454,7 +454,10 @@ if conn is not None:
 
     class R_:
         def __init__(self, code, body): self.status_code, self.text = code, json.dumps(body)
-    bodies_ = {"key-ratios": [{"name": "P/E", "company_value": "20", "sector_value": "18"}, {"name": "ROE", "company_value": "18.5", "sector_value": "14"}, {"name": "Debt to Equity", "company_value": "0.4", "sector_value": "0.6"}],
+    bodies_ = {"key-ratios": [{"name": "P/E", "company_value": "20", "sector_value": "18"}, {"name": "ROE", "company_value": "18.5", "sector_value": "14"}, {"name": "ROCE", "company_value": "21", "sector_value": "15"}],
+               "balance-sheet": {"history": [{"total_asset": 1000, "total_liability": 600, "period": "Mar 2026"}, {"total_asset": 900, "total_liability": 550, "period": "Mar 2025"}],
+                                 "full_statement": [{"particular": "Long Term Borrowings", "history": [{"value": 120, "period": "Mar 2026"}]}, {"particular": "Short Term Borrowings", "history": [{"value": 40, "period": "Mar 2026"}]},
+                                                    {"particular": "Trade Payables", "history": [{"value": 300, "period": "Mar 2026"}]}]},
                "cash-flow": {"cash_flow": [{"category": "operating", "history": [{"value": 120, "period": "Mar 2026"}, {"value": 100, "period": "Mar 2025"}]}]},
                "income-statement": {"income_statement": [{"category": "net_profit", "history": [{"value": 10, "period": "Sep 2026"}, {"value": 12, "period": "Jun 2026"}, {"value": 11, "period": "Mar 2026"}]}]},
                "share-holdings": [{"category": "promoters", "history": [{"value": 50.0, "period": "Sep 2026"}, {"value": 53.5, "period": "Mar 2026"}, {"value": 52.0, "period": "Jun 2026"}]}],
@@ -465,13 +468,13 @@ if conn is not None:
         ep = url.split("/")[-1].split("?")[0]
         return R_(200, {"status": "success", "data": bodies_[ep]})
     out_f = UF.collect(conn, get=fake_get, sleep=lambda x: None, pairs=[("TB", "INE000TB0001")])
-    check("fundamentals", "collector: five endpoints per symbol, all 200, stored", out_f["calls"] == 5 and out_f["ok"] == 5)
+    check("fundamentals", "collector: six endpoints per symbol, all 200, stored", out_f["calls"] == 6 and out_f["ok"] == 6)
     check("fundamentals", "the token is sent as the Bearer and never logged", all(h["Authorization"] == "Bearer SECRET-TOKEN-123456" for _, h in calls) and "SECRET-TOKEN" not in buf.getvalue())
     out_f2 = UF.collect(conn, get=fake_get, sleep=lambda x: None, pairs=[("TB", "INE000TB0001")])
     check("fundamentals", "fresh bodies are not fetched again within 6 days", out_f2["calls"] == 0)
     sm = FPP.summarise(UF.load(conn)["TB"], date(2026, 12, 23))
-    check("fundamentals", "parsed: ROE 18.5 (sector 14), D/E 0.4, CFO positive 2 periods, net profit 11 -> 12 -> 10 (no 2-quarter decline), promoter 53.5 -> 50 (cut > 2)",
-          sm["roe"] == 18.5 and sm["roe_sector"] == 14 and sm["de"] == 0.4 and sm["cfo_pos2"] is True and sm["earnings_decline_2q"] is False and sm["promoter_cut_over_2"] is True
+    check("fundamentals", "parsed: ROE 18.5 (sector 14), D/E 0.4 from the balance sheet (160 borrowings / 400 equity; payables not counted), CFO positive 2 periods, net profit 11 -> 12 -> 10 (no 2-quarter decline), promoter 53.5 -> 50 (cut > 2)",
+          sm["roe"] == 18.5 and sm["roe_sector"] == 14 and sm["de"] == 0.4 and sm["de_name"].startswith("balance sheet") and sm["cfo_pos2"] is True and sm["earnings_decline_2q"] is False and sm["promoter_cut_over_2"] is True
           and sm["corporate_action_30d"] is False, str(sm))
     fq, fl = WF.fundamentals_info(Ctx(rows), "TB", date(2026, 12, 23), {}, sm)
     check("fundamentals", "Upstox inputs give the Wyckoff quality gate a value (True here) and confirm the promoter-cut flag", fq is True and fl["promoter_cut_over_2"] is True and "pledge_over_10" not in fl, str((fq, fl)))

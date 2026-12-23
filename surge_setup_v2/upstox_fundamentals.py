@@ -17,7 +17,7 @@ log = logging.getLogger("surge.setup_v2.fund")
 BASE = os.environ.get("UPSTOX_API_BASE", "https://api.upstox.com")
 FUND = "/v2/fundamentals"
 ENDPOINTS = {"key-ratios": "", "cash-flow": "type=consolidated&time_period=yearly&fs=true", "income-statement": "type=consolidated&time_period=quarterly&fs=true",
-             "share-holdings": "", "corporate-actions": ""}
+             "share-holdings": "", "corporate-actions": "", "balance-sheet": "type=consolidated&fs=true"}          # key-ratios carry ROE but no debt / equity: D/E comes from the balance sheet
 PACE, REFRESH_DAYS, TIMEOUT = 0.25, 6, 20
 DDL = ["""create table if not exists surge_setup_v2_fundamentals (symbol text not null, isin text, endpoint text not null, status int, body jsonb, fetched_at timestamptz not null default now(),
           primary key (symbol, endpoint))""", "alter table surge_setup_v2_fundamentals enable row level security"]

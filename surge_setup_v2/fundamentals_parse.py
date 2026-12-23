@@ -71,6 +71,32 @@ def debt_equity(body):
     return ratio(body, r"debt\s*(to|/)\s*equity", r"\bD\s*/\s*E\b")
 
 
+def de_from_balance(body) -> float | None:
+    """Debt / equity from the balance sheet: borrowings (every full-statement line naming borrowings or debt, latest period) over equity (total assets minus total liabilities,
+    latest period). None when either side is missing or equity is not positive."""
+    if not isinstance(body, dict):
+        return None
+    hist = body.get("history")
+    if not isinstance(hist, list) or not hist:
+        return None
+    rows = sorted([h for h in hist if isinstance(h, dict)], key=lambda h: _period_key(h.get("period")))
+    if not rows:
+        return None
+    ta, tl = _f(rows[-1].get("total_asset")), _f(rows[-1].get("total_liability"))
+    if ta is None or tl is None or ta - tl <= 0:
+        return None
+    debt, found = 0.0, False
+    for it in body.get("full_statement") or []:
+        if not isinstance(it, dict):
+            continue
+        name = str(it.get("particular") or "")
+        if re.search(r"borrowing|\bdebt\b", name, re.I) and not re.search(r"net\s+debt|debtor", name, re.I):
+            h = _hist([it], lambda s: True)
+            if h:
+                debt += h[-1]; found = True
+    return round(debt / (ta - tl), 4) if found else None
+
+
 def ratio_names(body) -> list[str]:
     return [str(r.get("name")) for r in body if isinstance(r, dict)] if isinstance(body, list) else []
 
@@ -147,6 +173,8 @@ def summarise(bodies: dict, d: date) -> dict:
     kr = bodies.get("key-ratios")
     r, r_sec, r_name = roe(kr)
     de, _, de_name = debt_equity(kr)
+    if de is None:
+        de, de_name = de_from_balance(bodies.get("balance-sheet")), "balance sheet: borrowings / (assets - liabilities)"
     return {"roe": r, "roe_sector": r_sec, "roe_name": r_name, "de": de, "de_name": de_name, "ratio_names": ratio_names(kr),
             "cfo_pos2": cfo_positive_last2(bodies.get("cash-flow")), "earnings_decline_2q": earnings_declined_2q(bodies.get("income-statement")),
             "promoter_cut_over_2": promoter_cut_over_2(bodies.get("share-holdings")), "corporate_action_30d": corporate_action_30d(bodies.get("corporate-actions"), d)}
