@@ -110,7 +110,7 @@ def rejection(b, t: int) -> bool:
     return bool(rng > 0 and lower >= 1.5 * body and lower >= 0.4 * rng and (b.c[t] - b.l[t]) / rng >= 0.5)
 
 
-def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int, full: bool = False) -> list[tuple[float, str]]:
+def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int, full: bool = False, pivots: str = "both") -> list[tuple[float, str]]:
     out: list[tuple[float, str]] = []
     if fin(b.ema20[t]):
         out.append((float(b.ema20[t]), "20 EMA"))
@@ -118,7 +118,7 @@ def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int, full: bool 
         out.append((float(b.sma50[t]), "50-day average"))
     for f in FIB_RETRACE:
         out.append((H - f * (H - L), f"{100 * f:.1f} % retracement"))
-    for per, nm in (("week", "weekly"), ("month", "monthly")):
+    for per, nm in ((("month", "monthly"),) if pivots == "monthly" else (("week", "weekly"), ("month", "monthly"))):
         fp = fib_pivots(b, t, per, full)
         if fp:
             out.extend((v, f"{nm} Fib pivot {k}") for k, v in fp.items())
@@ -130,7 +130,7 @@ def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int, full: bool 
     return [(v, n) for v, n in out if fin(v) and L < v < H]
 
 
-V1 = {"levels": "v1", "touch": "loose", "rejection": False, "confirm": False}           # R-165 as shipped (SURGE_PULLBACK_ZONE=on)
+V1 = {"levels": "v1", "touch": "loose", "rejection": False, "confirm": False, "pivots": "both"}           # R-165 as shipped (SURGE_PULLBACK_ZONE=on)
 # R-166 (SURGE_PULLBACK_ZONE=v2; owner 24 Dec 02:07 IST "yes please" to the replay of four changes): pivot R1-R3 and S3 as supports; the touched-and-held test;
 # a rejection candle (not a textbook hammer) counts, but needs the next candle to confirm it; a textbook reversal is entered on its own break.
 V2 = {"levels": "v2", "touch": "tight", "rejection": True, "confirm": "rejection_only"}
@@ -176,7 +176,7 @@ def evaluate_zone(b, t: int, P, x=None, opts: dict | None = None) -> dict | None
     L, H = float(b.l[lo]), float(b.h[hb])
     if not (H / L - 1.0 >= 0.08 or H - L >= 3.0 * atr):
         return None
-    sup = supports(b, t, P, L, H, int(lo), hb, o["levels"] == "v2")
+    sup = supports(b, t, P, L, H, int(lo), hb, o["levels"] == "v2", o["pivots"])
     low2 = float(min(b.l[t - 1], b.l[t])) if t - 1 > hb else float(b.l[t])               # a two-bar reversal (engulfing, piercing) may hold its low on bar t-1
     depth = (H - low2) / (H - L) if H > L else 0.0
     depth_atr = (H - low2) / atr
