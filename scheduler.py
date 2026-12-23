@@ -575,6 +575,55 @@ def _sync_holidays_job() -> dict:
         conn.close()
 
 
+def _postclose_catchup_job() -> dict:
+    """R-161 (owner's go, 23 Dec 2026 19:2x IST): run the postclose slot once more when today's bars are missing after 18:30 on a weekday (a restart inside the slot
+    killed it on 23 Dec), then the engine-2 postclose, the Surge report and the setup v2 scan, in that order. Does nothing when the bars are current."""
+    import json
+    from ingest import connect
+    d = datetime.now(IST).date()
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select max(trade_date) from ohlcv_daily")
+            last = cur.fetchone()[0]
+    finally:
+        conn.close()
+    if last is not None and last >= d:
+        return {"skipped": f"bars current ({last})"}
+    log.warning("POSTCLOSE|CATCHUP latest bar %s on %s: re-running postclose", last, d)
+    out = {"latest_bar_before": str(last), "postclose": _postclose()}
+    j = _scheduler.get_job("engine2_postclose") if _scheduler is not None else None
+    if j is not None:
+        j.func(*j.args)
+        out["engine2_postclose"] = "ran"
+    try:
+        import e2_service
+        out["surge_report"] = e2_service._surge_report_if_idle("catchup")
+    except Exception:                                 # noqa: BLE001
+        log.exception("POSTCLOSE|CATCHUP surge report not started")
+    try:
+        from surge_setup_v2 import report_integration as SV2
+        out["setup_v2_scan"] = SV2.scan_job()
+    except Exception:                                 # noqa: BLE001
+        log.exception("POSTCLOSE|CATCHUP setup v2 scan failed")
+    log.info("POSTCLOSE|CATCHUP %s", json.dumps(out, default=str)[:1500])
+    return out
+
+
+def _schedule_postclose_catchup() -> None:
+    if (os.environ.get("POSTCLOSE_CATCHUP", "on") or "on").strip().lower() == "off":
+        log.info("postclose catch-up not scheduled (POSTCLOSE_CATCHUP=off)")
+        return
+    now = datetime.now(IST)
+    hh, mm = (int(x) for x in POSTCLOSE_TIME.split(":"))
+    if now.weekday() >= 5 or (now.hour, now.minute) < (hh, mm):
+        return
+    from apscheduler.triggers.date import DateTrigger
+    _scheduler.add_job(_guarded, DateTrigger(run_date=now + timedelta(minutes=2), timezone=IST), args=["postclose_catchup", _postclose_catchup_job],
+                       id="postclose_catchup", replace_existing=True, misfire_grace_time=900)
+    log.info("Scheduled postclose catch-up check 2 minutes after start (runs only if today's bars are missing)")
+
+
 SLOTS = {
     "premarket": (PREMARKET_TIME, _premarket),
     "postclose": (POSTCLOSE_TIME, _postclose),
@@ -834,6 +883,11 @@ def start() -> BackgroundScheduler | None:
         sue_desk.schedule(_scheduler, _guarded, IST)
     except Exception:                                 # noqa: BLE001
         log.exception("sue_desk not scheduled (live scheduler unaffected)")
+
+    try:                                              # 23 Dec 2026 (R-161): POSTCLOSE_CATCHUP (on | off, default on): a restart that killed the 18:30 postclose re-runs it once
+        _schedule_postclose_catchup()
+    except Exception:                                 # noqa: BLE001
+        log.exception("postclose catch-up not scheduled (live scheduler unaffected)")
 
     try:                                              # 23 Dec 2026 (R-152): setup v2 forward monitoring (surge_setup_v2/); SURGE_SETUP_V2_ENGINE=off by default: nothing is scheduled
         from surge_setup_v2 import report_integration as SV2

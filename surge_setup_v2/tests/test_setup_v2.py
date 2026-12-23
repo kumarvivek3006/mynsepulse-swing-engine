@@ -491,6 +491,14 @@ if conn is not None:
     out_f = UF.collect(conn, get=fake_get, sleep=lambda x: None, pairs=[("TB", "INE000TB0001")])
     check("fundamentals", "collector: six endpoints per symbol, all 200, stored", out_f["calls"] == 6 and out_f["ok"] == 6)
     check("fundamentals", "the token is sent as the Bearer and never logged", all(h["Authorization"] == "Bearer SECRET-TOKEN-123456" for _, h in calls) and "SECRET-TOKEN" not in buf.getvalue())
+    n429 = {"n": 0}
+    def get_429(url, headers):
+        n429["n"] += 1
+        return R_(429, {}) if n429["n"] % 2 == 1 else fake_get(url, headers)
+    with conn.cursor() as cur: cur.execute("delete from surge_setup_v2_fundamentals where symbol = 'T2'")
+    conn.commit()
+    o429 = UF.collect(conn, get=get_429, sleep=lambda x: None, pairs=[("T2", "INE000T20002")])
+    check("fundamentals", "a 429 is retried after a back-off and then succeeds", o429["ok"] == 6 and o429["statuses"].get("200") == 6)
     out_f2 = UF.collect(conn, get=fake_get, sleep=lambda x: None, pairs=[("TB", "INE000TB0001")])
     check("fundamentals", "fresh bodies are not fetched again within 6 days", out_f2["calls"] == 0)
     sm = FPP.summarise(UF.load(conn)["TB"], date(2026, 12, 23))

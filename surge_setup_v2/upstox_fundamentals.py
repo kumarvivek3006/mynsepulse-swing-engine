@@ -18,7 +18,7 @@ BASE = os.environ.get("UPSTOX_API_BASE", "https://api.upstox.com")
 FUND = "/v2/fundamentals"
 ENDPOINTS = {"key-ratios": "", "cash-flow": "type=consolidated&time_period=yearly&fs=true", "income-statement": "type=consolidated&time_period=quarterly&fs=true",
              "share-holdings": "", "corporate-actions": "", "balance-sheet": "type=consolidated&fs=true"}          # key-ratios carry ROE but no debt / equity: D/E comes from the balance sheet
-PACE, REFRESH_DAYS, TIMEOUT = 0.25, 6, 20
+PACE, REFRESH_DAYS, TIMEOUT, RETRY_429 = 0.5, 6, 20, 3                    # 23 Dec: 190 of 308 calls answered 429 at 4 a second: 2 a second plus back-off
 DDL = ["""create table if not exists surge_setup_v2_fundamentals (symbol text not null, isin text, endpoint text not null, status int, body jsonb, fetched_at timestamptz not null default now(),
           primary key (symbol, endpoint))""", "alter table surge_setup_v2_fundamentals enable row level security"]
 
@@ -68,6 +68,11 @@ def collect(conn, get=None, sleep=time.sleep, now=None, pairs=None) -> dict:
             status, body = None, None
             try:
                 r = get(url, {"Authorization": f"Bearer {tok}", "Accept": "application/json"})
+                for k in range(RETRY_429):
+                    if r.status_code != 429:
+                        break
+                    sleep(2.0 * (k + 1))                                              # back off 2, 4, 6 seconds, then give up until the next run
+                    r = get(url, {"Authorization": f"Bearer {tok}", "Accept": "application/json"})
                 status = r.status_code
                 if status == 200:
                     j = json.loads(r.text)
