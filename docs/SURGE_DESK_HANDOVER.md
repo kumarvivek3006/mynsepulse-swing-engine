@@ -167,6 +167,22 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 - Sizing is removed.
 - The stops are each setup's own structure − 0.5 ATR (spring − 1.0 ATR for Wyckoff).
 
+**Pullback, support-zone version (R-165, `SURGE_PULLBACK_ZONE=on`, `pullback.evaluate_zone`).** The owner's two cases (24 Dec 00:47 IST): a pullback that turns near, not on, the 20 EMA; and a turn at a support such as a Fib pivot point with a reversal candle.
+- Trend and advance: unchanged (20 > 50 > 200 rising, advance of at least 8 % or 3 ATR from a real swing low).
+- Supports (point in time): the 20 EMA, the 50-day average, the 38.2 / 50 / 61.8 % retracements of the advance, the **weekly and monthly** Fibonacci pivot points P, S1, S2 of the previous completed week / month (P = (H + L + C) / 3, S1 = P − 0.382 × range, S2 = P − 0.618 × range), the old breakout level.
+- In the zone: the reversal bar's low (or the bar before) within 0.5 ATR of a support, the close at or above it − 0.5 ATR; pullback at least 1 ATR off the high and at most 78.6 % of the advance.
+- A reversal pattern is required: hammer, bullish engulfing, piercing line, morning star, inside-bar break, strong bullish close.
+- Entry: buy-stop above the reversal bar's high (the next strong candle confirms). Stop: the lower of the reversal low and the support, − 0.5 ATR.
+- Two or more supports in the zone: a +2 conviction tilt. RSI reset and volume dry-up stay as checks.
+- **Replay before live (R-165, csv_clean, 512 symbols, Dec 2019 - Dec 2026, survivor-only, same fills / levels v2 / ladder exit / 0.5 % cost, no regime or core filter on either):**
+
+  | Version | Fills | Mean net R [95 % CI] | Win % |
+  |---|---|---|---|
+  | Exact 20-EMA touch (old) | 682 | −0.006 [−0.149, +0.142] | 37 |
+  | Support zone (new) | 422 | **+0.229 [+0.045, +0.419]** | 43 |
+
+  Without 2023: old −0.085, zone +0.005. 2024-26: old −0.208 [−0.387, −0.015], zone +0.017. Top 1 % trimmed: zone +0.207. 396 of the 422 zone trades are trades the old rule never took. The zone version is no worse in any cut, so it went live; it is not proof of an edge. Script `/home/claude/r165/replay.py` (session workspace); the live record decides.
+
 **States.**
 - FORMING → ARMED → FIRED → CLOSED, or ARMED → EXPIRED / INVALIDATED. REJECTED is a scan-day state.
 - Page mapping:
@@ -188,6 +204,14 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
   - **Nothing above:** "open air: no structural level above, trail only". T1 and R:R are not applicable and the card says "Open air: trail only".
   - There is no R-multiple floor anywhere.
 - **R:R minimum:** 1.5 (1.0 for the liquidity sweep and FVG fill), applied to a structural T1 only.
+- **R-165 targets (`SURGE_U_TARGETS=v2`, live from 24 Dec 2026):** the owner asked how a trending stock at its all-time high can be caught if a close target rejects it.
+  - **Supply vs projection.** Supply is a confirmed swing high or the 52-week high, where sellers stood. A projection is the measured move of a real base (`unified.find_base`, for every setup now) or an extension. Labels containing "measured move" or "extension" are projections.
+  - **Only supply gates R:R.** T1 = the first supply level; the R:R minimum applies to it.
+  - **Open air (no supply above):** T1 = the nearest projection, labelled "projection (reference)", R:R shown for information, never a rejection. T2 = the next projection 0.5R above it, else the 1.272 extension. With no projection either: trail only.
+  - **Supply above:** T2 = the next supply or projection at least 0.5R above T1, else the 1.272 extension.
+  - **The run is never capped:** the exit is the ladder in every case (Section 8).
+  - Example: URBANCO 23 Dec, buy-stop 208.52 under its all-time high 208.90 (too close to count), base 3-17 Dec (pivot 201.09, low 184.27): T1 217.91 projection, R:R 0.49 reference, stays armed.
+  - Open-air trades are a separate group on the Performance page ("targets / open air" vs "supply above").
 - **Probable levels (FORMING), owner's request:** the same rules applied to the setup bar the setup is waiting for. For the setups, that bar is assumed to form at the zone with a 0.75 ATR range; for the Swing family, the buy-stop is at the pivot. They are labelled "Probable levels (not an entry yet)". They are never stored as an entry and never arm anything.
 
 ## 7. Triggering
@@ -264,6 +288,8 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 | `SURGE_SETUP_V2_{BOS_RETEST,...,WYCKOFF}` | (unset) | Per-setup overrides |
 | `SURGE_U_MAX_RISK_NEAR/MEDIUM/LONG` | (unset: 10 / 12 / 15) | Tier-0 structural risk limits |
 | `CORP_ANN` | **shadow** | Announcements collector; `off` stops it |
+| `SURGE_U_TARGETS` | **v2** (R-165) | Projections are reference targets, only supply gates R:R; `off` = R-163 levels exactly |
+| `SURGE_PULLBACK_ZONE` | **on** (R-165) | The support-zone pullback; `off` = the exact 20-EMA touch exactly |
 | `UPSTOX_ANALYTICS_TOKEN` | set by the owner | Never read, logged or asked for |
 
 **Rollback:** set `SURGE_UNIFIED=off`. This is one variable; Railway redeploys and the setup v2 behaviour returns byte for byte. The Swing Desk is unaffected either way.
@@ -305,6 +331,8 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
+
+- 24 Dec 00:53 IST (R-165): "Yes to all your questions. implement all of these including measured move change and make it live and then report it in daily EOD. Fib pivot points - both weekly and monthly."
 
 - **17:13 / R-158:** the setups are a forward monitoring test, manual execution, live on Surge.
 - **18:20:** Surge must differ from the Swing Desk; audit and fix gaps; use the Upstox financials.

@@ -385,6 +385,7 @@ if conn is not None:
     import pandas as pd
     with conn.cursor() as cur:
         cur.execute("drop schema if exists sv2 cascade; create schema sv2; set search_path to sv2")
+        WF._ENSURED = False                                                               # R-165: the schema is created once per process
         cur.execute("create table events_calendar (symbol text, event_date date, event_type text)")
         cur.execute("create table symbols (symbol text primary key, upstox_instrument_key text)")
         cur.execute("insert into symbols values ('TB', 'NSE_EQ|TB')")

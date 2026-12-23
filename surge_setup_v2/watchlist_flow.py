@@ -48,11 +48,28 @@ DDL = [
 LTF_SETUPS = ("BOS_RETEST", "ORDER_BLOCK", "FVG_FILL", "LIQUIDITY_SWEEP")           # R-163 (audit R4): the smart-money setups confirm on a 15-minute close above the buy-stop
 
 
+_ENSURED = False
+
+
 def ensure(conn) -> None:
+    """Self-create the schema ONCE per process. R-165 fix: 'alter table' takes an ACCESS EXCLUSIVE lock even when there is nothing to change; run on every call it
+    deadlocked the 23 Dec 18:47 UTC scan against a concurrent page read (psycopg DeadlockDetected on 'delete from surge_setup_v2_signals')."""
+    global _ENSURED
+    if _ENSURED:
+        return
     with conn.cursor() as cur:
         for s in DDL:
             cur.execute(s)
     conn.commit()
+    _ENSURED = True
+
+
+def state_has_unified_cols(conn) -> bool:
+    """Read path (no DDL, no lock): are the R-163 columns on surge_setup_v2_state?"""
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from information_schema.columns where table_schema = current_schema() and table_name = 'surge_setup_v2_state' "
+                    "and column_name in ('rung', 'max_r', 'net_r', 'ltf_pending')")
+        return cur.fetchone()[0] == 4
 
 
 def _d(x) -> date:
@@ -441,7 +458,8 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                 log.exception("SURGE|SETUPV2|card row %s %s", cand.get("symbol"), cand.get("setup"))
     keep = ("level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
             "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row", "proj",
-            "family", "decision", "conviction", "weak", "t2_rule", "open_air", "stop_basis", "base", "swing_horizon", "swing_tier", "swing_score", "swing_thesis", "late")
+            "family", "decision", "conviction", "weak", "t2_rule", "open_air", "stop_basis", "base", "swing_horizon", "swing_tier", "swing_score", "swing_thesis", "late",
+            "variant", "zone_support", "zone_name", "reversal", "confluence", "t1_projection")                     # R-165 keys (present only when their switch is on)
 
     def jd(c):
         return json.dumps({k: c.get(k) for k in keep if k in c}, default=lambda v: v.item() if hasattr(v, "item") else str(v))

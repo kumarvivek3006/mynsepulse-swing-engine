@@ -33,6 +33,8 @@ def _zone(name: str, c: dict, b, t: int, atr: float):
         return float(c["level"]), low - 0.5 * atr, None, (low, None)
     if name == "FVG_FILL" and c.get("zone"):
         glo, ghi = (float(x) for x in c["zone"]); return (glo + ghi) / 2.0, glo - 0.5 * atr, None, (None, None)
+    if name == "PULLBACK" and c.get("variant") == "zone" and fin(c.get("zone_support")):   # R-165: the support zone, not only the 20 EMA
+        z = float(c["zone_support"]); H = c.get("swing_high"); return z, z - 0.5 * atr, (float(H) if fin(H) else None), (None, float(H) if fin(H) else None)
     if name == "PULLBACK" and fin(b.ema20[t]):
         z = float(b.ema20[t]); H = c.get("swing_high"); return z, z - 0.5 * atr, (float(H) if fin(H) else None), (None, float(H) if fin(H) else None)
     if name == "BO_PULLBACK" and fin(c.get("pivot")):
@@ -64,9 +66,10 @@ def project(name: str, c: dict, b, t: int, P) -> dict | None:
         if U.on():                                                                       # R-163: probable levels from structure only (no R floors, no 2R Wyckoff target)
             if name == "WYCKOFF_ACC":
                 t1s = None
-            own = [(t1s, "setup structural target")] if t1s is not None and t1s > entry else []
+            own = [(t1s, (c.get("t1_name") if U.targets_v2() else None) or "setup structural target")] if t1s is not None and t1s > entry else []
             from .definitions import SPEC as _SPEC
-            lv = U.levels(entry, stop, _SPEC[name]["h"], _SPEC[name]["min_rr"], U.structural_levels(b, P, t, entry, own), leg)
+            _pool, _proj = U.target_pools(b, P, t, entry, own)                           # R-165: off = structural_levels(...) exactly
+            lv = U.levels(entry, stop, _SPEC[name]["h"], _SPEC[name]["min_rr"], _pool, leg, _proj)
             lv.setdefault("t1", lv.get("t1")); lv.setdefault("t2", lv.get("t2"))
             out = {"projected": True, "probable": True, "entry": entry, "stop": round(float(stop), 4), "zone_low": round(zl, 4), "atr": atr,
                    "basis": f"probable: the setup bar forming at {zl:.2f} with a {SETUP_BAR_RANGE_ATR} ATR range; final levels are set by that bar"}
@@ -74,7 +77,7 @@ def project(name: str, c: dict, b, t: int, P) -> dict | None:
                 out.update({"t1": lv.get("t1"), "t2": None, "rr": lv.get("rr"), "risk_pct": lv.get("risk_pct", round(100 * R / entry, 3)), "t1_rule": lv.get("t1_rule"), "note": lv["reject"]})
             else:
                 out.update({"t1": lv.get("t1"), "t2": lv.get("t2"), "rr": lv.get("rr"), "risk_pct": lv.get("risk_pct"), "t1_rule": lv.get("t1_rule"), "t2_rule": lv.get("t2_rule"),
-                            "open_air": lv.get("open_air")})
+                            "open_air": lv.get("open_air"), **({"t1_projection": True} if lv.get("t1_projection") else {})})
             return out
         lv = levels(name, entry, stop, t1s, resistances_above(b, P, t, entry), leg)
         out = {"projected": True, "entry": entry, "stop": round(float(stop), 4), "zone_low": round(zl, 4), "atr": atr,

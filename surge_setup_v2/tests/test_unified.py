@@ -176,6 +176,58 @@ check("switch", "default off", U.on({}) is False and U.on({"SURGE_UNIFIED": "on"
 check("switch", "modes include the Swing family only when unified", "SW_BASE_BREAKOUT" in RI.modes({"SURGE_UNIFIED": "on", "SURGE_SETUP_V2_ENGINE": "live_ui"})
       and "SW_BASE_BREAKOUT" not in RI.modes({"SURGE_SETUP_V2_ENGINE": "live_ui"}))
 
+_ENV0 = {k: os.environ.get(k, "off") for k in ("SURGE_U_TARGETS", "SURGE_PULLBACK_ZONE")}   # restored after 8b / 8c (the e2e part runs as the caller set them)
+print("8b. R-165 targets: projections are reference targets, supply alone gates R:R (owner 24 Dec 00:37-00:53 IST)")
+from surge_setup_v2 import pullback as PB
+os.environ["SURGE_U_TARGETS"] = "off"
+_lvo = U.levels(208.52, 189.524, 60, 1.0, [], None)
+check("targets", "off: open air is exactly R-163 (no target, trail only)", _lvo.get("t1") is None and _lvo.get("open_air") is True and "targets" not in _lvo, str(_lvo))
+os.environ["SURGE_U_TARGETS"] = "v2"
+_lv = U.levels(208.52, 189.524, 60, 1.0, [], None, [(217.91, "measured move of the base (projection)")])
+check("targets", "URBANCO case: open air + measured move 217.91 -> T1 is the projection, R:R 0.49 shown, NOT rejected", _lv.get("t1") == 217.91 and "reject" not in _lv and _lv.get("t1_projection") and abs(_lv["rr"] - 0.494) < 0.01, str(_lv))
+_lv2 = U.levels(100.0, 95.0, 60, 1.5, [(103.0, "swing high 2026-11-30")], None, [(112.0, "measured move (projection)")])
+check("targets", "real supply 0.6R above the entry still rejects on R:R (sellers sit there)", _lv2.get("reject") == "rr_below_min_structural", str(_lv2))
+_lv3 = U.levels(100.0, 95.0, 60, 1.5, [(110.0, "swing high")], None, [(104.0, "measured move (projection)"), (114.0, "x extension (projection)")])
+check("targets", "supply sets T1 and the gate; a projection can be T2 (0.5R above T1)", _lv3.get("t1") == 110.0 and _lv3.get("t2") == 114.0 and "reject" not in _lv3, str(_lv3))
+rows_u = C.CASES["FVG_FILL"][0](); b_u = S.bars(rows_u); t_u = b_u.n - 1; P_u = Pivots(b_u)
+os.environ["SURGE_U_TARGETS"] = "off"
+_off = U.target_pools(b_u, P_u, t_u, float(b_u.c[t_u]), [(float(b_u.c[t_u]) * 1.2, "measured move (gap leg high)")])
+check("targets", "off: target_pools is structural_levels exactly, no projection pool", _off[1] is None and _off[0] == U.structural_levels(b_u, P_u, t_u, float(b_u.c[t_u]), [(float(b_u.c[t_u]) * 1.2, "measured move (gap leg high)")]), str(_off))
+os.environ["SURGE_U_TARGETS"] = "v2"
+_v2 = U.target_pools(b_u, P_u, t_u, float(b_u.c[t_u]), [(float(b_u.c[t_u]) * 1.2, "measured move (gap leg high)")])
+check("targets", "v2: the setup's own measured move leaves the supply pool and becomes a projection", all("measured move" not in l for _p, l in _v2[0]) and any("measured move" in l for _p, l in _v2[1]), str(_v2))
+os.environ["SURGE_U_TARGETS"] = _ENV0["SURGE_U_TARGETS"]
+
+print("8c. R-165 support-zone pullback (owner 24 Dec 00:47 IST; Fib pivots weekly + monthly, 00:53 IST)")
+rows_p = C.pullback(); b_p = S.bars(rows_p); t_p = b_p.n - 1; P_p = Pivots(b_p)
+os.environ["SURGE_PULLBACK_ZONE"] = "off"; _old = PB.evaluate(b_p, t_p, P_p)
+os.environ["SURGE_PULLBACK_ZONE"] = "on"; _zn = PB.evaluate(b_p, t_p, P_p)
+check("pullback", "textbook pullback still arms under the zone version, with its reversal candle and supports named", _zn and _zn["stage"] == "ARMED" and _zn.get("reversal") and _zn.get("variant") == "zone" and _zn["checks"]["supports"], str(_zn and (_zn.get("reversal"), _zn["checks"].get("supports"))))
+check("pullback", "zone stop sits under the lower of the reversal low and the support, - 0.5 ATR", _zn and _zn["stop"] <= min(b_p.l[t_p], b_p.l[t_p - 1]) - 0.5 * b_p.atr14[t_p] + 1e-9, str(_zn and _zn["stop"]))
+_base, _pb = rows_p[:-7], rows_p[-7:]
+rows_n = _base + [tuple(x + 3.2 if i < 4 else x for i, x in enumerate(r)) for r in _pb]
+b_n = S.bars(rows_n); t_n = b_n.n - 1; P_n = Pivots(b_n)
+os.environ["SURGE_PULLBACK_ZONE"] = "off"; _o2 = PB.evaluate(b_n, t_n, P_n)
+os.environ["SURGE_PULLBACK_ZONE"] = "on"; _z2 = PB.evaluate(b_n, t_n, P_n)
+check("pullback", "owner's case 1: the pullback turns ABOVE the 20 EMA with a reversal candle at a support -> old rule only 'forming', zone version ARMED",
+      _o2 and _o2["stage"] == "FORMING" and _z2 and _z2["stage"] == "ARMED", str((_o2 and _o2["stage"], _z2 and (_z2["stage"], _z2.get("zone_name")))))
+wp = PB.fib_pivots(b_p, t_p, "week"); mp = PB.fib_pivots(b_p, t_p, "month")
+_k = PB._period_key(b_p.date[:t_p + 1], "week"); _prev = np.where(_k == _k[_k < _k[t_p]].max())[0]
+_H, _L, _Cc = float(np.max(b_p.h[_prev])), float(np.min(b_p.l[_prev])), float(b_p.c[_prev[-1]])
+check("pullback", "weekly Fib pivots come from the previous COMPLETED week: P = (H + L + C) / 3, S1 = P - 0.382 range, S2 = P - 0.618 range",
+      wp and abs(wp["P"] - (_H + _L + _Cc) / 3) < 1e-9 and abs(wp["S1"] - (wp["P"] - 0.382 * (_H - _L))) < 1e-9 and abs(wp["S2"] - (wp["P"] - 0.618 * (_H - _L))) < 1e-9 and mp is not None, str((wp, mp)))
+_fut = rows_p + [(110.0, 130.0, 60.0, 125.0, 9e6)] * 6
+b_f = S.bars(_fut); P_f = Pivots(b_f)
+_zf = PB.evaluate(b_f, t_p, P_f)
+check("pullback", "no look-ahead: the same bar with six wild future bars appended gives the same setup, levels and supports",
+      _zf and _zn and _zf["stage"] == _zn["stage"] and abs(_zf["entry"] - _zn["entry"]) < 1e-9 and abs(_zf["stop"] - _zn["stop"]) < 1e-9 and _zf["checks"]["supports"] == _zn["checks"]["supports"]
+      and PB.fib_pivots(b_f, t_p, "week") == wp and PB.fib_pivots(b_f, t_p, "month") == mp, str(_zf and (_zf["entry"], _zf["stop"])))
+_tl = U.tilts({"confluence": 3, "checks": {}}, {}, 60.0)
+check("pullback", "two or more supports in the zone add a conviction tilt (never a gate)", any("support confluence" in w for w in _tl[1]), str(_tl))
+os.environ["SURGE_PULLBACK_ZONE"] = _ENV0["SURGE_PULLBACK_ZONE"]
+import inspect
+check("deadlock", "the page read path runs no schema change (R-165: 'alter table' on every read deadlocked the 23 Dec scan)", "ensure(" not in inspect.getsource(RI.read_payload), "")
+
 print("9. end to end on the throwaway Postgres (both families, tree, edge meter, payload)")
 try:
     import psycopg
@@ -187,6 +239,7 @@ if conn is not None:
     import pandas as pd
     with conn.cursor() as cur:
         cur.execute("drop schema if exists svu cascade; create schema svu; set search_path to svu")
+        WF._ENSURED = False; import surge_setup_v2.edge_meter as _EM; _EM._ENSURED = False         # R-165: the schema is created once per process
         cur.execute("create table events_calendar (symbol text, event_date date, event_type text)")
         cur.execute("create table symbols (symbol text primary key, upstox_instrument_key text)")
         cur.execute("insert into symbols values ('TB', 'NSE_EQ|TB'), ('TC', 'NSE_EQ|TC')")
@@ -223,10 +276,15 @@ if conn is not None:
     check("e2e", "the Swing Desk's candidate appears on Surge as the Swing family", sig and sig[0][3] == "swing", str(sig))
     check("e2e", "its card carries the decision tree (family, core, tilts, conviction)", sig and sig[0][4] and sig[0][4].get("family") == "swing" and sig[0][4].get("core"), str(sig and sig[0][4]))
     check("e2e", "the scan reports the Swing candidates and the SUE deciles it read", out.get("swing_candidates") == 1 and "sue_scored" in out, str(out))
+    if U.targets_v2():
+        check("e2e", "R-165 v2: the base whose measured move was under 1.5R is no longer rejected: ARMED, the projection is a reference T1", sig and sig[0][1] == "ARMED", str(sig and sig[0][:3]))
+    else:
+        check("e2e", "R-165 off: as R-163, the measured move under 1.5R rejects", sig and sig[0][1] == "REJECTED" and "rr_below_min_structural" in (sig[0][2] or []), str(sig and sig[0][:3]))
     with conn.cursor() as cur:                                                            # a fired trade for the edge meter
         d = ctx.bb["TB"].date[-1].astype(object)
+        cur.execute("delete from surge_setup_v2_state where symbol = 'TB' and setup = 'SW_BASE_BREAKOUT'")      # R-165: under SURGE_U_TARGETS=v2 the scan ARMS TB itself
         cur.execute("insert into surge_setup_v2_state (symbol, setup, setup_date, state, as_of, mode, entry, stop0, stop_now, t1, inval, horizon, valid, fill_price, fill_date, detail) "
-                    "values ('TB','SW_BASE_BREAKOUT',%s,'FIRED',%s,'live_ui',100,95,95,110,95,40,5,100,%s,'{\"family\": \"swing\"}'::jsonb) on conflict do nothing", (d, d, d))
+                    "values ('TB','SW_BASE_BREAKOUT',%s,'FIRED',%s,'live_ui',100,95,95,110,95,40,5,100,%s,'{\"family\": \"swing\", \"open_air\": true}'::jsonb) on conflict do nothing", (d, d, d))
     conn.commit()
     from surge_setup_v2 import edge_meter as EM
     em = EM.update(conn, ctx, len(ctx.panels.cal) - 1)
@@ -238,6 +296,8 @@ if conn is not None:
     perf = pay.get("setup_v2_performance") or {}
     check("e2e", "payload carries the performance dashboard (groups with n, net R vs controls, no verdict under 30)",
           perf.get("groups") and perf["groups"][0]["family"] == "all" and "no verdict" in perf["groups"][0]["verdict"], str(perf.get("groups")))
+    check("e2e", "R-165: open-air trades are measured on their own (a 'targets / open air' group on the Performance page)",
+          any(g["family"] == "targets" and g["setup"] == "open air" and g["n"] == 1 for g in perf.get("groups") or []), str([(g["family"], g["setup"]) for g in perf.get("groups") or []]))
     check("e2e", "the performance view slice serves it; other views do not", RI.slice_payload(pay, "performance")["setup_v2_performance"] and RI.slice_payload(pay, "desk")["setup_v2_performance"] is None)
     fr = pay["setup_v2_fired"][0] if pay["setup_v2_fired"] else {}
     check("e2e", "a fired Swing-family trade is on the page with the ladder columns", fr.get("setup") == "SW_BASE_BREAKOUT" and "rung" in fr, str(sorted(fr)[:8]))

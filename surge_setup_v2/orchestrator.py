@@ -72,11 +72,11 @@ def _unified_armed(name: str, cand: dict, b, t: int, info: dict, P) -> dict:
     """R-163 (SURGE_UNIFIED=on): structural levels only, the three-tier tree, conviction. Sizing is the user's: size_r is None."""
     h = SPEC[name]["h"]
     own = [(cand["t1_struct"], cand.get("t1_name") or "setup structural target")] if cand.get("t1_struct") is not None else []
-    pool = U.structural_levels(b, P, t, cand["entry"], own)
+    pool, proj = U.target_pools(b, P, t, cand["entry"], own)                              # R-165: off = structural_levels(...) exactly
     R = cand["entry"] - cand["stop"]
     cand["no_overhead"] = (not any(cand["entry"] < p <= cand["entry"] + R for p, _l in pool)) if R > 0 else None
     rsi = float(b.rsi14[t]) if fin(b.rsi14[t]) else None
-    lv = U.levels(cand["entry"], cand["stop"], h, SPEC[name]["min_rr"], pool, cand.get("leg"))
+    lv = U.levels(cand["entry"], cand["stop"], h, SPEC[name]["min_rr"], pool, cand.get("leg"), proj)
     dec = U.decide(cand, info, rsi, h)
     reasons = list(dec["decision_reasons"])
     if "reject" in lv:

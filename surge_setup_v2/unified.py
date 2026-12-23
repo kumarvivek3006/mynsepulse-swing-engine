@@ -35,6 +35,8 @@ TILT_CAP = 15.0
 WEIGHTS = {"near": {"rs": 52.5, "price_action": 47.5}, "medium": {"rs": 55.6, "price_action": 32.5, "accumulation": 11.9},
            "long": {"rs": 27.2, "technical": 40.1, "price_action": 32.8}}
 SUE_WINDOW_SESSIONS = 60
+TARGETS_SWITCH = "SURGE_U_TARGETS"   # R-165 (owner, 24 Dec 00:37-00:53 IST): off | v2. v2: a projection (measured move) is a reference target, never an R:R gate
+PROJECTION_WORDS = ("measured move", "extension")
 
 
 def on(env=None) -> bool:
@@ -72,7 +74,52 @@ def structural_levels(b, P, t: int, entry: float, own: list[tuple[float, str]] |
     return out
 
 
-def levels(entry: float, stop: float, horizon_sessions: int, min_rr: float | None, pool: list[tuple[float, str]], leg: tuple | None = None) -> dict:
+
+# ---------------------------------------------------------------------------------------------- R-165 targets: supply vs projection
+def targets_v2(env=None) -> bool:
+    """R-165 (owner, 24 Dec 2026 00:37 IST: "if stock is trending upward like URBANCO, T1 is < 1.0R and has potential to go beyond the all-time high. How are
+    we going to catch those moves if we reject such setups on R:R?"). v2: only real SUPPLY (confirmed swing highs, the 52-week high) can reject a row on R:R.
+    A PROJECTION (the measured move of a real base, an extension) is a reference target: shown, never a reason to reject. Off = R-163 exactly."""
+    return ((os.environ if env is None else env).get(TARGETS_SWITCH, "off") or "off").strip().lower() == "v2"
+
+
+PULLBACK_ZONE_SWITCH = "SURGE_PULLBACK_ZONE"   # R-165 (owner, 24 Dec 2026 00:47-00:53 IST): off | on - the support-zone pullback (pullback.evaluate_zone)
+
+
+def pullback_zone_on(env=None) -> bool:
+    return ((os.environ if env is None else env).get(PULLBACK_ZONE_SWITCH, "off") or "off").strip().lower() == "on"
+
+
+def is_projection(label: str | None) -> bool:
+    return any(w in (label or "").lower() for w in PROJECTION_WORDS)
+
+
+def target_pools(b, P, t: int, entry: float, own: list[tuple[float, str]] | None = None, base_mm: bool = True):
+    """(supply pool, projection pool or None). Off: (structural_levels(... own), None), byte for byte the R-163 call. v2: the setup's own projection targets
+    leave the supply pool; the measured move of the stock's real base (find_base, audit R1/R2) is added to the projections for every setup."""
+    own = list(own or [])
+    if not targets_v2():
+        return structural_levels(b, P, t, entry, own), None
+    sup = [(p, l) for p, l in own if not is_projection(l)]
+    prj = [(p, f"{l} (projection)") for p, l in own if is_projection(l) and p is not None and fin(p)]
+    if base_mm:
+        try:
+            fb = find_base(b, P, t)
+        except Exception:                                                                # a base that cannot be read adds nothing; never invented
+            fb = None
+        if fb and fin(fb.get("measured_move")):
+            prj.append((float(fb["measured_move"]), f"measured move of the base {fb['pivot']:.2f} + {fb['pivot'] - fb['base_low']:.2f} (projection)"))
+    atr = float(b.atr14[t]) if fin(b.atr14[t]) else 0.0
+    floor = entry + MIN_GAP_ATR * atr
+    prj = sorted({round(float(p), 2): l for p, l in sorted(prj, key=lambda x: -x[0]) if p > floor}.items())
+    out: list[tuple[float, str]] = []
+    for p, l in prj:
+        if not out or p > out[-1][0] * 1.001:
+            out.append((p, l))
+    return structural_levels(b, P, t, entry, sup), out
+
+def levels(entry: float, stop: float, horizon_sessions: int, min_rr: float | None, pool: list[tuple[float, str]], leg: tuple | None = None,
+           proj: list[tuple[float, str]] | None = None) -> dict:
     """Entry / stop / targets from structure only. Returns reject (bad_levels | risk_over_limit_structure_too_far | rr_below_min_structural) or the levels.
     T1 = the first real level above the entry; T2 = the next one at least 0.5R above T1, else the 1.272 extension of the setup's own swing leg (L, H) when it lies above T1."""
     R = entry - stop
@@ -83,6 +130,8 @@ def levels(entry: float, stop: float, horizon_sessions: int, min_rr: float | Non
     base = {"risk_pct": round(risk, 3), "max_risk_pct": MAX_RISK_PCT[hb]}
     if risk > MAX_RISK_PCT[hb]:
         return {**base, "reject": "risk_over_limit_structure_too_far"}
+    if proj is not None:                                                                 # R-165 (SURGE_U_TARGETS=v2)
+        return _levels_v2(entry, R, base, min_rr, pool, proj, leg)
     if not pool:
         return {**base, "t1": None, "t1_rule": "open air: no structural level above, trail only", "t2": None, "t2_rule": None, "rr": None, "open_air": True}
     t1, t1_rule = pool[0]
@@ -100,6 +149,37 @@ def levels(entry: float, stop: float, horizon_sessions: int, min_rr: float | Non
             t2, t2_rule = x, "1.272 extension of the setup's swing leg"
     return {**base, "t1": round(t1, 4), "t1_rule": t1_rule, "t2": None if t2 is None else round(t2, 4), "t2_rule": t2_rule, "rr": round(rr, 3), "open_air": False}
 
+
+
+def _levels_v2(entry: float, R: float, base: dict, min_rr: float | None, pool: list, proj: list, leg: tuple | None) -> dict:
+    """R-165. Supply decides the R:R gate; projections never reject.
+    Supply above: T1 = the first supply level, min_rr applies to it; T2 = the next supply or projection at least 0.5R above T1, else the 1.272 extension.
+    No supply above (open air): T1 = the nearest projection, labelled a reference (no gate, R:R shown for information); T2 = the next projection 0.5R above it,
+    else the 1.272 extension; with no projection either, open air: trail only. The exit is the ladder in every case (no partials), so a run is never capped."""
+    def t2_after(t1: float, cands: list) -> tuple:
+        for p, lbl in sorted(cands):
+            if p >= t1 + T2_MIN_GAP_R * R:
+                return p, lbl
+        if leg is not None and leg[0] is not None and leg[1] is not None and leg[1] > leg[0]:
+            x = extension(float(leg[0]), float(leg[1]), 1.272)
+            if x >= t1 + T2_MIN_GAP_R * R:
+                return x, "1.272 extension of the setup's swing leg (projection)"
+        return None, None
+    if pool:
+        t1, t1_rule = pool[0]
+        rr = (t1 - entry) / R
+        if min_rr is not None and rr < min_rr:
+            return {**base, "reject": "rr_below_min_structural", "rr": round(rr, 3), "t1": round(t1, 4), "t1_rule": t1_rule}
+        t2, t2_rule = t2_after(t1, list(pool[1:]) + list(proj))
+        return {**base, "t1": round(t1, 4), "t1_rule": t1_rule, "t2": None if t2 is None else round(t2, 4), "t2_rule": t2_rule, "rr": round(rr, 3), "open_air": False,
+                "targets": "v2"}
+    if proj:
+        t1, lbl = proj[0]
+        t2, t2_rule = t2_after(t1, list(proj[1:]))
+        return {**base, "t1": round(t1, 4), "t1_rule": f"open air: {lbl}, a reference target, not a gate; trail with the ladder", "t2": None if t2 is None else round(t2, 4),
+                "t2_rule": t2_rule, "rr": round((t1 - entry) / R, 3), "open_air": True, "t1_projection": True, "targets": "v2"}
+    return {**base, "t1": None, "t1_rule": "open air: no structural level or projection above, trail only", "t2": None, "t2_rule": None, "rr": None, "open_air": True,
+            "targets": "v2"}
 
 def find_base(b, P, t: int, max_depth: float = 0.35, min_len: int = 10, max_len: int = 120, broken_within: int = 5) -> dict | None:
     """A base from real swing points (audit R1): the pivot is a confirmed swing high; the base is the range from it to today (intact) or to the breakout bar.
@@ -198,6 +278,8 @@ def tilts(c: dict, info: dict, rsi: float | None) -> tuple[float, list[str], lis
         add(2, "confirming candle")
     if c.get("no_overhead") is True:
         add(2, "no resistance within 1R")
+    if (c.get("confluence") or 0) >= 2:                                                  # R-165: support-zone pullback, two or more supports in the zone
+        add(2, f"support confluence ({c['confluence']} levels)")
     if rsi is not None and not (50.0 <= rsi <= 75.0):
         add(-2, f"RSI {rsi:.0f} outside 50-75")
         warn.append(f"RSI {rsi:.0f} outside 50-75 (warning, not a block)")

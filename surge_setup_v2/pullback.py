@@ -1,12 +1,19 @@
 """SETUP 5 PULLBACK (in a strong trend): after an advance of at least 8 % or 3 ATR, price pulls back to the 20 EMA on drying volume with an RSI reset, and a reversal candle prints there."""
 from __future__ import annotations
 import numpy as np
-from .definitions import fin, close_top, vol_ratio50, armed, forming, engulfing, hammer, strong_close, nearest_pivot_high_above
+from .definitions import fin, close_top, vol_ratio50, armed, forming, engulfing, hammer, strong_close, nearest_pivot_high_above, morning_star, piercing
 
 NAME = "PULLBACK"
+ZONE_ATR = 0.5                         # "somewhat close": within half a day's range of the support level
+FIB_RETRACE = (0.382, 0.5, 0.618)
+MAX_RETRACE = 0.786                    # deeper than this is a failed trend, not a pullback
+MIN_PULLBACK_ATR = 1.0                 # at least one ATR off the high, or it is noise
 
 
 def evaluate(b, t: int, P, x=None) -> dict | None:
+    from .unified import pullback_zone_on                                                # the switch is read in unified (this module stays pure)
+    if pullback_zone_on():
+        return evaluate_zone(b, t, P, x)
     atr = b.atr14[t]
     if not fin(atr, b.ema20[t]) or atr <= 0 or t < 240:
         return None
@@ -38,3 +45,122 @@ def evaluate(b, t: int, P, x=None) -> dict | None:
               "candle": c3, "hold": bool(b.c[t] >= b.ema20[t] - 0.5 * atr), "depth": round(float(depth), 3), "depth_atr": round(float(depth_atr), 2), "rsi_reset_min": round(rmin, 1), "dry_days": dry}
     return armed(NAME, b, t, b.l[t] - 0.5 * atr, nearest_pivot_high_above(b, P, t, b.h[t] * 1.0025) or (H if H > b.h[t] * 1.0025 else None), "prior 5-5 pivot high", (L, H),
                  b.l[t] - 0.5 * atr, checks, float(b.l[t]), swing_high=H)
+
+
+# ----------------------------------------------------------------------------------------------------------------------------------------------
+# R-165 (owner, 24 Dec 2026 00:47 IST): "is pullback only validated when the price touches 20 EMA? 1. Price doesn't exactly touch 20 EMA but somewhat close
+# to that, forms a reversal pattern and gets back into trend continuation. 2. Price touches the support level (I prefer fib pivot points), forms a reversal
+# candle like hammer and trend continues with next strong candle." Fib pivot points: weekly and monthly (owner 00:53 IST).
+# A support ZONE replaces the exact 20-EMA touch. Supports (point in time, all computed from bars <= t):
+#   the 20 EMA; the 50-day average; the 38.2 / 50 / 61.8 % retracements of the advance (real swing low -> the recent high);
+#   Fibonacci pivot points P / S1 / S2 of the previous completed WEEK and MONTH (P = (H + L + C) / 3; S1 = P - 0.382 (H - L); S2 = P - 0.618 (H - L));
+#   the old breakout level (the last confirmed swing high before the advance that price broke above: resistance turned support).
+# The reversal bar (or the bar before it) reaches within 0.5 ATR of a support and the close holds above it - 0.5 ATR. A reversal pattern is REQUIRED (hammer,
+# bullish engulfing, piercing line, morning star, inside-bar break, strong bullish close). Entry: buy-stop above the reversal bar's high (the next strong
+# candle confirms). Stop: under the lower of the reversal low and the support, - 0.5 ATR. Two or more supports in the zone = confluence (a conviction tilt).
+# ----------------------------------------------------------------------------------------------------------------------------------------------
+def _period_key(d, period: str):
+    days = d.astype("datetime64[D]")
+    if period == "week":
+        return days - ((days.astype("int64") + 3) % 7).astype("timedelta64[D]")            # the Monday of the week (1970-01-01 was a Thursday)
+    return days.astype("datetime64[M]")
+
+
+def fib_pivots(b, t: int, period: str) -> dict | None:
+    """Fibonacci pivot points of the previous COMPLETED week or month before bar t (never the period bar t sits in)."""
+    if t < 1:
+        return None
+    key = _period_key(b.date[:t + 1], period)
+    prev = key[key < key[t]]
+    if not len(prev):
+        return None
+    sel = np.where(key == prev.max())[0]
+    H, L, C = float(np.max(b.h[sel])), float(np.min(b.l[sel])), float(b.c[sel[-1]])
+    if not (fin(H, L, C) and H > L):
+        return None
+    pp = (H + L + C) / 3.0
+    r = H - L
+    return {"P": pp, "S1": pp - 0.382 * r, "S2": pp - 0.618 * r}
+
+
+def inside_break(b, t: int) -> bool:
+    """Bar t-1 inside bar t-2, and bar t closes above bar t-1's high."""
+    return bool(t >= 2 and b.h[t - 1] <= b.h[t - 2] and b.l[t - 1] >= b.l[t - 2] and b.c[t] > b.h[t - 1] and b.c[t] > b.o[t])
+
+
+def reversal(b, t: int, atr: float) -> str | None:
+    for nm, ok in (("bullish_engulfing", engulfing(b, t)), ("hammer", hammer(b, t)), ("morning_star", morning_star(b, t, atr)), ("piercing_line", piercing(b, t)),
+                   ("inside_bar_break", inside_break(b, t)), ("strong_bullish_close", strong_close(b, t, atr))):
+        if ok:
+            return nm
+    return None
+
+
+def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int) -> list[tuple[float, str]]:
+    out: list[tuple[float, str]] = []
+    if fin(b.ema20[t]):
+        out.append((float(b.ema20[t]), "20 EMA"))
+    if fin(b.sma50[t]):
+        out.append((float(b.sma50[t]), "50-day average"))
+    for f in FIB_RETRACE:
+        out.append((H - f * (H - L), f"{100 * f:.1f} % retracement"))
+    for per, nm in (("week", "weekly"), ("month", "monthly")):
+        fp = fib_pivots(b, t, per)
+        if fp:
+            out.extend((v, f"{nm} Fib pivot {k}") for k, v in fp.items())
+    olds = [int(k) for k in P.usable("swing", "high", hb) if lo_bar < k < hb and b.h[k] < H]
+    if olds:
+        k = olds[-1]
+        if any(b.c[q] > b.h[k] for q in range(k + 1, hb + 1)):
+            out.append((float(b.h[k]), "old breakout level"))
+    return [(v, n) for v, n in out if fin(v) and L < v < H]
+
+
+def evaluate_zone(b, t: int, P, x=None) -> dict | None:
+    atr = b.atr14[t]
+    if not fin(atr, b.ema20[t]) or atr <= 0 or t < 240:
+        return None
+    atr = float(atr)
+    hb = int(t - 20 + np.argmax(b.h[t - 20:t + 1]))
+    if hb >= t:
+        return None
+    k = hb
+    stack = all(fin(b.ema20[q], b.sma50[q], b.sma200[q]) and b.ema20[q] > b.sma50[q] > b.sma200[q] for q in range(k - 19, k + 1)) and b.sma50[k] > b.sma50[k - 20] and b.sma200[k] > b.sma200[k - 20]
+    if not stack:
+        return None
+    lo = P.last("swing", "low", t, before=hb)
+    if lo is None:
+        return None
+    L, H = float(b.l[lo]), float(b.h[hb])
+    if not (H / L - 1.0 >= 0.08 or H - L >= 3.0 * atr):
+        return None
+    sup = supports(b, t, P, L, H, int(lo), hb)
+    low2 = float(min(b.l[t - 1], b.l[t])) if t - 1 > hb else float(b.l[t])               # a two-bar reversal (engulfing, piercing) may hold its low on bar t-1
+    depth = (H - low2) / (H - L) if H > L else 0.0
+    depth_atr = (H - low2) / atr
+    if depth > MAX_RETRACE:
+        return None
+    hits = sorted(((v, n) for v, n in sup if low2 <= v + ZONE_ATR * atr and b.c[t] >= v - ZONE_ATR * atr), key=lambda z: -z[0])
+    below = sorted(((v, n) for v, n in sup if v < b.c[t]), key=lambda z: -z[0])
+    if not hits or depth_atr < MIN_PULLBACK_ATR:
+        if below and depth_atr < MIN_PULLBACK_ATR + 2.0:
+            v, n = below[0]
+            return forming(NAME, t, f"a pullback into a support zone (nearest: {n} {v:.2f})", swing_high=H, variant="zone", zone_support=round(v, 4), zone_name=n)
+        return None
+    rev = reversal(b, t, atr)
+    if rev is None:
+        v, n = hits[0]
+        return forming(NAME, t, f"a reversal candle at the support zone ({n} {v:.2f})", swing_high=H, variant="zone", zone_support=round(v, 4), zone_name=n)
+    zone_lo = min(v for v, _n in hits)
+    stop = min(low2, zone_lo) - 0.5 * atr
+    pb = range(hb + 1, t + 1)
+    rmin = float(np.nanmin(b.rsi14[hb + 1:t + 1]))
+    dry = sum(1 for q in pb if (vr := vol_ratio50(b, q)) is not None and vr < 0.8)
+    names = [n for _v, n in hits]
+    checks = {"trigger": bool(40.0 <= rmin <= 55.0), "volume": bool(dry >= 2), "close_quality": close_top(b, t, 0.30), "candle": True, "hold": True,
+              "depth": round(float(depth), 3), "depth_atr": round(float(depth_atr), 2), "rsi_reset_min": round(rmin, 1), "dry_days": dry, "reversal": rev,
+              "supports": names, "confluence": len(names)}
+    t1 = nearest_pivot_high_above(b, P, t, b.h[t] * 1.0025) or (H if H > b.h[t] * 1.0025 else None)
+    return armed(NAME, b, t, stop, t1, "prior 5-5 pivot high", (L, H), stop, checks, float(zone_lo), swing_high=H, variant="zone", confluence=len(names),
+                 zone_support=round(float(hits[0][0]), 4), zone_name=hits[0][1], reversal=rev,
+                 stop_basis="the lower of the reversal low and the support zone - 0.5 ATR")

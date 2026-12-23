@@ -21,14 +21,24 @@ DDL = ["""create table if not exists surge_edge_meter (
            symbol text not null, setup text not null, setup_date date not null, family text, fill_date date not null, fill_price real not null, stop0 real not null,
            controls jsonb, state text, exit_date date, trade_gross_r real, trade_net_r real, ctrl_net_r real, diff_r real, marked_on date, updated_at timestamptz not null default now(),
            primary key (symbol, setup, setup_date))""",
-       "alter table surge_edge_meter enable row level security"]
+       "alter table surge_edge_meter enable row level security",
+       "alter table surge_edge_meter add column if not exists open_air boolean",          # R-165: open-air trades measured on their own (owner 24 Dec 00:53 IST)
+       "alter table surge_edge_meter add column if not exists variant text"]             # R-165: e.g. the pullback's support-zone variant
+
+
+_ENSURED = False
 
 
 def ensure(conn) -> None:
+    """Once per process (R-165: repeated 'alter table' takes an ACCESS EXCLUSIVE lock each time)."""
+    global _ENSURED
+    if _ENSURED:
+        return
     with conn.cursor() as cur:
         for q in DDL:
             cur.execute(q)
     conn.commit()
+    _ENSURED = True
 
 
 def _idx(b, day) -> int | None:
@@ -100,18 +110,21 @@ def update(conn, ctx, i: int) -> dict:
             ret = float(bc.c[k]) / float(cc["entry_close"]) - 1.0
             cn.append(ret * float(fill) / R - COST_FRAC * float(fill) / R)
         cnet = float(np.mean(cn)) if cn else None
-        fam = None
+        fam = oa = var = None
         try:
             dd = det if isinstance(det, dict) else (json.loads(det) if isinstance(det, str) else {})
             fam = dd.get("family")
+            oa = None if dd.get("open_air") is None else bool(dd.get("open_air"))
+            var = dd.get("variant")
         except Exception:                                                              # noqa: BLE001
             fam = None
         with conn.cursor() as cur:
-            cur.execute("insert into surge_edge_meter (symbol, setup, setup_date, family, fill_date, fill_price, stop0, controls, state, exit_date, trade_gross_r, trade_net_r, ctrl_net_r, diff_r, marked_on) "
-                        "values (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s) on conflict (symbol, setup, setup_date) do update set state = excluded.state, exit_date = excluded.exit_date, "
-                        "trade_gross_r = excluded.trade_gross_r, trade_net_r = excluded.trade_net_r, ctrl_net_r = excluded.ctrl_net_r, diff_r = excluded.diff_r, marked_on = excluded.marked_on, updated_at = now()",
+            cur.execute("insert into surge_edge_meter (symbol, setup, setup_date, family, fill_date, fill_price, stop0, controls, state, exit_date, trade_gross_r, trade_net_r, ctrl_net_r, diff_r, marked_on, open_air, variant) "
+                        "values (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict (symbol, setup, setup_date) do update set state = excluded.state, exit_date = excluded.exit_date, "
+                        "trade_gross_r = excluded.trade_gross_r, trade_net_r = excluded.trade_net_r, ctrl_net_r = excluded.ctrl_net_r, diff_r = excluded.diff_r, marked_on = excluded.marked_on, "
+                        "open_air = coalesce(surge_edge_meter.open_air, excluded.open_air), variant = coalesce(surge_edge_meter.variant, excluded.variant), updated_at = now()",
                         (sym, setup, sd, fam, fd, fill, stop0, json.dumps(ctrls), state, xd, round(g, 4), round(net, 4), None if cnet is None else round(cnet, 4),
-                         None if cnet is None else round(net - cnet, 4), ctx.panels.cal[i].date()))
+                         None if cnet is None else round(net - cnet, 4), ctx.panels.cal[i].date(), oa, var))
         marked += 1
     conn.commit()
     out = {"rows": len(rows), "controls_added": added, "marked": marked}
@@ -125,8 +138,10 @@ def summary(conn) -> dict:
         cur.execute("select to_regclass('surge_edge_meter')")
         if cur.fetchone()[0] is None:
             return {"groups": [], "rows": [], "note": "no fired trade yet"}
-        cur.execute("select symbol, setup, setup_date, family, fill_date, fill_price, stop0, state, exit_date, trade_gross_r, trade_net_r, ctrl_net_r, diff_r, marked_on, controls "
-                    "from surge_edge_meter order by fill_date desc, symbol")
+        cur.execute("select count(*) from information_schema.columns where table_name = 'surge_edge_meter' and column_name in ('open_air', 'variant') and table_schema = current_schema()")
+        extra = ", open_air, variant" if cur.fetchone()[0] == 2 else ", null::boolean as open_air, null::text as variant"   # R-165 columns arrive with the next scan
+        cur.execute("select symbol, setup, setup_date, family, fill_date, fill_price, stop0, state, exit_date, trade_gross_r, trade_net_r, ctrl_net_r, diff_r, marked_on, controls" + extra +
+                    " from surge_edge_meter order by fill_date desc, symbol")
         cols = [c.name for c in cur.description]
         rows = [dict(zip(cols, r)) for r in cur.fetchall()]
     for r in rows:
@@ -135,7 +150,12 @@ def summary(conn) -> dict:
         r["controls"] = [c.get("symbol") for c in (r["controls"] if isinstance(r["controls"], list) else json.loads(r["controls"] or "[]"))]
     groups = {}
     for r in rows:
-        for key in (("all", "all"), (r["family"] or "setup", "all"), (r["family"] or "setup", r["setup"])):
+        keys = [("all", "all"), (r["family"] or "setup", "all"), (r["family"] or "setup", r["setup"])]
+        if r.get("open_air") is not None:                                                 # R-165: do open-air trades pay?
+            keys.append(("targets", "open air" if r["open_air"] else "supply above"))
+        if r.get("variant"):
+            keys.append(("variant", f"{r['setup']} {r['variant']}"))
+        for key in keys:
             g = groups.setdefault(key, {"family": key[0], "setup": key[1], "open": 0, "closed": 0, "trade_net": [], "ctrl_net": [], "diff": [], "wins": 0})
             g["open" if r["state"] == "FIRED" else "closed"] += 1
             if r["trade_net_r"] is not None:

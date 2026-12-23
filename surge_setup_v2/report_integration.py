@@ -176,9 +176,8 @@ def read_payload(conn, days: int = 5) -> dict:
         cols = ("symbol", "setup", "setup_date", "state", "as_of", "entry", "stop0", "stop_now", "t1", "t2", "inval", "rr", "size_r", "soft_score", "horizon", "valid", "sessions_waited",
                 "fired_at", "fired_price", "fire_source", "fill_price", "fill_kind", "fill_date", "t1_hit", "t2_hit", "sessions_held", "exit_price", "exit_reason", "exit_date", "realized_r", "reason", "detail")
         from . import unified as U
-        if U.on():                                                                       # R-163: ladder rung, best R so far, net R, the 15-minute flag
-            from . import watchlist_flow as WF
-            WF.ensure(conn)
+        from . import watchlist_flow as WF
+        if U.on() and WF.state_has_unified_cols(conn):                                   # R-163 columns; R-165: the read path never runs DDL (it deadlocked the scan)
             cols = cols + ("rung", "max_r", "net_r", "ltf_pending")
         cur.execute(f"select {', '.join(cols)}, updated_at from surge_setup_v2_state where setup = any(%s) and (state in ('ARMED', 'FIRED') or as_of >= current_date - %s) "
                     "order by updated_at desc, symbol", (vis, max(days, 60)))

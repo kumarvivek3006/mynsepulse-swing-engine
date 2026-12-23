@@ -104,8 +104,8 @@ def finish(cand: dict, b, t: int, P, info: dict) -> dict:
     entry = cand.get("entry") if cand["stage"] == "ARMED" else cand.get("entry_probable")
     if entry is None or cand["stage"] == "REJECTED":
         return cand
-    pool = U.structural_levels(b, P, t, entry, [(cand["t1_struct"], cand["t1_name"])])
-    lv = U.levels(entry, cand["stop"], cand["horizon"], MIN_RR, pool, cand["leg"])
+    pool, proj = U.target_pools(b, P, t, entry, [(cand["t1_struct"], cand["t1_name"])])  # R-165: off = structural_levels(...) exactly
+    lv = U.levels(entry, cand["stop"], cand["horizon"], MIN_RR, pool, cand["leg"], proj)
     R = entry - cand["stop"]
     cand["no_overhead"] = (not any(entry < p <= entry + R for p, _l in pool)) if R > 0 else None
     rsi = float(b.rsi14[t]) if fin(b.rsi14[t]) else None
@@ -118,6 +118,8 @@ def finish(cand: dict, b, t: int, P, info: dict) -> dict:
             pj.update({"t1": lv.get("t1"), "t2": None, "rr": lv.get("rr"), "risk_pct": lv.get("risk_pct"), "t1_rule": lv.get("t1_rule"), "note": lv["reject"]})
         else:
             pj.update({k: lv.get(k) for k in ("t1", "t2", "rr", "risk_pct", "t1_rule", "t2_rule", "open_air")})
+            if lv.get("t1_projection"):
+                pj["t1_projection"] = True
         cand["proj"] = pj
         if dec["tier0_fails"]:                                                           # R-163: a hard-gate failure on a forming row is Skipped too
             cand.update({"stage": "REJECTED", "reasons": list(dec["tier0_fails"])})

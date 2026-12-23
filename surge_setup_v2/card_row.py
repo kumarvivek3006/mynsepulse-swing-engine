@@ -109,6 +109,7 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
     h = int(c.get("horizon") or SPEC[c["setup"]]["h"])
     pj = c.get("proj") if c.get("stage") == "FORMING" and isinstance(c.get("proj"), dict) else None
     open_air = bool((pj or c).get("open_air"))
+    t1_proj = bool((pj or c).get("t1_projection"))                                         # R-165: open air with a reference projection as T1
     co = dec.get("core") or {}
     conv = c.get("conviction")
     tier_ = None if conv is None else ("A" if conv >= 70 else "B" if conv >= 55 else "C")
@@ -118,6 +119,10 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
         bs = c.get("base") or {}
         thesis = (f"{LABEL['SW_BASE_BREAKOUT']}: {c.get('swing_thesis') or 'Swing Desk candidate'}. Base {bs.get('length')} sessions, {100 * (bs.get('depth') or 0):.0f} % deep, "
                   f"pivot {bs.get('pivot', 0):.2f}{', tightening' if bs.get('tightening') else ''}" + (f", volume dry-up {bs.get('dry_up'):.2f}x" if bs.get('dry_up') is not None else "") + ".")
+    if c.get("variant") == "zone" and c.get("zone_name"):                                 # R-165: the support-zone pullback says which support and which candle
+        thesis = (f"{LABEL['PULLBACK']} (support zone): price came within 0.5 ATR of the {c['zone_name']} ({c.get('zone_support'):.2f})"
+                  + (f" with a {str(c['reversal']).replace('_', ' ')}" if c.get("reversal") else ", waiting for a reversal candle")
+                  + (f"; supports in the zone: {', '.join((c.get('checks') or {}).get('supports') or [])}" if (c.get("checks") or {}).get("supports") else "") + ".")
     warn = dec.get("warnings") or []
     tilt_txt = "; ".join(dec.get("tilts") or [])
     t1b = (pj or c).get("t1_rule") or c.get("t1_name")
@@ -136,11 +141,15 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
     else:
         desk = "watch_only"
     sinfo = STRUCTURE.get(c["setup"], "")
+    if c.get("variant") == "zone":
+        sinfo = ("Pullback in a strong trend, support-zone version: after an advance, price pulls back into a support zone (20 EMA, 50-day average, 38.2-61.8 % "
+                 "retracement, weekly or monthly Fib pivot P / S1 / S2, or the old breakout level), comes within 0.5 ATR of it, holds, and prints a reversal candle; "
+                 "the buy-stop above that candle's high is the confirmation.")
     lb = {f"Structure: {LABEL.get(c['setup'], c['setup'])}": {"score": None, "note": sinfo + (f" This stock: {thesis}" if thesis else ""), "missing": []},
           "Decision tree": {"score": conv, "note": ("Tier 0 passed" if not dec.get("tier0_fails") else "Tier 0 failed: " + ", ".join(x.replace("t0_", "").replace("_", " ") for x in dec["tier0_fails"]))
                             + (f"; core {co.get('passed')} of 4 (" + ", ".join(f"{'✓' if v else '✗'} {k.replace('_', ' ')}" for k, v in (co.get('items') or {}).items()) + ")" if co else "")
                             + (f"; tilts: {tilt_txt}" if tilt_txt else "") + ("; WEAK: bottom third of today's rows" if c.get("weak") else "") + (f"; {'; '.join(warn)}" if warn else ""), "missing": []},
-          "Levels": {"score": None, "note": f"stop: {c.get('stop_basis') or STOP_BASIS.get(c['setup'])}; T1: {'open air, trail only' if open_air else t1b}" + (f"; T2: {(pj or c).get('t2_rule')}" if (pj or c).get('t2_rule') else "")
+          "Levels": {"score": None, "note": f"stop: {c.get('stop_basis') or STOP_BASIS.get(c['setup'])}; T1: {'open air, trail only' if open_air and not t1_proj else t1b}" + (f"; T2: {(pj or c).get('t2_rule')}" if (pj or c).get('t2_rule') else "")
                      + ("; probable levels: the setup bar has not formed yet" if pj is not None else ""), "missing": []},
           "Exit": {"score": None, "note": X.plan_text(h), "missing": []}}
     lb.update({k: {"score": v, "note": "Swing Desk layer score" if c.get("family") == "swing" or (info.get("layer_scores") or {}).get(k) is not None else "proxy", "missing": []}
@@ -152,7 +161,7 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
         "levels_projected": pj is not None, "levels_method": "probable (setup bar not formed yet)" if pj is not None else "structural",
         "score": conv, "tier": tier_, "actionable_tier": tier_, "size_note": None, "coverage_pct": None,
         "stop_basis": c.get("stop_basis") or STOP_BASIS.get(c["setup"]),
-        "t1_basis": "open air: no structural level above, trail only" if open_air else t1b, "t2_basis": (pj or c).get("t2_rule"),
+        "t1_basis": "open air: no structural level above, trail only" if open_air and not t1_proj else t1b, "t2_basis": (pj or c).get("t2_rule"),
         "trail_plan": X.plan_text(h),
         "key_thesis": thesis + (f" Conviction {conv:.0f} (composite {dec.get('composite')}; tilts: {tilt_txt})." if conv is not None else "") + (" WEAK: bottom third of today's rows." if c.get("weak") else ""),
         "arming_criteria_detail": co.get("items") or {}, "arming_criteria_met": co.get("passed"), "arming_criteria_total": 4 if co else None,
@@ -160,7 +169,7 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
         "exclusion_kind": "surge_tier_0" if any(r.startswith("t0_") for r in (c.get("reasons") or [])) else ("surge_core" if c.get("stage") == "REJECTED" else None),
         "layer_breakdown": lb, "size_multiple": 0 if desk == "watch_only" else None,
         "surge_unified": {"family": c.get("family"), "tier0_fails": dec.get("tier0_fails"), "core": co, "tilts": dec.get("tilts"), "tilt_points": dec.get("tilt_points"),
-                          "composite": dec.get("composite"), "conviction": conv, "weak": bool(c.get("weak")), "warnings": warn, "open_air": open_air, "probable": pj is not None,
+                          "composite": dec.get("composite"), "conviction": conv, "weak": bool(c.get("weak")), "warnings": warn, "open_air": open_air, "probable": pj is not None, **({"t1_projection": True} if t1_proj else {}),
                           "sue_decile": info.get("sue_decile"), "late": bool(c.get("late")), "swing_tier": c.get("swing_tier"), "swing_horizon": c.get("swing_horizon"), "desk_state": desk},
     })
     if warn and c.get("stage") != "REJECTED":
