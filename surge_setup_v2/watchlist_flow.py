@@ -278,7 +278,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
         except Exception:                                                               # noqa: BLE001
             log.exception("SURGE|SETUPV2|ERROR|%s", s)
     keep = ("level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
-            "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row")
+            "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row", "proj")
 
     def jd(c):
         return json.dumps({k: c.get(k) for k in keep if k in c}, default=lambda v: v.item() if hasattr(v, "item") else str(v))

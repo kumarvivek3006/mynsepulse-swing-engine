@@ -517,5 +517,40 @@ if conn is not None:
         cur.execute("drop schema sv2 cascade")
     conn.commit(); conn.close()
 
+print("R-162. projected levels for FORMING setups, and per-page slices")
+from surge_setup_v2 import projection as PJ
+from surge_setup_v2 import card_row as CR2
+from surge_setup_v2 import report_integration as RI2
+ZK = ("level", "zone", "pivot", "sweep_bar", "swing_high", "spring", "sc", "ar")
+for name in SETUPS:
+    rows, b, t, c = CAND[name]
+    fc = {"setup": name, "stage": "FORMING", "t": t, "waiting": "x", **{k: c[k] for k in ZK if k in c}}
+    pj = PJ.project(name, fc, b, t, Pivots(b))
+    atr = float(b.atr14[t])
+    exp_stop = {"BOS_RETEST": (fc.get("level") or 0) - 0.5 * atr, "BO_PULLBACK": (fc.get("pivot") or 0) - 0.5 * atr,
+                "ORDER_BLOCK": (fc["zone"][0] - 0.5 * atr) if fc.get("zone") else None, "FVG_FILL": (fc["zone"][0] - 0.5 * atr) if fc.get("zone") else None,
+                "WYCKOFF_ACC": (fc.get("spring") or 0) - atr}.get(name)
+    ok = pj is not None and pj["projected"] and pj["entry"] > pj["stop"] and (exp_stop is None or abs(pj["stop"] - exp_stop) < 1e-3) and (pj["t1"] is None or pj["t1"] > pj["entry"])
+    check("projection", f"{name}: projected entry above the stop, the setup's own stop rule, T1 above entry", ok, str(pj))
+    if pj is not None:
+        r = CR2.surge_row({**fc, "proj": pj}, b, t, {"stage": 2}, "X")
+        check("projection", f"{name}: the card carries the projected entry / stop / T1 / T2, labelled projected",
+              r["entry_price"] == pj["entry"] and r["stop_price"] == pj["stop"] and r["t1_price"] == pj["t1"] and r["levels_projected"] is True
+              and r["trigger_label"] == "Projected buy-stop" and "Projected levels: assumes the setup bar forms" in r["trigger_condition"], str(r["trigger_condition"]))
+rows, b, t, c = CAND["BOS_RETEST"]
+check("projection", "an unknown zone gives no projection (never invented levels)", PJ.project("BOS_RETEST", {"setup": "BOS_RETEST", "stage": "FORMING"}, b, t, Pivots(b)) is None)
+r0 = CR2.surge_row({"setup": "BOS_RETEST", "stage": "FORMING", "t": t, "waiting": "x", "level": 1.0}, b, t, {"stage": 2}, "X")
+check("projection", "a FORMING row without a projection keeps empty levels", r0["entry_price"] is None and r0["levels_projected"] is False)
+fo = O.scan_symbol(b, t - 1, ALL_PASS, ["BOS_RETEST", "ORDER_BLOCK", "PULLBACK", "FVG_FILL"], Pivots(b))
+check("projection", "the scan never turns a projection into an entry (FORMING rows have no entry key)", all("entry" not in x for x in fo if x["stage"] == "FORMING"), str([x.get("stage") for x in fo]))
+full = {k: ([{"a": 1}] if k.startswith("setup_v2_") and k not in RI2._META and k not in ("setup_v2_daily",) else v) for k, v in
+        {**{k: None for k in RI2._META}, "setup_v2_armed": 0, "setup_v2_fired": 0, "setup_v2_closed": 0, "setup_v2_forming": 0, "setup_v2_rejected": 0, "setup_v2_skipped": 0, "setup_v2_activity": 0, "setup_v2_daily": [{"d": 1}]}.items()}
+d = RI2.slice_payload(full, "desk")
+check("views", "desk view: armed and fired rows only, other lists empty, meta kept", d["setup_v2_armed"] and d["setup_v2_fired"] and d["setup_v2_forming"] == [] and d["setup_v2_rejected"] == []
+      and d["setup_v2_daily"] == [] and all(k in d for k in RI2._META) and d["setup_v2_view"] == "desk", str(d))
+check("views", "forming / skipped / open views keep their own lists", RI2.slice_payload(full, "forming")["setup_v2_forming"] and RI2.slice_payload(full, "skipped")["setup_v2_rejected"]
+      and RI2.slice_payload(full, "open")["setup_v2_closed"] and not RI2.slice_payload(full, "open")["setup_v2_armed"])
+check("views", "no view = the whole payload, unchanged", RI2.slice_payload(full, "") is full)
+
 print("\nper group:", COUNT)
 print(f"{PASS} passed, {FAIL} failed"); sys.exit(1 if FAIL else 0)

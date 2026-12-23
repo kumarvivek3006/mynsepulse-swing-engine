@@ -23,6 +23,20 @@ try:
 except ValueError:
     VIEW_CACHE_SECONDS = 20.0
 _VIEW_CACHE: dict = {}
+SV2_CACHE_SECONDS = 60                                                  # R-162: setup v2 payload shared for 60 s (it changes at most every 15 min)
+_SV2_CACHE: dict = {"lock": threading.Lock(), "at": 0.0, "days": None, "full": None, "bodies": {}}
+
+
+def _finite(x):
+    """NaN / infinity -> None, recursively (R-162)."""
+    import math
+    if isinstance(x, float):
+        return x if math.isfinite(x) else None
+    if isinstance(x, dict):
+        return {k: _finite(v) for k, v in x.items()}
+    if isinstance(x, list):
+        return [_finite(v) for v in x]
+    return x
 
 
 def register(app, require_internal_key, store=None):
@@ -150,23 +164,47 @@ def register(app, require_internal_key, store=None):
         return SL.build(rep, rows, fetch, extra_symbols=held)
 
     @app.get("/jobs/surge-setups-v2")
-    def surge_setups_v2_read(request: Request, days: int = 5):
-        """R-152: setup v2 forward-monitoring rows (setup_v2_* namespace). Rows only for live_ui setups with SURGE_SETUP_V2_UI=on. Display only: no order is ever placed."""
+    def surge_setups_v2_read(request: Request, days: int = 5, view: str = ""):
+        """R-152: setup v2 forward-monitoring rows (setup_v2_* namespace). Rows only for live_ui setups with SURGE_SETUP_V2_UI=on. Display only: no order is ever placed.
+        R-162: ?view= serves one page's slice (desk | open | forming | skipped | activity | health); no view = everything, as before. The whole payload is built at
+        most once per SV2_CACHE_SECONDS and shared by every caller, and each slice is serialised once (NaN refused, never sent)."""
+        import json
+        import time
+        from fastapi import Response
+        from fastapi.encoders import jsonable_encoder
         require_internal_key(request)
         from surge_setup_v2 import report_integration as SV2
-        from ingest import connect
-        conn = connect()
-        try:
-            return SV2.read_payload(conn, days)
-        finally:
-            conn.close()
+        v = (view or "").strip().lower()
+        if v and v not in SV2.VIEWS:
+            return Response(content=json.dumps({"error": f"unknown view {v}", "views": sorted(SV2.VIEWS)}), status_code=400, media_type="application/json")
+        with _SV2_CACHE["lock"]:
+            if _SV2_CACHE["full"] is None or time.monotonic() - _SV2_CACHE["at"] >= SV2_CACHE_SECONDS or _SV2_CACHE["days"] != days:
+                from ingest import connect
+                conn = connect()
+                try:
+                    _SV2_CACHE["full"] = SV2.read_payload(conn, days)
+                finally:
+                    conn.close()
+                _SV2_CACHE.update({"at": time.monotonic(), "days": days, "bodies": {}})
+            body = _SV2_CACHE["bodies"].get(v)
+            if body is None:
+                sl = SV2.slice_payload(_SV2_CACHE["full"], v)
+                try:
+                    body = json.dumps(sl, default=jsonable_encoder, allow_nan=False, separators=(",", ":")).encode()
+                except ValueError:                                    # a NaN / infinity in a row: sent as null and logged, never a broken page
+                    log.warning("SURGE|SETUPV2|READ non-finite number in view %r: sent as null", v or "all")
+                    body = json.dumps(_finite(jsonable_encoder(sl)), allow_nan=False, separators=(",", ":")).encode()
+                _SV2_CACHE["bodies"][v] = body
+        return Response(content=body, media_type="application/json")
 
     @app.post("/jobs/surge-setups-v2/scan")
     def surge_setups_v2_scan(request: Request):
         """R-152: run the setup v2 daily scan now (same job as the 19:50 IST slot). Refuses when every setup is off."""
         require_internal_key(request)
         from surge_setup_v2 import report_integration as SV2
-        return SV2.scan_job()
+        out = SV2.scan_job()
+        _SV2_CACHE["full"] = None                                             # the next read shows the new scan
+        return out
 
     @app.get("/jobs/surge-detectors")
     def surge_detectors_read(request: Request, days: int = 1):

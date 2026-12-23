@@ -4,6 +4,7 @@ from . import bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_p
 from .definitions import fin, resistances_above, SPEC
 from .gates import classify, levels, chase_ok, size
 from .pivot_detector import Pivots
+from .projection import project
 
 MODULES = {m.NAME: m for m in (bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_pullback, wyckoff_acc)}
 SWITCH_KEY = {"BOS_RETEST": "BOS_RETEST", "ORDER_BLOCK": "ORDER_BLOCK", "LIQUIDITY_SWEEP": "LIQUIDITY_SWEEP", "FVG_FILL": "FVG_FILL", "PULLBACK": "PULLBACK", "BO_PULLBACK": "BO_PULLBACK", "WYCKOFF_ACC": "WYCKOFF"}
@@ -25,6 +26,9 @@ def scan_symbol(b, t: int, info: dict, setups, P=None) -> list[dict]:
         if cand is None:
             continue
         if cand["stage"] == "FORMING":
+            pj = project(name, cand, b, t, P)                                          # R-162: display-only projected levels at the zone; never an entry
+            if pj is not None:
+                cand["proj"] = pj
             out.append(cand)
             continue
         bad = [k for k in ("entry", "stop", "atr", "close") if not fin(cand.get(k))]

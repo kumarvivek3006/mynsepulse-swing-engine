@@ -40,6 +40,10 @@ def surge_row(c: dict, b, t: int, info: dict, sector: str | None) -> dict:
     promo = c.get("promoters") or {}
     e, s = c.get("entry"), c.get("stop")
     t1, t2 = c.get("t1"), c.get("t2")
+    pj = c.get("proj") if stage_ == "FORMING" and isinstance(c.get("proj"), dict) else None    # R-162: projected levels for a FORMING setup (display only)
+    if pj is not None:
+        e, s, t1, t2 = pj.get("entry"), pj.get("stop"), pj.get("t1"), pj.get("t2")
+        c = {**c, "atr": pj.get("atr"), "rr": pj.get("rr"), "risk_pct": pj.get("risk_pct"), "t1_rule": pj.get("t1_rule")}
     R = (e - s) if (e is not None and s is not None) else None
     hi52 = float(max(b.h[max(0, t - 251):t + 1])); lo52 = float(min(b.l[max(0, t - 251):t + 1]))
     hi20, lo20 = float(max(b.h[max(0, t - 19):t + 1])), float(min(b.l[max(0, t - 19):t + 1]))
@@ -48,7 +52,8 @@ def surge_row(c: dict, b, t: int, info: dict, sector: str | None) -> dict:
     return {
         "symbol": c.get("symbol"), "horizon": horizon(setup), "status": "watchlist", "trigger_status": "pending", "fill_status": None, "fill_estimate": None,
         "trigger_date": None, "breakout_date": None, "fill_date": None, "trigger_price": e, "fill_price_estimate": e, "estimated_fill": e,
-        "trigger_label": "Buy-stop" if armed_ else None, "fill_label": None, "risk_pct_cap_violated": None, "risk_cap_pct": None,
+        "trigger_label": "Buy-stop" if armed_ else ("Projected buy-stop" if pj is not None else None), "levels_projected": pj is not None,
+        "projection_basis": pj.get("basis") if pj is not None else None, "fill_label": None, "risk_pct_cap_violated": None, "risk_cap_pct": None,
         "stop_distance": _r(R), "stop_atr": _r(R / c["atr"]) if (R is not None and c.get("atr")) else None,
         "t1_pct": _r(100 * (t1 / e - 1)) if (t1 and e) else None, "t2_pct": _r(100 * (t2 / e - 1)) if (t2 and e) else None,
         "score": _r(100 * (c.get("soft_score") or 0) / 1.25, 0) if c.get("soft_score") is not None else None, "tier": tier(sum(1 for v in promo.values() if v)) if promo else None,
@@ -56,11 +61,11 @@ def surge_row(c: dict, b, t: int, info: dict, sector: str | None) -> dict:
         "sector_name": sector, "sector_rank": None, "sector_n": None, "stage": info.get("stage"), "days_in_stage": None, "days_in_stage_capped": None,
         "key_thesis": " ".join([LABEL[setup] + ":", THESIS[setup]] + ([f"({', '.join(extras)})"] if extras else [])),
         "trigger_condition": (f"Buy-stop at {e:.2f} (setup bar high + 0.25 %), valid {c.get('valid', SPEC[setup]['valid'])} sessions" if armed_ and e else
-                              (c.get("waiting") and f"Waiting for {c['waiting']}") or ("Rejected: " + ", ".join(r.replace('_', ' ') for r in c.get("reasons") or []))),
+                              (c.get("waiting") and (f"Waiting for {c['waiting']}" + (f". Projected levels: {pj['basis']}" + (f" (projected {pj['note'].replace('_', ' ')})" if pj.get('note') else "") if pj is not None else ""))) or ("Rejected: " + ", ".join(r.replace('_', ' ') for r in c.get("reasons") or []))),
         "entry_price": e, "stop_price": s, "t1_price": t1, "t2_price": t2, "risk_pct": c.get("risk_pct"), "rr_to_t1": c.get("rr"),
         "rr_to_t2": _r((t2 - e) / R) if (t2 and e and R) else None, "atr14": _r(c.get("atr") or b.atr14[t]), "stop_basis": STOP_BASIS[setup],
         "trail_plan": f"Half off at T1 and the stop to entry; after T2 the rest trails at the highest high since T2 - 2 ATR; time stop {SPEC[setup]['h']} sessions",
-        "last_close": _r(close), "levels_method": "structural", "t1_basis": (c.get("t1_rule") or c.get("t1_name")), "t2_basis": "1.272 extension of the setup leg, else entry + 2R",
+        "last_close": _r(close), "levels_method": "projected" if pj is not None else "structural", "t1_basis": (c.get("t1_rule") or c.get("t1_name")), "t2_basis": "1.272 extension of the setup leg, else entry + 2R",
         "resistance_below_t1": [], "time_stop_sessions": SPEC[setup]["h"],
         "breakout_pivot": _r(c.get("level") or c.get("pivot")), "sessions_since_breakout": None, "extension_pct": _r(100 * (e / close - 1)) if e else None,
         "setup_state": "armed" if armed_ else ("forming" if stage_ == "FORMING" else "rejected"), "arming_criteria_met": sum(gates.values()) if gates else None,

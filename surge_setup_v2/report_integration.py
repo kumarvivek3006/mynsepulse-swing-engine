@@ -131,6 +131,27 @@ def schedule(scheduler, guarded, ist) -> None:
 
 
 # ------------------------------------------------------------------ route payload (setup_v2_* namespace)
+_META = ("setup_v2_engine", "setup_v2_ui", "setup_v2_switches", "setup_v2_visible_setups", "setup_v2_as_of", "setup_v2_heartbeat", "setup_v2_note")
+VIEWS = {                                                                              # R-162: what each Surge Desk page reads; every view carries the meta keys
+    "desk": ("setup_v2_armed", "setup_v2_fired"),
+    "open": ("setup_v2_fired", "setup_v2_closed"),
+    "forming": ("setup_v2_forming",),
+    "skipped": ("setup_v2_rejected", "setup_v2_skipped"),
+    "activity": ("setup_v2_activity", "setup_v2_daily", "setup_v2_closed"),
+    "health": ("setup_v2_daily",),
+}
+
+
+def slice_payload(full: dict, view: str = "") -> dict:
+    """One page's slice of read_payload(); the row lists it leaves out are sent empty (so an older site still reads every key). No view = everything."""
+    if not view:
+        return full
+    keep = set(_META) | set(VIEWS[view])
+    out = {k: (v if k in keep else ([] if isinstance(v, list) else v)) for k, v in full.items()}
+    out["setup_v2_view"] = view
+    return out
+
+
 def read_payload(conn, days: int = 5) -> dict:
     """What /surge/setups-v2 shows. Rows only for live_ui setups and only with SURGE_SETUP_V2_UI=on; shadow rows stay in the tables."""
     md = modes()
