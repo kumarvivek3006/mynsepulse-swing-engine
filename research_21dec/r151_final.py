@@ -18,10 +18,7 @@ def main(csv, evp, outdir):
     C = Controls(B, syms, P0.sector_of); RES = {}
     for name, req in base.items():
         L = select(EV, req); T = trades(B, L, "RR" in req)
-        tier_of = {(e["symbol"], e["setup"], e["t"]): e["tier"] for e in L}
-        for t in T:
-            j = next((e for e in L if e["symbol"] == t["symbol"] and e["setup"] == t["setup"] and str(B[t["symbol"]].date[t["k0"]]) == t["day"]), None)
-        # tier from the evaluation-day rank: map by symbol/setup via the select list order
+        # tier from the evaluation-day rank of the signal that produced the fill
         by = {}
         for e in L: by.setdefault((e["symbol"], e["setup"]), []).append(e)
         for t in T:
