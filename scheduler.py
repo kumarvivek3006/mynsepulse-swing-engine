@@ -829,6 +829,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("pead_scan not scheduled (live scheduler unaffected)")
 
+    try:                                              # 23 Dec 2026 (R-149): SUE earnings-surprise desk, long only, SHADOW rows and marks (sue_desk_shadow); SUE_DESK=off by default: nothing is scheduled
+        import sue_desk
+        sue_desk.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("sue_desk not scheduled (live scheduler unaffected)")
+
     try:                                              # 17 Dec 2026 (R-97): survivor-free price history from the NSE bhavcopy archive (whole months, arrays per security); nothing in the live report reads it; BHAV_ARCHIVE=off disables
         import bhav_archive
         bhav_archive.schedule(_scheduler, _guarded, IST)
