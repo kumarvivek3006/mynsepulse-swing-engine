@@ -36,6 +36,7 @@ DDL = ["""create table if not exists corp_announcements (
 _names_logged = False
 
 RULES = [  # (category, polarity, all-of word groups: each group is any-of)
+    ("regulatory_action", -1, [("action(s) initiated or orders passed", "actions initiated or orders passed", "action initiated or order passed"),]),   # NSE's Reg 30 subject for actions / orders by authorities (23 Dec live check)
     ("pledge_released", 1, [("pledge", "encumbrance"), ("release", "revocation", "revoked", "released")]),
     ("pledge_created", -1, [("pledge", "encumbrance"), ("creation", "created", "invocation", "invoked")]),
     ("promoter_buy", 1, [("promoter", "sast", "regulation 29", "acquisition of shares"), ("acqui", "purchase", "bought")]),

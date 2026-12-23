@@ -146,6 +146,7 @@ for subj, body, cat in (("Bagging/Receiving of orders/contracts", "The company h
                         ("Resignation", "Resignation of Chief Financial Officer", "management_exit"),
                         ("Disclosure under SAST", "Release of pledge on promoter shares", "pledge_released"),
                         ("Buyback", "Board approved buyback of equity shares", "buyback"),
+                        ("Action(s) initiated or orders passed", "Please find attached disclosure under Regulation 30", "regulatory_action"),
                         ("General", "Newspaper publication", "other")):
     got = CA.interpret(subj, body)["category"]
     check("news", f"'{subj}' -> {cat}", got == cat, got)
