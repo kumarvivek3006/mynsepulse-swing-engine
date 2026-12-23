@@ -60,6 +60,22 @@ def project(name: str, c: dict, b, t: int, P) -> dict | None:
             t1s = entry + 2.0 * R
         elif t1s is None or t1s <= entry:
             t1s = nearest_pivot_high_above(b, P, t, entry)
+        from . import unified as U
+        if U.on():                                                                       # R-163: probable levels from structure only (no R floors, no 2R Wyckoff target)
+            if name == "WYCKOFF_ACC":
+                t1s = None
+            own = [(t1s, "setup structural target")] if t1s is not None and t1s > entry else []
+            from .definitions import SPEC as _SPEC
+            lv = U.levels(entry, stop, _SPEC[name]["h"], _SPEC[name]["min_rr"], U.structural_levels(b, P, t, entry, own), leg)
+            lv.setdefault("t1", lv.get("t1")); lv.setdefault("t2", lv.get("t2"))
+            out = {"projected": True, "probable": True, "entry": entry, "stop": round(float(stop), 4), "zone_low": round(zl, 4), "atr": atr,
+                   "basis": f"probable: the setup bar forming at {zl:.2f} with a {SETUP_BAR_RANGE_ATR} ATR range; final levels are set by that bar"}
+            if "reject" in lv:
+                out.update({"t1": lv.get("t1"), "t2": None, "rr": lv.get("rr"), "risk_pct": lv.get("risk_pct", round(100 * R / entry, 3)), "t1_rule": lv.get("t1_rule"), "note": lv["reject"]})
+            else:
+                out.update({"t1": lv.get("t1"), "t2": lv.get("t2"), "rr": lv.get("rr"), "risk_pct": lv.get("risk_pct"), "t1_rule": lv.get("t1_rule"), "t2_rule": lv.get("t2_rule"),
+                            "open_air": lv.get("open_air")})
+            return out
         lv = levels(name, entry, stop, t1s, resistances_above(b, P, t, entry), leg)
         out = {"projected": True, "entry": entry, "stop": round(float(stop), 4), "zone_low": round(zl, 4), "atr": atr,
                "basis": f"assumes the setup bar forms at {zl:.2f} with a {SETUP_BAR_RANGE_ATR} ATR range; final levels are set by that bar"}

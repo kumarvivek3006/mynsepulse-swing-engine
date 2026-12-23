@@ -889,6 +889,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("postclose catch-up not scheduled (live scheduler unaffected)")
 
+    try:                                              # 23 Dec 2026 (R-163): NSE corporate announcements, shadow (CORP_ANN, default off)
+        import corp_announcements
+        corp_announcements.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("corp_announcements not scheduled (live scheduler unaffected)")
+
     try:                                              # 23 Dec 2026 (R-152): setup v2 forward monitoring (surge_setup_v2/); SURGE_SETUP_V2_ENGINE=off by default: nothing is scheduled
         from surge_setup_v2 import report_integration as SV2
         SV2.schedule(_scheduler, _guarded, IST)

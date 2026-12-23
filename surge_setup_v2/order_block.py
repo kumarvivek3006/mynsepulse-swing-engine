@@ -29,6 +29,11 @@ def evaluate(b, t: int, P, x=None) -> dict | None:
     if f is None:
         return None
     B, e, ih = f
+    from . import unified as U
+    if U.on():                                                                           # R-163 (audit R5): the impulse must break the last swing high before the block (displacement + BOS)
+        prev = [int(k) for k in P.usable("swing", "high", B) if k < B]
+        if not prev or not ih > float(b.h[prev[-1]]):
+            return None
     lo, hi = float(b.l[B]), float(b.h[B])
     inv = lo - 0.5 * float(atr)                                                         # the stop uses the setup-bar ATR, like every other setup
     if any(b.c[j] < inv for j in range(e + 1, t)):

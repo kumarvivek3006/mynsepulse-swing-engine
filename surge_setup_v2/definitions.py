@@ -20,6 +20,7 @@ SPEC = {
     "PULLBACK":        {"h": 60,  "base": 1.0, "cool": 15, "valid": 3, "min_rr": 1.5},
     "BO_PULLBACK":     {"h": 120, "base": 1.0, "cool": 15, "valid": 3, "min_rr": 1.5},
     "WYCKOFF_ACC":     {"h": 250, "base": 0.5, "cool": 30, "valid": 5, "min_rr": 1.5},
+    "SW_BASE_BREAKOUT": {"h": 40,  "base": 1.0, "cool": 10, "valid": 5, "min_rr": 1.5},       # R-163: Swing-family base breakout (SURGE_UNIFIED=on only; horizon per row: near 40 / medium 130)
 }
 
 

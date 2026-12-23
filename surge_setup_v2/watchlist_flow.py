@@ -39,7 +39,13 @@ DDL = [
     "alter table surge_setup_v2_state enable row level security",
     "alter table surge_pivots_v2 enable row level security",
     "alter table surge_setup_v2_heartbeat enable row level security",
+    # R-163 (SURGE_UNIFIED): ladder exits, net R, the 15-minute confirmation flag; nullable, unused while the switch is off
+    "alter table surge_setup_v2_state add column if not exists rung real",
+    "alter table surge_setup_v2_state add column if not exists max_r real",
+    "alter table surge_setup_v2_state add column if not exists net_r real",
+    "alter table surge_setup_v2_state add column if not exists ltf_pending boolean",
 ]
+LTF_SETUPS = ("BOS_RETEST", "ORDER_BLOCK", "FVG_FILL", "LIQUIDITY_SWEEP")           # R-163 (audit R4): the smart-money setups confirm on a 15-minute close above the buy-stop
 
 
 def ensure(conn) -> None:
@@ -54,6 +60,51 @@ def _d(x) -> date:
 
 
 # ------------------------------------------------------------------ per-symbol context
+def _advance_unified(row: dict, b, ks: list, out: dict) -> dict:
+    """R-163: one open row through the new daily bars. ARMED: a gap open more than 3 % above the buy-stop expires the row (not an entry, audit X1); the smart-money
+    setups fill only on a daily CLOSE at or above the buy-stop when the intraday monitor missed it (the daily form of the 15-minute confirmation); the others fill on
+    the high (the validated buy-stop). FIRED: exits.step (the Swing ladder, no partials, laggard-only time stop, net R); the fill bar closing below the stop exits."""
+    from . import exits as X
+    from .definitions import CHASE_MAX
+    ch_all: dict = {}
+    for k in ks:
+        r = {**row, **ch_all}
+        if r["state"] == ARMED:
+            e = float(r["entry"]); o, h, l, c = float(b.o[k]), float(b.h[k]), float(b.l[k]), float(b.c[k])
+            fill = None
+            if o >= e:
+                if o > e * CHASE_MAX:
+                    ch_all.update({"state": "EXPIRED", "reason": f"gapped {100 * (o / e - 1):.1f} % above the buy-stop: not an entry (chase limit 3 %)"})
+                    break
+                fill = (o, "gap_open")
+            elif h >= e and (r["setup"] not in LTF_SETUPS or c >= e):
+                fill = (e, "buy_stop" if r["setup"] not in LTF_SETUPS else "daily_close_confirmation")
+            if fill is not None:
+                ch_all.update({"state": FIRED, "fill_price": round(fill[0], 4), "fill_kind": fill[1], "fill_date": b.date[k].astype(object), "fire_source": "eod",
+                               "stop_now": r["stop0"], "rung": 0.0, "max_r": 0.0})
+                out["fired_eod"] += 1
+                fd = X.fill_day({**r, **ch_all}, b, k)
+                if fd is not None:
+                    ch_all.update({**fd, "exit_date": b.date[k].astype(object)}); out["closed"] += 1
+                    break
+                continue
+            if c < float(r["inval"]):
+                ch_all.update({"state": "INVALIDATED", "reason": "close below the invalidation level"}); break
+            waited = int(r.get("sessions_waited") or 0) + 1
+            if waited >= int(r["valid"]):
+                ch_all.update({"state": "EXPIRED", "sessions_waited": waited, "reason": f"no fill in {waited} sessions"}); break
+            ch_all["sessions_waited"] = waited
+        elif r["state"] == FIRED:
+            ch = X.step({**r, "stop_now": r.get("stop_now") or r["stop0"]}, b, k)
+            ch_all.update(ch)
+            if ch.get("state") == CLOSED:
+                ch_all["exit_date"] = b.date[k].astype(object); out["closed"] += 1
+                break
+        else:
+            break
+    return ch_all
+
+
 def regime_ok(ctx) -> bool | None:
     """R-134 Gate 1 on the last day: India VIX percentile < 70, index above a rising 200-day average, breadth > 50 % above their 200-day average."""
     import pandas as pd
@@ -89,7 +140,7 @@ def universe(ctx, i: int) -> list[str]:
     return [s for tv, s in rows[:UNIVERSE_N] if tv >= LIQ_CR]
 
 
-def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict | None = None) -> tuple[bool | None, dict]:
+def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict | None = None, sector: str | None = None) -> tuple[bool | None, dict]:
     """(quality for the Wyckoff gate / promoter, red flags). Sources, first non-missing wins: swing.fundamentals_quarterly / swing.shareholding, then the Upstox
     Analytics bodies (`up` = fundamentals_parse.summarise of this symbol). Quality = ROE > 12 and D/E < 1.5 and operating cash flow positive in the last two
     periods and, when the pledge is known, no pledge. A missing input leaves quality None (the Wyckoff gate then rejects with fundamentals_no_data)."""
@@ -101,6 +152,12 @@ def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict |
     last = rows[-1] if rows else {}
     roe = last.get("roce_pct") if last.get("roce_pct") is not None else up.get("roe")
     de = last.get("debt_equity") if last.get("debt_equity") is not None else up.get("de")
+    fin_co = False
+    if sector is not None:                                                              # R-163 (SURGE_UNIFIED, audit F2/F3): one ratio, and no D/E test for lenders
+        roe = up.get("roe") if up.get("roe") is not None else last.get("roce_pct")      # Upstox ROE first; the quarterly ROCE only when ROE is missing
+        fin_co = any(w in str(sector).lower() for w in ("financ", "bank", "nbfc", "insur"))
+        if fin_co:
+            de = 0.0                                                                     # leverage is the business of a lender: the D/E gate does not apply
     cfo_db = [r.get("operating_cashflow") for r in rows[-2:]]
     cfo = (all(x > 0 for x in cfo_db) if len(cfo_db) == 2 and all(x is not None for x in cfo_db) else up.get("cfo_pos2"))
     pledge = sh[-1].get("promoter_pledge_pct") if sh else None
@@ -162,8 +219,10 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     out = {"as_of": str(d), "stale": stale, "advanced": 0, "fired_eod": 0, "closed": 0, "expired": 0, "invalidated": 0, "new_armed": 0, "forming": 0, "rejected": 0, "universe": 0}
     # 1. advance open rows through the bars after their last update
     with conn.cursor() as cur:
-        cur.execute("select symbol, setup, setup_date, state, as_of, entry, stop0, stop_now, t1, t2, inval, horizon, valid, sessions_waited, fill_price, fill_date, t1_hit, t2_hit, banked_r, high_since_t2, sessions_held "
-                    "from surge_setup_v2_state where state in ('ARMED', 'FIRED')")
+        from . import unified as _U
+        extra = ", rung, max_r" if _U.on() else ""
+        cur.execute("select symbol, setup, setup_date, state, as_of, entry, stop0, stop_now, t1, t2, inval, horizon, valid, sessions_waited, fill_price, fill_date, t1_hit, t2_hit, banked_r, high_since_t2, sessions_held"
+                    + extra + " from surge_setup_v2_state where state in ('ARMED', 'FIRED')")
         cols = [c.name for c in cur.description]
         open_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
     for row in open_rows:
@@ -173,6 +232,19 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
         start = _d(row["fill_date"]) if (row["state"] == FIRED and row["fill_date"] is not None and _d(row["fill_date"]) > _d(row["as_of"])) else _d(row["as_of"])
         ks = [k for k in range(b.n) if b.date[k] > np.datetime64(start, "D") and b.date[k] <= day]
         ch_all = {}
+        if _U.on():
+            ch_all = {}
+            if row["state"] == FIRED and not int(row.get("sessions_held") or 0) and row.get("fill_date") is not None:
+                from . import exits as _X                                               # a monitor fill: its own bar was never checked (audit F4)
+                fk = [k for k in range(b.n) if b.date[k] == np.datetime64(_d(row["fill_date"]), "D")]
+                if fk:
+                    fd = _X.fill_day(row, b, fk[0])
+                    if fd is not None:
+                        ch_all = {**fd, "exit_date": b.date[fk[0]].astype(object)}; out["closed"] += 1
+                        ks = []
+            if not ch_all:
+                ch_all = _advance_unified(row, b, ks, out)
+            ks = []
         for k in ks:
             r = {**row, **ch_all}
             if r["state"] == ARMED:
@@ -232,17 +304,82 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
         cur.execute("select symbol, setup from surge_setup_v2_state where state in ('ARMED', 'FIRED')")
         busy = {(a, bb) for a, bb in cur.fetchall()}
     sig_rows, new_state, piv_rows = [], [], []
+    from . import unified as U
+    uni = U.on()
+    sw_rows, sue = {}, {}
+    if uni:                                                                              # R-163: the Swing Desk's candidates (read only) and the earnings-surprise deciles
+        from . import swing_family as SF
+        try:
+            sw_rows = SF.swing_rows(SF.load_report(conn))
+        except Exception:                                                               # noqa: BLE001
+            conn.rollback(); sw_rows = {}
+            log.exception("SURGE|SETUPV2|SWING report not readable: no Swing-family rows this scan")
+        try:
+            sue = U.sue_deciles(conn, sorted(set(names) | set(sw_rows)), d)
+        except Exception:                                                               # noqa: BLE001
+            conn.rollback(); sue = {}
+            log.exception("SURGE|SETUPV2|SUE deciles not readable: no earnings tilt / avoid this scan")
+        out["swing_candidates"] = len(sw_rows)
+        out["sue_scored"] = len(sue)
+    surv = getattr(ctx.data, "surveillance", None) if ctx.data is not None else None
+
+    def build_info(s, b, t, sec, fq, flags, ic):
+        info = {"regime": rg, "stage": stage(b, t), "weekly_up": weekly_up(b, t, ic), "sector_strong": None if srank is None or sec not in srank.index else bool(srank[sec] >= 0.5),
+                "rs_pct": float(P.rs_pct[s].iloc[i]) if s in P.rs_pct.columns and fin(P.rs_pct[s].iloc[i]) else None,
+                "ma_slopes": bool(b.sma50_up[t] and b.sma200_up[t]), "chart_pattern": bool((fin(b.atr_contr20[t]) and b.atr_contr20[t] < 0.85) or np.any(b.bb_squeeze[max(0, t - 9):t + 1])),
+                "fund_quality": fq, "red_flags": flags, "event_block": ev.get(s), "liquid": True}
+        if uni:
+            sa = surv.get(s) if isinstance(surv, dict) else None
+            on_list = False
+            if sa is not None and len(sa):
+                k = int(np.searchsorted(sa, day, side="right")) - 1
+                on_list = bool(k >= 0 and int((day - sa[k]).astype(int)) <= 7)
+            sw = sw_rows.get(s)
+            ls = SF.layer_scores(sw[2]) if sw else {}
+            info.update({"surveillance": on_list, "sue_decile": sue.get(s), "above_ema20": bool(fin(b.ema20[t]) and b.c[t] > b.ema20[t]),
+                         "below_falling_200": bool(fin(b.sma200[t], b.sma200[max(0, t - 20)]) and b.c[t] < b.sma200[t] and b.sma200[t] < b.sma200[max(0, t - 20)]),
+                         "layer_scores": ls, "smart_money": ls.get("smart_money"),
+                         "liquid": bool(fin(b.turnover20_cr[t]) and b.turnover20_cr[t] >= LIQ_CR)})
+        return info
+
+    def handle(s, cand, b, t, info, sec, mode):
+        cand["symbol"] = s
+        st_ = cand["stage"]
+        key = (s, cand["setup"])
+        if st_ == "ARMED" and stale:
+            cand.update({"stage": "REJECTED", "reasons": ["stale_bar_session_already_over"]})
+            st_ = "REJECTED"
+        if st_ == "ARMED":
+            la = last_arm.get(key)
+            if key in busy:
+                return
+            if la is not None and np.busday_count(np.datetime64(la, "D"), day) < SPEC[cand["setup"]]["cool"]:
+                return
+            new_state.append((s, cand, mode))
+            out["new_armed"] += 1
+        elif st_ == "FORMING":
+            out["forming"] += 1
+        else:
+            out["rejected"] += 1
+        sig_rows.append((s, cand, mode))
+        cards.append((cand, b, t, info, sec))
+    cards = []
     for s in names:
         b, t = ctx.bars(s), ctx.bi(s, i)
         try:
             Pv = Pivots(b)
             ic = ix.reindex([np.datetime64(x, "ns") for x in b.date]).ffill().to_numpy() if ix is not None else None
             sec = P.sector_of.get(s)
-            fq, flags = fundamentals_info(ctx, s, d, med, upf.get(s))
-            info = {"regime": rg, "stage": stage(b, t), "weekly_up": weekly_up(b, t, ic), "sector_strong": None if srank is None or sec not in srank.index else bool(srank[sec] >= 0.5),
-                    "rs_pct": float(P.rs_pct[s].iloc[i]) if s in P.rs_pct.columns and fin(P.rs_pct[s].iloc[i]) else None,
-                    "ma_slopes": bool(b.sma50_up[t] and b.sma200_up[t]), "chart_pattern": bool((fin(b.atr_contr20[t]) and b.atr_contr20[t] < 0.85) or np.any(b.bb_squeeze[max(0, t - 9):t + 1])),
-                    "fund_quality": fq, "red_flags": flags, "event_block": ev.get(s), "liquid": True}
+            fq, flags = fundamentals_info(ctx, s, d, med, upf.get(s), sector=sec if uni else None)
+            info = build_info(s, b, t, sec, fq, flags, ic)
+            if uni:
+                for cand in scan_symbol(b, t, info, list(setups_mode), Pv):
+                    handle(s, cand, b, t, info, sec, setups_mode[cand["setup"]])
+                for (lvl, kind), arr in Pv.p.items():
+                    for B in arr[arr >= max(0, t - 250)]:
+                        if B + Pv.n[lvl] <= t:
+                            piv_rows.append((s, b.date[B].astype(object), f"{lvl}_{kind}", float(b.h[B] if kind == "high" else b.l[B]), b.date[B + Pv.n[lvl]].astype(object)))
+                continue
             for cand in scan_symbol(b, t, info, list(setups_mode), Pv):
                 cand["symbol"] = s
                 try:
@@ -277,8 +414,34 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                         piv_rows.append((s, b.date[B].astype(object), f"{lvl}_{kind}", float(b.h[B] if kind == "high" else b.l[B]), b.date[B + Pv.n[lvl]].astype(object)))
         except Exception:                                                               # noqa: BLE001
             log.exception("SURGE|SETUPV2|ERROR|%s", s)
+    if uni and "SW_BASE_BREAKOUT" in setups_mode:
+        mode_sw = setups_mode["SW_BASE_BREAKOUT"]
+        for s, (hn, sec_name, row) in sw_rows.items():
+            try:
+                b = ctx.bars(s); t = ctx.bi(s, i)
+                if b is None or t is None or b.date[t] != day:
+                    continue
+                Pv = Pivots(b)
+                ic = ix.reindex([np.datetime64(x, "ns") for x in b.date]).ffill().to_numpy() if ix is not None else None
+                sec = P.sector_of.get(s)
+                fq, flags = fundamentals_info(ctx, s, d, med, upf.get(s), sector=sec)
+                info = build_info(s, b, t, sec, fq, flags, ic)
+                cand = SF.finish(SF.candidate(b, t, Pv, hn, row), b, t, Pv, info)
+                if cand["stage"] == "REJECTED" and info.get("liquid") is False:
+                    cand.setdefault("reasons", []).append("t0_illiquid")
+                handle(s, cand, b, t, info, sec, mode_sw)
+            except Exception:                                                           # noqa: BLE001
+                log.exception("SURGE|SETUPV2|SWING|ERROR|%s", s)
+    if uni:
+        U.weak_third([c for _s, c, _m in sig_rows if c["stage"] in ("ARMED", "FORMING")])
+        for cand, b, t, info, sec in cards:
+            try:
+                cand["surge_row"] = CR.surge_row(cand, b, t, info, sec)
+            except Exception:                                                           # noqa: BLE001
+                log.exception("SURGE|SETUPV2|card row %s %s", cand.get("symbol"), cand.get("setup"))
     keep = ("level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
-            "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row", "proj")
+            "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row", "proj",
+            "family", "decision", "conviction", "weak", "t2_rule", "open_air", "stop_basis", "base", "swing_horizon", "swing_tier", "swing_score", "swing_thesis", "late")
 
     def jd(c):
         return json.dumps({k: c.get(k) for k in keep if k in c}, default=lambda v: v.item() if hasattr(v, "item") else str(v))
@@ -292,7 +455,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
         for s, c, m in new_state:
             cur.execute("insert into surge_setup_v2_state (symbol, setup, setup_date, state, as_of, mode, entry, stop0, stop_now, t1, t2, inval, rr, size_r, soft_score, horizon, valid, detail) "
                         "values (%s,%s,%s,'ARMED',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb) on conflict do nothing",
-                        (s, c["setup"], d, d, m, c["entry"], c["stop"], c["stop"], c["t1"], c.get("t2"), c["inval"], c["rr"], c["size_r"], c["soft_score"], c["horizon"], c["valid"], jd(c)))
+                        (s, c["setup"], d, d, m, c["entry"], c["stop"], c["stop"], c.get("t1"), c.get("t2"), c["inval"], c.get("rr"), c.get("size_r"), c.get("soft_score"), c["horizon"], c["valid"], jd(c)))
         if names:
             cur.execute("delete from surge_pivots_v2 where symbol = any(%s)", (names,))
             cur.executemany("insert into surge_pivots_v2 (symbol, bar_date, kind, level, confirmed_date) values (%s,%s,%s,%s,%s) on conflict do nothing", piv_rows)
@@ -300,6 +463,14 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     out["by_setup"] = {n: {"armed": sum(1 for _, c, _m in new_state if c["setup"] == n), "forming": sum(1 for _, c, _m in sig_rows if c["setup"] == n and c["stage"] == "FORMING"),
                            "rejected": sum(1 for _, c, _m in sig_rows if c["setup"] == n and c["stage"] == "REJECTED")} for n in setups_mode}
     out["regime_ok"] = rg
+    if uni:
+        try:
+            from . import edge_meter as EM
+            out["edge_meter"] = EM.update(conn, ctx, i)
+        except Exception:                                                               # noqa: BLE001
+            conn.rollback()
+            log.exception("SURGE|SETUPV2|EDGE meter failed (signals unaffected)")
+        out["armed_by_family"] = {f: sum(1 for _s, c, _m in new_state if (c.get("family") or "setup") == f) for f in ("swing", "setup")}
     _beat(conn, "scan", out)
     log.info("SURGE|SETUPV2|SUMMARY %s", json.dumps(out, default=str))
     return out
@@ -322,7 +493,26 @@ def in_window(now: datetime) -> bool:
     return n.weekday() < 5 and dtime(9, 15) <= n.time() <= dtime(15, 30)
 
 
-def poll(conn, fetch_quotes, now: datetime, live_setups: list[str]) -> dict:
+def last_closed_15m(candles: list, now: datetime) -> float | None:
+    """Close of the latest COMPLETED 15-minute bar of today's session from Upstox intraday candles ([ts, o, h, l, c, v, oi], any order, any minute size). None when no bar has completed."""
+    n = now.astimezone(IST)
+    start = n.replace(hour=9, minute=15, second=0, microsecond=0)
+    done = int((n - start).total_seconds() // 900)                                     # buckets 0..done-1 are complete
+    if done <= 0:
+        return None
+    best = None
+    for cd in candles or []:
+        try:
+            ts = datetime.fromisoformat(str(cd[0])).astimezone(IST)
+        except Exception:                                                              # noqa: BLE001
+            continue
+        bk = int((ts - start).total_seconds() // 900)
+        if 0 <= bk < done and (best is None or ts > best[0]):
+            best = (ts, float(cd[4]))
+    return None if best is None else best[1]
+
+
+def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candles=None) -> dict:
     """ARMED rows of live_ui setups: LTP at or above entry -> FIRED (fill at the open when the day opened at or above entry, else at entry). Display only."""
     import surge_live as SL
     ensure(conn)
@@ -355,6 +545,11 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str]) -> dict:
     if rows and not ltp:
         _beat(conn, "poll", {**out, "error": "no quotes"})
         raise RuntimeError("setup v2 poll: ARMED rows but no quote came back")
+    from . import unified as _U
+    from .definitions import CHASE_MAX
+    uni = _U.on()
+    if uni:
+        out["expired_gap"], out["ltf_pending"] = [], []
     with conn.cursor() as cur:
         for sym, setup, sd, entry, _k in rows:
             p = ltp.get(sym)
@@ -362,8 +557,31 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str]) -> dict:
                 continue
             op = opens.get(sym.upper())
             fill, kind = (op, "gap_open") if (op is not None and op >= entry) else (entry, "buy_stop")
+            if uni:
+                if kind == "gap_open" and op > entry * CHASE_MAX:                       # R-163 (audit X1): a gap past the chase limit is not an entry
+                    cur.execute("update surge_setup_v2_state set state = 'EXPIRED', reason = %s, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'",
+                                (f"gapped {100 * (op / entry - 1):.1f} % above the buy-stop: not an entry (chase limit 3 %)", sym, setup, sd))
+                    out["expired_gap"].append(sym)
+                    continue
+                if setup in LTF_SETUPS and kind != "gap_open":                           # R-163 (audit R4): a completed 15-minute bar must close at or above the buy-stop
+                    c15 = None
+                    if fetch_candles is not None and _k:
+                        try:
+                            c15 = last_closed_15m(fetch_candles(_k), now)
+                        except Exception:                                              # noqa: BLE001
+                            log.exception("SURGE|SETUPV2|LTF candles %s", sym)
+                    if c15 is None or c15 < entry:
+                        cur.execute("update surge_setup_v2_state set ltf_pending = true, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'", (sym, setup, sd))
+                        out["ltf_pending"].append(sym)
+                        continue
+                    if c15 > entry * CHASE_MAX:
+                        cur.execute("update surge_setup_v2_state set state = 'EXPIRED', reason = %s, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'",
+                                    (f"15-minute close {100 * (c15 / entry - 1):.1f} % above the buy-stop: not an entry (chase limit 3 %)", sym, setup, sd))
+                        out["expired_gap"].append(sym)
+                        continue
+                    fill, kind = (c15, "ltf_15m_close")
             cur.execute("update surge_setup_v2_state set state = 'FIRED', fired_at = %s, fired_price = %s, fire_source = 'monitor', fill_price = %s, fill_kind = %s, fill_date = %s, "
-                        "stop_now = stop0, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'",
+                        "stop_now = stop0, updated_at = now()" + (", rung = 0, max_r = 0, ltf_pending = false" if uni else "") + " where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'",
                         (now, p, fill, kind, now.astimezone(IST).date(), sym, setup, sd))
             out["fired"].append({"symbol": sym, "setup": setup, "ltp": p, "entry": entry, "fill": fill})
             log.warning("SURGE|SETUPV2|FIRED %s %s ltp %s entry %s (display only: place the order yourself)", sym, setup, p, entry)

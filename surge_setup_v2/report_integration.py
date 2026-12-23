@@ -34,7 +34,9 @@ def setup_mode(name: str, env=None) -> str:
 
 
 def modes(env=None) -> dict:
-    return {n: setup_mode(n, env) for n in SETUPS}
+    from . import unified as U
+    names = SETUPS + (("SW_BASE_BREAKOUT",) if U.on(env) else ())                    # R-163: the Swing family joins under SURGE_UNIFIED=on (own override SURGE_SETUP_V2_SWING)
+    return {n: setup_mode(n, env) for n in names}
 
 
 def enabled(env=None) -> dict:
@@ -102,7 +104,9 @@ def poll_job() -> dict:
             store = TokenStore()
             if store.valid_token() is None:
                 raise RuntimeError("token_invalid")
-            return WF.poll(conn, UpstoxClient(store=store).quotes, now, live)
+            cl = UpstoxClient(store=store)
+            from . import unified as U
+            return WF.poll(conn, cl.quotes, now, live, fetch_candles=cl.intraday_today if U.on() else None)
         finally:
             conn.close()
     finally:
@@ -139,6 +143,7 @@ VIEWS = {                                                                       
     "skipped": ("setup_v2_rejected", "setup_v2_skipped"),
     "activity": ("setup_v2_activity", "setup_v2_daily", "setup_v2_closed"),
     "health": ("setup_v2_daily",),
+    "performance": ("setup_v2_fired", "setup_v2_closed", "setup_v2_performance"),          # R-163: the edge-meter dashboard
 }
 
 
@@ -147,7 +152,7 @@ def slice_payload(full: dict, view: str = "") -> dict:
     if not view:
         return full
     keep = set(_META) | set(VIEWS[view])
-    out = {k: (v if k in keep else ([] if isinstance(v, list) else v)) for k, v in full.items()}
+    out = {k: (v if k in keep else ([] if isinstance(v, list) else (None if k == "setup_v2_performance" else v))) for k, v in full.items()}
     out["setup_v2_view"] = view
     return out
 
@@ -170,6 +175,11 @@ def read_payload(conn, days: int = 5) -> dict:
             return out
         cols = ("symbol", "setup", "setup_date", "state", "as_of", "entry", "stop0", "stop_now", "t1", "t2", "inval", "rr", "size_r", "soft_score", "horizon", "valid", "sessions_waited",
                 "fired_at", "fired_price", "fire_source", "fill_price", "fill_kind", "fill_date", "t1_hit", "t2_hit", "sessions_held", "exit_price", "exit_reason", "exit_date", "realized_r", "reason", "detail")
+        from . import unified as U
+        if U.on():                                                                       # R-163: ladder rung, best R so far, net R, the 15-minute flag
+            from . import watchlist_flow as WF
+            WF.ensure(conn)
+            cols = cols + ("rung", "max_r", "net_r", "ltf_pending")
         cur.execute(f"select {', '.join(cols)}, updated_at from surge_setup_v2_state where setup = any(%s) and (state in ('ARMED', 'FIRED') or as_of >= current_date - %s) "
                     "order by updated_at desc, symbol", (vis, max(days, 60)))
         from . import card_row as CR
@@ -205,4 +215,20 @@ def read_payload(conn, days: int = 5) -> dict:
                 dd = det if isinstance(det, dict) else (json.loads(det) if isinstance(det, str) else {})
                 row = {"symbol": s, "setup": st, "stage": stg, "reasons": rs, "waiting": w, "entry": e, "stop": sp, "t1": t1, "rr": rr, "surge_row": dd.get("surge_row")}
                 out["setup_v2_forming" if stg == "FORMING" else "setup_v2_rejected"].append(row)
+    from . import unified as U
+    if U.on():
+        try:
+            from . import edge_meter as EM
+            out["setup_v2_performance"] = EM.summary(conn)
+        except Exception:                                                               # noqa: BLE001
+            conn.rollback()
+            log.exception("SURGE|SETUPV2|EDGE summary failed")
+            out["setup_v2_performance"] = {"groups": [], "rows": [], "note": "edge meter not readable"}
+        try:
+            import corp_announcements as CA
+            out["setup_v2_news"] = CA.status(conn)
+        except Exception:                                                               # noqa: BLE001
+            conn.rollback()
+            out["setup_v2_news"] = {"mode": "unavailable"}
+        out["setup_v2_unified"] = True
     return out

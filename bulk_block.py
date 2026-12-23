@@ -95,8 +95,13 @@ def store(conn, deals: list) -> int:
 def run_job() -> dict:
     if not enabled():
         return {"skipped": "BULK_BLOCK=off"}
-    if not RX._lock.acquire(blocking=False):
-        return {"skipped": "results_xbrl running"}
+    import time as _time
+    t0 = _time.monotonic()
+    while not RX._lock.acquire(blocking=False):                                         # R-163: wait for the XBRL job instead of skipping silently (23 Dec: the first run was lost)
+        if _time.monotonic() - t0 > 2700:
+            log.warning("BULK|SKIP the results_xbrl job held the shared NSE lock for 45 minutes: today's bulk / block files are skipped")
+            return {"skipped": "results_xbrl running for 45 minutes"}
+        _time.sleep(60)
     try:
         import ingest
         from nse_client import NSEClient

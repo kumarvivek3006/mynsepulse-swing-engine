@@ -8,13 +8,15 @@ from __future__ import annotations
 from .definitions import SPEC, fin
 
 LABEL = {"BOS_RETEST": "BOS retest", "ORDER_BLOCK": "Order block", "LIQUIDITY_SWEEP": "Liquidity sweep", "FVG_FILL": "FVG fill", "PULLBACK": "Pullback in a strong trend",
-         "BO_PULLBACK": "Breakout pullback", "WYCKOFF_ACC": "Wyckoff accumulation"}
+         "BO_PULLBACK": "Breakout pullback", "WYCKOFF_ACC": "Wyckoff accumulation", "SW_BASE_BREAKOUT": "Swing base breakout"}
 STOP_BASIS = {"BOS_RETEST": "retest bar low - 0.5 ATR", "ORDER_BLOCK": "order block low - 0.5 ATR", "LIQUIDITY_SWEEP": "sweep low - 0.5 ATR", "FVG_FILL": "gap bottom (bar 1 high) - 0.5 ATR",
-              "PULLBACK": "pullback bar low - 0.5 ATR", "BO_PULLBACK": "breakout pivot - 0.5 ATR", "WYCKOFF_ACC": "spring low - 1.0 ATR"}
+              "PULLBACK": "pullback bar low - 0.5 ATR", "BO_PULLBACK": "breakout pivot - 0.5 ATR", "WYCKOFF_ACC": "spring low - 1.0 ATR",
+              "SW_BASE_BREAKOUT": "base contraction low - 1.25 ATR"}
 THESIS = {"BOS_RETEST": "A confirmed 5-5 swing high broke on volume and the retest held above it.", "ORDER_BLOCK": "Price returned into the last down bar before a displacement impulse and reacted.",
           "LIQUIDITY_SWEEP": "A confirmed swing low was swept and reclaimed within three bars.", "FVG_FILL": "A strong-bar fair-value gap was filled halfway and a continuation bar closed strong.",
           "PULLBACK": "After a strong advance, price pulled back to the 20 EMA on drying volume with an RSI reset and a reversal candle.",
-          "BO_PULLBACK": "A tight base broke out on volume; the pivot retest held on low volume.", "WYCKOFF_ACC": "Selling climax, automatic rally, spring and reclaim, sign of strength, then a low-volume last point of support."}
+          "BO_PULLBACK": "A tight base broke out on volume; the pivot retest held on low volume.", "WYCKOFF_ACC": "Selling climax, automatic rally, spring and reclaim, sign of strength, then a low-volume last point of support.",
+          "SW_BASE_BREAKOUT": "A Swing Desk candidate with a base built from real swing points; buy-stop at the base pivot."}
 
 
 def horizon(setup: str) -> str:
@@ -49,7 +51,7 @@ def surge_row(c: dict, b, t: int, info: dict, sector: str | None) -> dict:
     hi20, lo20 = float(max(b.h[max(0, t - 19):t + 1])), float(min(b.l[max(0, t - 19):t + 1]))
     close = float(b.c[t])
     extras = [x for x in (c.get("candle") and f"candle: {c['candle'].replace('_', ' ')}", c.get("fib") and f"Fib {c['fib']} confluence") if x]
-    return {
+    row = {
         "symbol": c.get("symbol"), "horizon": horizon(setup), "status": "watchlist", "trigger_status": "pending", "fill_status": None, "fill_estimate": None,
         "trigger_date": None, "breakout_date": None, "fill_date": None, "trigger_price": e, "fill_price_estimate": e, "estimated_fill": e,
         "trigger_label": "Buy-stop" if armed_ else ("Projected buy-stop" if pj is not None else None), "levels_projected": pj is not None,
@@ -82,9 +84,57 @@ def surge_row(c: dict, b, t: int, info: dict, sector: str | None) -> dict:
         "exclusion_kind": "setup_v2_gate" if stage_ == "REJECTED" else None, "layer_breakdown": {},
         "triage": {"badge": None, "state": "core", "reason": None, "reasons": [], "distance_to_trigger_pct": _r(100 * (e / close - 1)) if e else None},
     }
+    from . import unified as _U
+    if _U.on():
+        return unified(row, c, b, t, info)
+    return row
 
 
-EXIT = {"stop": "stopped", "breakeven_stop": "stopped", "trail": "stopped", "time_stop": "time_stop"}
+def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
+    """R-163 (SURGE_UNIFIED=on): the card carries the decision tree, structural levels only, the real exit rule, conviction and the Swing Desk's layer scores."""
+    from . import exits as X, unified as U
+    dec = c.get("decision") or {}
+    h = int(c.get("horizon") or SPEC[c["setup"]]["h"])
+    pj = c.get("proj") if c.get("stage") == "FORMING" and isinstance(c.get("proj"), dict) else None
+    open_air = bool((pj or c).get("open_air"))
+    co = dec.get("core") or {}
+    conv = c.get("conviction")
+    tier_ = None if conv is None else ("A" if conv >= 70 else "B" if conv >= 55 else "C")
+    reasons = [r.replace("_", " ") for r in (c.get("reasons") or [])]
+    thesis = row["key_thesis"]
+    if c.get("family") == "swing":
+        bs = c.get("base") or {}
+        thesis = (f"{LABEL['SW_BASE_BREAKOUT']}: {c.get('swing_thesis') or 'Swing Desk candidate'}. Base {bs.get('length')} sessions, {100 * (bs.get('depth') or 0):.0f} % deep, "
+                  f"pivot {bs.get('pivot', 0):.2f}{', tightening' if bs.get('tightening') else ''}" + (f", volume dry-up {bs.get('dry_up'):.2f}x" if bs.get('dry_up') is not None else "") + ".")
+    warn = dec.get("warnings") or []
+    tilt_txt = "; ".join(dec.get("tilts") or [])
+    t1b = (pj or c).get("t1_rule") or c.get("t1_name")
+    row.update({
+        "horizon": "near" if h <= 40 else "medium" if h <= 130 else "long", "time_stop_sessions": h,
+        "trigger_label": "Buy-stop" if c.get("stage") == "ARMED" else ("Probable buy-stop" if pj is not None else None),
+        "levels_projected": pj is not None, "levels_method": "probable (setup bar not formed yet)" if pj is not None else "structural",
+        "score": conv, "tier": tier_, "size_multiple": None, "size_note": None, "coverage_pct": None,
+        "stop_basis": c.get("stop_basis") or STOP_BASIS.get(c["setup"]),
+        "t1_basis": "open air: no structural level above, trail only" if open_air else t1b, "t2_basis": (pj or c).get("t2_rule"),
+        "trail_plan": X.plan_text(h),
+        "key_thesis": thesis + (f" Conviction {conv:.0f} (composite {dec.get('composite')}; tilts: {tilt_txt})." if conv is not None else "") + (" WEAK: bottom third of today's rows." if c.get("weak") else ""),
+        "arming_criteria_detail": co.get("items") or {}, "arming_criteria_met": co.get("passed"), "arming_criteria_total": 4 if co else None,
+        "exhaustion_reasons": warn, "exhaustion_excluded_reason": ", ".join(reasons) if c.get("stage") == "REJECTED" else None,
+        "exclusion_kind": "surge_tier_0" if any(r.startswith("t0_") for r in (c.get("reasons") or [])) else ("surge_core" if c.get("stage") == "REJECTED" else None),
+        "layer_breakdown": {k: {"score": v, "note": "Swing Desk layer score" if c.get("family") == "swing" or (info.get("layer_scores") or {}).get(k) is not None else "proxy", "missing": []}
+                            for k, v in (dec.get("composite_inputs") or {}).items()},
+        "surge_unified": {"family": c.get("family"), "tier0_fails": dec.get("tier0_fails"), "core": co, "tilts": dec.get("tilts"), "tilt_points": dec.get("tilt_points"),
+                          "composite": dec.get("composite"), "conviction": conv, "weak": bool(c.get("weak")), "warnings": warn, "open_air": open_air, "probable": pj is not None,
+                          "sue_decile": info.get("sue_decile"), "late": bool(c.get("late")), "swing_tier": c.get("swing_tier"), "swing_horizon": c.get("swing_horizon")},
+    })
+    if warn and c.get("stage") != "REJECTED":
+        row["trigger_condition"] = (row.get("trigger_condition") or "") + " | " + "; ".join(warn)
+    if pj is not None and row.get("trigger_condition"):
+        row["trigger_condition"] = row["trigger_condition"].replace("Projected levels:", "Probable levels:")
+    return row
+
+
+EXIT = {"stop": "stopped", "breakeven_stop": "stopped", "trail": "stopped", "time_stop": "time_stop", "stop_gap": "stopped", "trail_gap": "stopped", "stop_fill_day_close": "stopped"}
 
 
 def surge_trade(st: dict, row: dict | None) -> dict:
@@ -98,10 +148,11 @@ def surge_trade(st: dict, row: dict | None) -> dict:
         "id": f"v2:{st['symbol']}:{st['setup']}:{st.get('setup_date')}", "origin": "auto", "badge": "algorithmic", "symbol": st["symbol"],
         "horizon": (row or {}).get("horizon"), "state": "CLOSED" if closed else "ACTIVE", "entry_date": st.get("fill_date"), "entry_price": e,
         "initial_stop": s0, "current_stop": st.get("stop_now") or s0, "current_t1": st.get("t1"), "current_t2": st.get("t2"), "initial_t1": st.get("t1"), "initial_t2": st.get("t2"),
-        "r_unit": _r(R), "rung": None, "t1_hit": bool(st.get("t1_hit")), "t2_hit": bool(st.get("t2_hit")), "sessions": held, "time_stop_sessions": h,
-        "last_bar_date": st.get("as_of"), "last_close": None, "r_now": None, "mfe_r": None, "mae_r": None,
+        "r_unit": _r(R), "rung": st.get("rung"), "t1_hit": bool(st.get("t1_hit")), "t2_hit": bool(st.get("t2_hit")), "sessions": held, "time_stop_sessions": h,
+        "last_bar_date": st.get("as_of"), "last_close": None, "r_now": None, "mfe_r": st.get("max_r"), "mae_r": None,
         "exit_date": st.get("exit_date"), "exit_price": st.get("exit_price"), "exit_reason": EXIT.get(st.get("exit_reason") or "") if closed else None,
-        "closed_r": st.get("realized_r"), "events": [], "trail_history": None, "quantity": None, "risk_rupees": None, "pnl_rupees": None,
+        "closed_r": st.get("net_r") if st.get("net_r") is not None else st.get("realized_r"), "closed_r_gross": st.get("realized_r"), "closed_r_net": st.get("net_r"),
+        "events": [], "trail_history": None, "quantity": None, "risk_rupees": None, "pnl_rupees": None,
         "time_stop": {"sessions": held, "limit": h, "remaining": (h - held) if h else None, "rule_met_to_stay": None, "text": None},
         "risk_pct": _r(100 * R / e) if (R and e) else None, "rr_to_t1": _r((st["t1"] - e) / R) if (R and st.get("t1")) else None,
         "rr_to_t2": _r((st["t2"] - e) / R) if (R and st.get("t2")) else None,
