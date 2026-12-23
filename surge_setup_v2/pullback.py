@@ -11,9 +11,12 @@ MIN_PULLBACK_ATR = 1.0                 # at least one ATR off the high, or it is
 
 
 def evaluate(b, t: int, P, x=None) -> dict | None:
-    from .unified import pullback_zone_on                                                # the switch is read in unified (this module stays pure)
-    if pullback_zone_on():
+    from .unified import pullback_zone_mode                                              # the switch is read in unified (this module stays pure)
+    mode = pullback_zone_mode()
+    if mode == "on":
         return evaluate_zone(b, t, P, x)
+    if mode == "v2":
+        return evaluate_zone(b, t, P, x, V2)
     atr = b.atr14[t]
     if not fin(atr, b.ema20[t]) or atr <= 0 or t < 240:
         return None
@@ -66,7 +69,7 @@ def _period_key(d, period: str):
     return days.astype("datetime64[M]")
 
 
-def fib_pivots(b, t: int, period: str) -> dict | None:
+def fib_pivots(b, t: int, period: str, full: bool = False) -> dict | None:
     """Fibonacci pivot points of the previous COMPLETED week or month before bar t (never the period bar t sits in)."""
     if t < 1:
         return None
@@ -80,7 +83,10 @@ def fib_pivots(b, t: int, period: str) -> dict | None:
         return None
     pp = (H + L + C) / 3.0
     r = H - L
-    return {"P": pp, "S1": pp - 0.382 * r, "S2": pp - 0.618 * r}
+    out = {"P": pp, "S1": pp - 0.382 * r, "S2": pp - 0.618 * r}
+    if full:                                                                             # R-166: in an uptrend the prior period's R levels are support too (ETERNAL 22 Dec: monthly R2)
+        out.update({"S3": pp - r, "R1": pp + 0.382 * r, "R2": pp + 0.618 * r, "R3": pp + r})
+    return out
 
 
 def inside_break(b, t: int) -> bool:
@@ -96,7 +102,15 @@ def reversal(b, t: int, atr: float) -> str | None:
     return None
 
 
-def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int) -> list[tuple[float, str]]:
+def rejection(b, t: int) -> bool:
+    """R-166 (owner 24 Dec 02:04 IST, ETERNAL 22 Dec): a rejection candle at support that is not a textbook hammer - lower wick >= 1.5x the body and >= 40 % of
+    the range, close in the upper half of the range."""
+    rng = float(b.h[t] - b.l[t])
+    body = abs(float(b.c[t] - b.o[t])); lower = float(min(b.o[t], b.c[t]) - b.l[t])
+    return bool(rng > 0 and lower >= 1.5 * body and lower >= 0.4 * rng and (b.c[t] - b.l[t]) / rng >= 0.5)
+
+
+def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int, full: bool = False) -> list[tuple[float, str]]:
     out: list[tuple[float, str]] = []
     if fin(b.ema20[t]):
         out.append((float(b.ema20[t]), "20 EMA"))
@@ -105,7 +119,7 @@ def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int) -> list[tup
     for f in FIB_RETRACE:
         out.append((H - f * (H - L), f"{100 * f:.1f} % retracement"))
     for per, nm in (("week", "weekly"), ("month", "monthly")):
-        fp = fib_pivots(b, t, per)
+        fp = fib_pivots(b, t, per, full)
         if fp:
             out.extend((v, f"{nm} Fib pivot {k}") for k, v in fp.items())
     olds = [int(k) for k in P.usable("swing", "high", hb) if lo_bar < k < hb and b.h[k] < H]
@@ -116,7 +130,35 @@ def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int) -> list[tup
     return [(v, n) for v, n in out if fin(v) and L < v < H]
 
 
-def evaluate_zone(b, t: int, P, x=None) -> dict | None:
+V1 = {"levels": "v1", "touch": "loose", "rejection": False, "confirm": False}           # R-165 as shipped (SURGE_PULLBACK_ZONE=on)
+# R-166 (SURGE_PULLBACK_ZONE=v2; owner 24 Dec 02:07 IST "yes please" to the replay of four changes): pivot R1-R3 and S3 as supports; the touched-and-held test;
+# a rejection candle (not a textbook hammer) counts, but needs the next candle to confirm it; a textbook reversal is entered on its own break.
+V2 = {"levels": "v2", "touch": "tight", "rejection": True, "confirm": "rejection_only"}
+
+
+def evaluate_zone(b, t: int, P, x=None, opts: dict | None = None) -> dict | None:
+    """opts (R-166): levels v1 (pivot P/S1/S2) | v2 (+ S3, R1-R3); touch loose (low at or under the level + 0.5 ATR, close above level - 0.5 ATR) | tight (low
+    within +/- 0.5 ATR of the level, close above it; the named support is the level nearest the low); rejection: also accept a rejection candle; confirm: the
+    reversal candle is bar t-1 and bar t confirms it (closes above its high), entry above bar t (the 'wait for the next candle' style, for the replay)."""
+    o = dict(V1, **(opts or {}))
+    if o["confirm"] == "rejection_only":                                                 # textbook reversal: enter on its break; a rejection candle needs the next candle
+        own = evaluate_zone(b, t, P, x, dict(o, confirm=False, rejection=False))
+        if own and own.get("stage") == "ARMED":
+            return own
+        conf = evaluate_zone(b, t, P, x, dict(o, confirm=True, rejection=True))
+        if conf and conf.get("reversal") == "rejection_candle":
+            return conf
+        return own
+    if o["confirm"]:
+        if t < 1:
+            return None
+        prev = evaluate_zone(b, t - 1, P, x, dict(o, confirm=False))
+        if not prev or prev.get("stage") != "ARMED" or not (b.c[t] > b.h[t - 1] and b.c[t] > b.o[t]):
+            return None
+        atr_t = float(b.atr14[t])
+        return armed(NAME, b, t, prev["stop"], prev["t1_struct"], prev["t1_name"], prev["leg"], prev["stop"], prev["checks"], prev.get("fib_anchor") or float(b.l[t - 1]),
+                     swing_high=prev.get("swing_high"), variant="zone_confirm", confluence=prev.get("confluence"), zone_support=prev.get("zone_support"),
+                     zone_name=prev.get("zone_name"), reversal=prev.get("reversal"), stop_basis=prev.get("stop_basis")) if atr_t > 0 else None
     atr = b.atr14[t]
     if not fin(atr, b.ema20[t]) or atr <= 0 or t < 240:
         return None
@@ -134,13 +176,16 @@ def evaluate_zone(b, t: int, P, x=None) -> dict | None:
     L, H = float(b.l[lo]), float(b.h[hb])
     if not (H / L - 1.0 >= 0.08 or H - L >= 3.0 * atr):
         return None
-    sup = supports(b, t, P, L, H, int(lo), hb)
+    sup = supports(b, t, P, L, H, int(lo), hb, o["levels"] == "v2")
     low2 = float(min(b.l[t - 1], b.l[t])) if t - 1 > hb else float(b.l[t])               # a two-bar reversal (engulfing, piercing) may hold its low on bar t-1
     depth = (H - low2) / (H - L) if H > L else 0.0
     depth_atr = (H - low2) / atr
     if depth > MAX_RETRACE:
         return None
-    hits = sorted(((v, n) for v, n in sup if low2 <= v + ZONE_ATR * atr and b.c[t] >= v - ZONE_ATR * atr), key=lambda z: -z[0])
+    if o["touch"] == "tight":                                                            # touched and held: the low within half an ATR of the level, the close above it
+        hits = sorted(((v, n) for v, n in sup if abs(low2 - v) <= ZONE_ATR * atr and b.c[t] > v), key=lambda z: abs(low2 - z[0]))
+    else:
+        hits = sorted(((v, n) for v, n in sup if low2 <= v + ZONE_ATR * atr and b.c[t] >= v - ZONE_ATR * atr), key=lambda z: -z[0])
     below = sorted(((v, n) for v, n in sup if v < b.c[t]), key=lambda z: -z[0])
     if not hits or depth_atr < MIN_PULLBACK_ATR:
         if below and depth_atr < MIN_PULLBACK_ATR + 2.0:
@@ -148,6 +193,8 @@ def evaluate_zone(b, t: int, P, x=None) -> dict | None:
             return forming(NAME, t, f"a pullback into a support zone (nearest: {n} {v:.2f})", swing_high=H, variant="zone", zone_support=round(v, 4), zone_name=n)
         return None
     rev = reversal(b, t, atr)
+    if rev is None and o["rejection"] and rejection(b, t):
+        rev = "rejection_candle"
     if rev is None:
         v, n = hits[0]
         return forming(NAME, t, f"a reversal candle at the support zone ({n} {v:.2f})", swing_high=H, variant="zone", zone_support=round(v, 4), zone_name=n)
@@ -161,6 +208,6 @@ def evaluate_zone(b, t: int, P, x=None) -> dict | None:
               "depth": round(float(depth), 3), "depth_atr": round(float(depth_atr), 2), "rsi_reset_min": round(rmin, 1), "dry_days": dry, "reversal": rev,
               "supports": names, "confluence": len(names)}
     t1 = nearest_pivot_high_above(b, P, t, b.h[t] * 1.0025) or (H if H > b.h[t] * 1.0025 else None)
-    return armed(NAME, b, t, stop, t1, "prior 5-5 pivot high", (L, H), stop, checks, float(zone_lo), swing_high=H, variant="zone", confluence=len(names),
+    return armed(NAME, b, t, stop, t1, "prior 5-5 pivot high", (L, H), stop, checks, float(zone_lo), swing_high=H, variant="zone" if o == V1 else "zone_v2", confluence=len(names),
                  zone_support=round(float(hits[0][0]), 4), zone_name=hits[0][1], reversal=rev,
                  stop_basis="the lower of the reversal low and the support zone - 0.5 ATR")

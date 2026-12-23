@@ -119,7 +119,7 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
         bs = c.get("base") or {}
         thesis = (f"{LABEL['SW_BASE_BREAKOUT']}: {c.get('swing_thesis') or 'Swing Desk candidate'}. Base {bs.get('length')} sessions, {100 * (bs.get('depth') or 0):.0f} % deep, "
                   f"pivot {bs.get('pivot', 0):.2f}{', tightening' if bs.get('tightening') else ''}" + (f", volume dry-up {bs.get('dry_up'):.2f}x" if bs.get('dry_up') is not None else "") + ".")
-    if c.get("variant") == "zone" and c.get("zone_name"):                                 # R-165: the support-zone pullback says which support and which candle
+    if str(c.get("variant") or "").startswith("zone") and c.get("zone_name"):                                 # R-165: the support-zone pullback says which support and which candle
         thesis = (f"{LABEL['PULLBACK']} (support zone): price came within 0.5 ATR of the {c['zone_name']} ({c.get('zone_support'):.2f})"
                   + (f" with a {str(c['reversal']).replace('_', ' ')}" if c.get("reversal") else ", waiting for a reversal candle")
                   + (f"; supports in the zone: {', '.join((c.get('checks') or {}).get('supports') or [])}" if (c.get("checks") or {}).get("supports") else "") + ".")
@@ -146,7 +146,7 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
     else:
         desk = "watch_only"
     sinfo = STRUCTURE.get(c["setup"], "")
-    if c.get("variant") == "zone":
+    if str(c.get("variant") or "").startswith("zone"):
         sinfo = ("Pullback in a strong trend, support-zone version: after an advance, price pulls back into a support zone (20 EMA, 50-day average, 38.2-61.8 % "
                  "retracement, weekly or monthly Fib pivot P / S1 / S2, or the old breakout level), comes within 0.5 ATR of it, holds, and prints a reversal candle; "
                  "the buy-stop above that candle's high is the confirmation.")

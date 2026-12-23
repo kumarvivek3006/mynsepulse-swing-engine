@@ -33,7 +33,7 @@ def _zone(name: str, c: dict, b, t: int, atr: float):
         return float(c["level"]), low - 0.5 * atr, None, (low, None)
     if name == "FVG_FILL" and c.get("zone"):
         glo, ghi = (float(x) for x in c["zone"]); return (glo + ghi) / 2.0, glo - 0.5 * atr, None, (None, None)
-    if name == "PULLBACK" and c.get("variant") == "zone" and fin(c.get("zone_support")):   # R-165: the support zone, not only the 20 EMA
+    if name == "PULLBACK" and str(c.get("variant") or "").startswith("zone") and fin(c.get("zone_support")):   # R-165: the support zone, not only the 20 EMA
         z = float(c["zone_support"]); H = c.get("swing_high"); return z, z - 0.5 * atr, (float(H) if fin(H) else None), (None, float(H) if fin(H) else None)
     if name == "PULLBACK" and fin(b.ema20[t]):
         z = float(b.ema20[t]); H = c.get("swing_high"); return z, z - 0.5 * atr, (float(H) if fin(H) else None), (None, float(H) if fin(H) else None)

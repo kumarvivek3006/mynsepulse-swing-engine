@@ -86,8 +86,14 @@ def targets_v2(env=None) -> bool:
 PULLBACK_ZONE_SWITCH = "SURGE_PULLBACK_ZONE"   # R-165 (owner, 24 Dec 2026 00:47-00:53 IST): off | on - the support-zone pullback (pullback.evaluate_zone)
 
 
+def pullback_zone_mode(env=None) -> str:
+    """off | on (R-165 as shipped) | v2 (R-166: pivot R1-R3 / S3 as supports, touched-and-held test, rejection candle with a confirming next candle)."""
+    v = ((os.environ if env is None else env).get(PULLBACK_ZONE_SWITCH, "off") or "off").strip().lower()
+    return v if v in ("on", "v2") else "off"
+
+
 def pullback_zone_on(env=None) -> bool:
-    return ((os.environ if env is None else env).get(PULLBACK_ZONE_SWITCH, "off") or "off").strip().lower() == "on"
+    return pullback_zone_mode(env) != "off"
 
 
 def is_projection(label: str | None) -> bool:

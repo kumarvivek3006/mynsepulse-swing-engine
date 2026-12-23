@@ -233,6 +233,24 @@ check("pullback", "no look-ahead: the same bar with six wild future bars appende
       and PB.fib_pivots(b_f, t_p, "week") == wp and PB.fib_pivots(b_f, t_p, "month") == mp, str(_zf and (_zf["entry"], _zf["stop"])))
 _tl = U.tilts({"confluence": 3, "checks": {}}, {}, 60.0)
 check("pullback", "two or more supports in the zone add a conviction tilt (never a gate)", any("support confluence" in w for w in _tl[1]), str(_tl))
+print("8d. R-166 zone v2: pivot R levels, touched-and-held, rejection candle needs a confirming candle (owner 24 Dec 02:04-02:08 IST)")
+_fp = PB.fib_pivots(b_p, t_p, "month", True)
+check("pullback", "full Fib pivot set: S3 and R1-R3 as well (prior-period R levels are support in an uptrend)", _fp and all(k in _fp for k in ("S3", "R1", "R2", "R3")) and _fp["R2"] > _fp["P"] > _fp["S3"], str(_fp))
+check("pullback", "v1 pivots unchanged (P / S1 / S2 only)", set(PB.fib_pivots(b_p, t_p, "month")) == {"P", "S1", "S2"}, "")
+os.environ["SURGE_PULLBACK_ZONE"] = "v2"; _z3 = PB.evaluate(b_p, t_p, P_p)
+check("pullback", "v2: the textbook pullback arms on its own reversal candle; the named support is the one nearest the low, and the low is within 0.5 ATR of it",
+      _z3 and _z3["stage"] == "ARMED" and _z3.get("variant") == "zone_v2" and abs(min(b_p.l[t_p], b_p.l[t_p - 1]) - _z3["zone_support"]) <= 0.5 * b_p.atr14[t_p] + 1e-9, str(_z3 and (_z3.get("zone_name"), _z3.get("zone_support"))))
+_rows_r = rows_p[:-1] + [(104.1, 104.35, 103.2, 104.05, 0.9e6)]                           # a rejection candle: long lower wick, small body, close in the upper half
+_br = S.bars(_rows_r); _tr = _br.n - 1; _Pr = Pivots(_br)
+_rej = PB.rejection(_br, _tr)
+_own = PB.evaluate_zone(_br, _tr, _Pr, None, dict(PB.V2, confirm=False, rejection=False))
+_v2r = PB.evaluate_zone(_br, _tr, _Pr, None, PB.V2)
+_rows_c = _rows_r + [(104.2, 105.6, 104.1, 105.5, 1.1e6)]                                 # the next candle closes above the rejection candle's high
+_bc = S.bars(_rows_c); _Pc = Pivots(_bc); _v2c = PB.evaluate_zone(_bc, _bc.n - 1, _Pc, None, PB.V2)
+check("pullback", "v2: a rejection candle alone does not arm (not a textbook reversal); the next candle closing above its high arms, entry above that candle",
+      _rej and not (_own and _own.get("stage") == "ARMED") and not (_v2r and _v2r.get("stage") == "ARMED")
+      and _v2c and _v2c["stage"] == "ARMED" and _v2c.get("reversal") == "rejection_candle" and abs(_v2c["entry"] - _bc.h[_bc.n - 1] * 1.0025) < 1e-6,
+      str((_rej, _own and _own.get("stage"), _v2r and _v2r.get("stage"), _v2c and (_v2c.get("stage"), _v2c.get("reversal")))))
 os.environ["SURGE_PULLBACK_ZONE"] = _ENV0["SURGE_PULLBACK_ZONE"]
 import inspect
 check("deadlock", "the page read path runs no schema change (R-165: 'alter table' on every read deadlocked the 23 Dec scan)", "ensure(" not in inspect.getsource(RI.read_payload), "")

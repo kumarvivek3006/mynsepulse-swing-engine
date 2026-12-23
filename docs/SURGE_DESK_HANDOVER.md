@@ -183,6 +183,12 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 
   Without 2023: old −0.085, zone +0.005. 2024-26: old −0.208 [−0.387, −0.015], zone +0.017. Top 1 % trimmed: zone +0.207. 396 of the 422 zone trades are trades the old rule never took. The zone version is no worse in any cut, so it went live; it is not proof of an edge. Script `/home/claude/r165/replay.py` (session workspace); the live record decides.
 
+**R-166 (`SURGE_PULLBACK_ZONE=v2`, live 24 Dec 2026), from the owner's ETERNAL chart:**
+- Supports also include the prior week / month Fib pivot **S3, R1, R2, R3** (in an uptrend the prior period's R levels are support; ETERNAL held monthly R2 393.70 on 22 Dec).
+- **Touched and held:** the reversal low within ± 0.5 ATR of the level and the close above it; the card names the level nearest the low.
+- **Rejection candle** (lower wick ≥ 1.5× body and ≥ 40 % of the range, close in the upper half) counts, but needs the next candle to close above its high; entry above that confirming candle. A textbook reversal (hammer, engulfing, piercing, morning star, inside-bar break, strong close) is still entered on its own break.
+- Replay (same data as R-165): R-165 +0.229R (n 422; 2024-26 +0.017); shipped v2 **+0.302R [+0.15, +0.46]** (n 613; ex-2023 +0.135; 2024-26 +0.069). Entering a rejection candle on its own break was +0.332R over 7 years but −0.149R in 2024-26, so it was not shipped.
+
 **States.**
 - FORMING → ARMED → FIRED → CLOSED, or ARMED → EXPIRED / INVALIDATED. REJECTED is a scan-day state.
 - Page mapping:
@@ -289,7 +295,7 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 | `SURGE_U_MAX_RISK_NEAR/MEDIUM/LONG` | (unset: 10 / 12 / 15) | Tier-0 structural risk limits |
 | `CORP_ANN` | **shadow** | Announcements collector; `off` stops it |
 | `SURGE_U_TARGETS` | **v2** (R-165) | Projections are reference targets, only supply gates R:R; `off` = R-163 levels exactly |
-| `SURGE_PULLBACK_ZONE` | **on** (R-165) | The support-zone pullback; `off` = the exact 20-EMA touch exactly |
+| `SURGE_PULLBACK_ZONE` | **v2** (R-166) | The support-zone pullback; `on` = R-165 as first shipped; `off` = the exact 20-EMA touch exactly |
 | `UPSTOX_ANALYTICS_TOKEN` | set by the owner | Never read, logged or asked for |
 
 **Rollback:** set `SURGE_UNIFIED=off`. This is one variable; Railway redeploys and the setup v2 behaviour returns byte for byte. The Swing Desk is unaffected either way.
