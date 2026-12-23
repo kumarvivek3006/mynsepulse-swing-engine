@@ -1,0 +1,299 @@
+# Surge Desk: handover (as of 24 Dec 2026, about 00:00 IST)
+
+This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
+
+## 1. What the Surge Desk is today
+
+The owner's order (23 Dec 23:00 IST, R-163): combine everything from the Swing Desk into the Surge Desk, then remediate every finding of the three reviews on Surge only.
+- `claude/review_swing_to_surge_23dec.md`
+- `claude/edge_gap_review_23dec.md`
+- `claude/levels_and_decision_tree_audit_23dec.md`
+
+The result is the **unified Surge engine**, switch `SURGE_UNIFIED=on` (set 23 Dec 23:23 IST). It has two candidate families and one decision process:
+
+| Family | Source | Setup id |
+|---|---|---|
+| Swing structures | The Swing Desk's own nightly candidates (read only), with their structure rebuilt from real swing points | `SW_BASE_BREAKOUT` |
+| Setups | The seven setup detectors on the 250 most liquid stocks | `BOS_RETEST`, `ORDER_BLOCK`, `LIQUIDITY_SWEEP`, `FVG_FILL`, `PULLBACK`, `BO_PULLBACK`, `WYCKOFF_ACC` |
+
+**Display only.** The engine never places an order. Position sizing is the user's (owner, 23 Dec 22:20 IST), so every card has `size_r = None`.
+
+**Honest status.**
+- No part of this engine has a proven selection edge. R-151 measured the seven setups at −0.10R against matched stocks (3,582 trades). The Swing Desk's own selection matched random stocks in R-117.
+- What the remediations do is make every level honest and structural, make exits follow the measured evidence, and measure the forward result against matched stocks (the edge meter, Section 9).
+- The forward record from 24 Dec onward is the verdict. Nothing earns a weight or a size change before 30 closed trades per group.
+
+## 2. Data flow
+
+```
+19:30 IST  Swing Desk report (surge_report.py, unchanged)  ->  engine_settings['surge_report']
+18:45 IST  Upstox fundamentals collector (surge_setup_v2/upstox_fundamentals.py)  ->  surge_setup_v2_fundamentals
+08:40 / 13:10 / 18:40 IST  NSE corporate announcements (corp_announcements.py, shadow)  ->  corp_announcements
+19:50 IST + 10 min after every start: the Surge daily scan (surge_setup_v2/watchlist_flow.daily_scan)
+    1. advance open rows through new bars (fills, gap guard, ladder exits, fill-day stop)
+    2. universe = top 250 by 20-day traded value >= Rs 10 crore (quarantined symbols excluded)
+    3. per symbol context: regime, Weinstein stage, weekly trend, RS percentile, sector strength, fundamentals (Upstox / quarterly),
+       red flags, results / board-meeting block, ASM / GSM list, falling 200-day, SUE decile, the Swing layer scores
+    4. setups family: 7 detectors -> FORMING / ARMED -> structural levels -> three-tier decision
+    5. Swing family: every near / medium Swing row -> base from swing points -> FORMING / ARMED / LATE -> levels -> decision
+    6. weak third flagged; cards built (Swing Desk card shape + the unified fields)
+    7. edge meter: matched controls for new fills, marks for all
+09:15-15:30 IST every 15 minutes: the trigger poll (watchlist_flow.poll): LTP vs buy-stop, gap guard, 15-minute confirmation -> FIRED
+GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payload build per 60 s; one slice per page)
+```
+
+## 3. Code map (engine repo `kumarvivek3006/mynsepulse-swing-engine`)
+
+| File | What it does |
+|---|---|
+| `surge_setup_v2/unified.py` | Switch `SURGE_UNIFIED`; structural levels (`structural_levels`, `levels`); base detection (`find_base`); the three-tier tree (`tier0`, `core`, `tilts`, `composite`, `decide`); weak third; SUE deciles |
+| `surge_setup_v2/swing_family.py` | Reads the Swing report; builds `SW_BASE_BREAKOUT` candidates (`candidate`, `finish`) |
+| `surge_setup_v2/exits.py` | The trailing ladder, time stop, fill-day stop, net R, the card's exit text (one definition) |
+| `surge_setup_v2/edge_meter.py` | Matched controls, marks, the performance summary |
+| `surge_setup_v2/watchlist_flow.py` | Tables, the daily scan, the overnight advance (`_advance_unified`), the poll (`poll`, `last_closed_15m`) |
+| `surge_setup_v2/orchestrator.py` | The seven setups per symbol; `_unified_armed` routes armed setups through the tree |
+| `surge_setup_v2/projection.py` | Probable levels for FORMING setups (structure-only under unified) |
+| `surge_setup_v2/card_row.py` | Card rows in the Swing Desk's shapes; `unified()` adds the tree, levels basis, exit text, conviction |
+| `surge_setup_v2/report_integration.py` | Switches and modes (the Swing family joins under unified), jobs, payload, view slices (incl. `performance`) |
+| `surge_setup_v2/pivot_detector.py` | 5-5 / 3-3 pivots, non-repainting; equal highs count under unified |
+| `surge_setup_v2/{bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_pullback, wyckoff_acc}.py` | The seven detectors (order block needs a break of structure under unified) |
+| `corp_announcements.py` | NSE announcements collector + interpreter (shadow) |
+| `surge_routes.py` | `GET /jobs/surge-setups-v2?view=desk\|open\|forming\|skipped\|activity\|health\|performance`, `POST /jobs/surge-setups-v2/scan` |
+| `bulk_block.py` | Waits for the shared NSE lock instead of skipping silently |
+
+**Site repo `kumarvivek3006/nse-spark`:**
+- `src/surge/surge-shell.tsx`: shell mirroring the Swing Desk.
+- `src/surge/pages.tsx`: every page, the decision section, the levels strip, Performance.
+- `src/surge/setups-v2.ts`: normaliser.
+- `src/lib/surge/setups-v2.{server,functions}.ts`: reads, per-page views, error reasons.
+- `src/routes/_authenticated/surge.*.tsx`: routes.
+
+**Tables (schema `swing`, self-creating, RLS on):**
+- `surge_setup_v2_signals`
+- `surge_setup_v2_state` (new columns `rung`, `max_r`, `net_r`, `ltf_pending`)
+- `surge_pivots_v2`
+- `surge_setup_v2_heartbeat`
+- `surge_setup_v2_fundamentals`
+- `surge_edge_meter`
+- `corp_announcements`
+
+## 4. The decision tree (both families)
+
+**Tier 0: hard gates.** Any one fails the row; nothing compensates.
+
+| Gate | Rule |
+|---|---|
+| Liquidity | 20-day traded value >= Rs 10 crore |
+| Surveillance | On the ASM / GSM list in the last 7 days (the Swing Desk's own feed, `ctx.data.surveillance`) |
+| Event | Results within 5 sessions, or a board meeting within 3 (`events_calendar`) |
+| Downtrend | Stage 4, or close below a falling 200-day average |
+| Red flags (confirmed data only) | Pledge > 10 %; promoter holding down > 2 points in two quarters; earnings down 2 quarters with D/E > 1.5; weak ROCE with leverage in a strong sector; corporate action within 30 days |
+| Earnings | SUE bottom tenth (latest filing within 60 sessions) |
+| Structure too far | Risk to the structural stop over 10 % (<= 60-session horizon), 12 % (<= 130), 15 % (longer): `SURGE_U_MAX_RISK_*` |
+| Chase | Entry more than 3 % above the last close |
+
+**Tier 1: core, at least 3 of 4 must pass.**
+- **Trend:** Stage 2 or a weekly uptrend. Stage 1 or 2 is allowed for Wyckoff and the liquidity sweep.
+- **Relative strength:** percentile >= 70.
+- **Setup quality:** a confirming candle or close quality, holding above invalidation. For the Swing family: base <= 35 % deep and tightening or volume dry-up <= 0.8.
+- **Volume:** the setup's own volume check. For the Swing family: breakout volume >= 1.5× or, for an intact base, dry-up <= 0.9.
+
+**Tier 2: tilts.** These move conviction and never reject. The total is capped at ±15.
+
+| Tilt | Points |
+|---|---|
+| Regime open / closed | +3 / −3 (owner: regime is a tilt) |
+| Sector in the top half | +3 |
+| SUE top tenth | +5 |
+| Fundamentals quality / weak | +3 / −2 |
+| Smart money (Swing layer) >= 60 | +2 |
+| Confirming candle | +2 |
+| No resistance within 1R | +2 |
+| RSI outside 50–75 | −2, plus a warning (owner: RSI is a warning) |
+
+**Conviction** = the R-123 STRICT composite plus tilts, on a 0–100 scale.
+- **Weights:** near: RS 52.5 / price action 47.5. Medium: RS 55.6 / price action 32.5 / accumulation 11.9. Long: RS 27.2 / technical 40.1 / price action 32.8.
+- **Inputs:** the Swing Desk's layer scores when the symbol is in the Swing report. Otherwise the RS percentile and a price-action proxy (weekly up, rising 50 / 200 averages, above the 20 EMA).
+- **Card tier:** A >= 70, B >= 55, else C.
+- **WEAK:** the bottom third of the day's armed + forming rows. The flag is shown on the card; the row is never removed.
+
+## 5. The two families
+
+### Swing structures (`SW_BASE_BREAKOUT`)
+
+**Source.** Every near and medium Swing row (ready, watchlist, background), once per symbol, near first. The row brings its layer scores, tier, thesis and triage.
+
+**Base.** From the latest confirmed swing high (equal highs count):
+
+| Base state | Rule |
+|---|---|
+| Intact | No close above the pivot since it formed, >= 10 sessions, <= 35 % deep |
+| Broken | The first close above the pivot came within the last 5 sessions |
+| Neither | "no valid base" (75 of 190 on 23 Dec: mid-trend names, or breakouts older than 5 sessions) |
+
+**Entry.**
+
+| Situation | Result |
+|---|---|
+| Intact base, close within 5 % of the pivot | ARMED: buy-stop at pivot + 0.25 %, valid 5 sessions |
+| Intact base, further than 5 % | FORMING with probable levels |
+| Broken base, today's high + 0.25 % within 3 % of the pivot | ARMED |
+| Broken base, further above | LATE: FORMING, "wait for a retest of pivot − 0.5 ATR to pivot" (no entry above it) |
+
+**Stop.** The base's last contraction low (the last 3-3 internal swing low inside the base) − 1.25 ATR. That is a 0.25 structure buffer plus the validated 1.0 ATR (R-94).
+
+**Horizon.** Near 40 sessions; medium 130.
+
+### Setups
+
+The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified changes:
+- Equal-high pivots count.
+- An order block needs its impulse to break the prior swing high.
+- Gates and promoters are replaced by the tree.
+- Sizing is removed.
+- The stops are each setup's own structure − 0.5 ATR (spring − 1.0 ATR for Wyckoff).
+
+**States.**
+- FORMING → ARMED → FIRED → CLOSED, or ARMED → EXPIRED / INVALIDATED. REJECTED is a scan-day state.
+- Page mapping:
+  - FIRED today: Trade Desk "READY TO ENTER".
+  - ARMED: "ARMED WATCHLIST".
+  - FORMING: Forming & Probable.
+  - REJECTED and INVALIDATED: Skipped & Flags.
+  - FIRED: Open Trades.
+  - CLOSED: My Trades and Performance.
+
+## 6. Levels: no manufactured number
+
+- **Entry:** a buy-stop at the setup bar's high, or the base pivot, + 0.25 %.
+- **Stop:** structure minus a buffer (Section 5). Never an ATR cap. Structure too far is a Tier-0 rejection.
+- **Targets** (`unified.levels`):
+  - **Sources:** confirmed swing highs, the 52-week high, and the setup's own structural target (the measured move of a real base or leg, a prior swing high).
+  - **T1** = the first such level above the entry (at least 0.25 ATR above).
+  - **T2** = the next one at least 0.5R above T1. Failing that, the 1.272 extension of the setup's own swing leg.
+  - **Nothing above:** "open air: no structural level above, trail only". T1 and R:R are not applicable and the card says "Open air: trail only".
+  - There is no R-multiple floor anywhere.
+- **R:R minimum:** 1.5 (1.0 for the liquidity sweep and FVG fill), applied to a structural T1 only.
+- **Probable levels (FORMING), owner's request:** the same rules applied to the setup bar the setup is waiting for. For the setups, that bar is assumed to form at the zone with a 0.75 ATR range; for the Swing family, the buy-stop is at the pivot. They are labelled "Probable levels (not an entry yet)". They are never stored as an entry and never arm anything.
+
+## 7. Triggering
+
+**Poll.** Every 15 minutes, 09:15–15:30 IST. LTP at or above the buy-stop leads to:
+- **Gap open more than 3 % above the buy-stop:** EXPIRED ("not an entry"). Audit X1.
+- **BOS retest, order block, FVG fill, liquidity sweep:** fire only when a completed 15-minute bar closes at or above the buy-stop. The fill is that close, taken from Upstox intraday candles. Until then the row is flagged `ltf_pending`. Audit R4.
+- **The others** (Swing base breakout, pullback, breakout pullback, Wyckoff): the validated buy-stop fill.
+
+**End of day** (missed polls):
+- The same gap guard applies.
+- Smart-money setups need a daily close at or above the buy-stop.
+- The others fill on the high.
+
+**Fill-day stop.** A fill bar closing below the stop exits at that close. Audit F4.
+
+## 8. Exits (`exits.py`; the card text is generated from the same code)
+
+- **No partial exit.** T1 and T2 are reference levels (R-135: half at 1.5R cost 0.165R a trade).
+- **Rungs.** A rung is reached when a bar's high touches it. The new stop applies from the next bar and never loosens.
+
+| Rung | New stop |
+|---|---|
+| +2R | Entry + 0.5R |
+| +3R | The higher of the last swing low and the 20 EMA |
+| +5R | 10 EMA |
+| +10R | 5 EMA |
+| +20R | 30-week average |
+
+- **Stop hit:** a gap open below the stop exits at the open; otherwise the stop price.
+- **Time stop:** at the horizon, only for a trade that never reached +2R and closes below +1R.
+- **R values:** gross R and net R (0.5 % round-trip cost) are both stored.
+
+## 9. Edge meter and the Performance page
+
+- **Controls.** Every fired trade gets 3 matched stocks at its fill date: same sector, nearest ATR %, >= Rs 10 crore. Each control buys at the fill-day close and exits on the trade's exit date (or today while open). Its return is expressed in the trade's R and costed the same way.
+- **The difference.** Difference = trade net R − mean control net R.
+- **Performance page:** groups (all / family / setup) with open, closed, trade net R, matched net R, difference and closed win %, plus the trade list.
+- **Verdict rule:** no verdict under 30 closed trades in a group.
+- **Table:** `surge_edge_meter`.
+
+## 10. Earnings and announcements
+
+- **SUE.** From `sue_quarterly` (`sue_flag = 'ok'`), point-in-time decile against the filings of the previous 120 days (>= 400 references; the `sue_desk.pit_deciles` rule). The latest filing within 60 sessions counts. D10 is a +5 tilt and a card tag; D1 is a Tier-0 avoid. 189 symbols were scored on 23 Dec.
+- **Announcements** (`CORP_ANN=shadow`). NSE `/api/corporate-announcements`, last 3 days.
+  - **Interpreter:** 19 keyword categories with a polarity (order win, buyback, pledge created / released, promoter buy / sell, management exit, rating up / down, regulatory action, fund raise, and so on).
+  - **First run, 23 Dec:** 1,488 read; field names confirmed.
+  - **Use:** shown only on Health. No signal reads it until the owner approves (his answer: collect and tag in shadow first).
+
+## 11. The Surge pages (nse-spark)
+
+- **Frame (owner, 23 Dec 23:34 IST):** the shell mirrors the Swing Desk — the same sidebar and logo block, market clock with a live dot, sticky blurred header with title and subtitle, a refresh button with "Last refreshed", the mobile header icon and NSE Pulse shortcut, and a 5-column mobile bottom bar.
+- **Pages:** Trade Desk, Today's Activity, Open Trades, Forming & Probable, Skipped & Flags, My Trades, Performance, Daily Log, Detectors, Health.
+- **Cards:**
+  - Every card is the Swing Desk's own card component (unchanged), fed with the Swing-shaped row.
+  - Beneath it, forming / rejected / open-air cards show the levels strip.
+  - Every card has an expandable **Structure & decision** section. Closed, it shows chips: family, Tier 0, core k of 4, conviction, WEAK, earnings tag, LATE. Opened, it shows what the structure type is, this stock's structure, the basis of the stop and targets, the exit rule, the core checks, any Tier-0 failures, the tilts and the warnings.
+- **Reads:**
+  - Each page reads only its own view.
+  - A failed read shows its reason and keeps the earlier rows; "not wired" appears only on a 404 or with no engine settings.
+  - The engine builds the payload once per 60 s.
+
+## 12. Switches (Railway, scanner service)
+
+| Switch | Value now | Meaning / rollback |
+|---|---|---|
+| `SURGE_UNIFIED` | **on** | The unified engine; `off` returns to setup v2 exactly as before |
+| `SURGE_SETUP_V2_ENGINE` | live_ui | Master for the setups and the Swing family |
+| `SURGE_SETUP_V2_UI` | on | The Surge pages show rows |
+| `SURGE_SETUP_V2_SWING` | (unset: follows the master) | Per-family override for the Swing family |
+| `SURGE_SETUP_V2_{BOS_RETEST,...,WYCKOFF}` | (unset) | Per-setup overrides |
+| `SURGE_U_MAX_RISK_NEAR/MEDIUM/LONG` | (unset: 10 / 12 / 15) | Tier-0 structural risk limits |
+| `CORP_ANN` | **shadow** | Announcements collector; `off` stops it |
+| `UPSTOX_ANALYTICS_TOKEN` | set by the owner | Never read, logged or asked for |
+
+**Rollback:** set `SURGE_UNIFIED=off`. This is one variable; Railway redeploys and the setup v2 behaviour returns byte for byte. The Swing Desk is unaffected either way.
+
+## 13. Tests
+
+**Engine:**
+- `python -m surge_setup_v2.tests.test_unified`: 60/60.
+- `python -m surge_setup_v2.tests.test_setup_v2`: 324/324, with the switch off.
+- Golden `python3 test_surge_v3_whole.py`: 46/46, hash `fa3684fb…ab703` unchanged.
+
+Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname=suetest user=postgres`).
+
+**Site:** `npx vitest run`: 2,875 passed; `tsc` clean; build OK.
+
+## 14. Daily checks (runbook)
+
+1. **19:30 IST:** the Swing report runs, unchanged.
+2. **19:50 IST:** look for `SURGE|SETUPV2|SUMMARY` in the Railway logs. Check `swing_candidates` (about 190), `sue_scored`, `by_setup`, `armed_by_family`, and `edge_meter`.
+3. **09:15–15:30 IST:** look for `SURGE|SETUPV2|POLL` every 15 minutes, and `SURGE|SETUPV2|FIRED` lines.
+4. **Announcements:** look for `CORPANN|SUMMARY` at 08:40 / 13:10 / 18:40 IST. On `CORPANN|ERROR`, the feed shape changed.
+5. **Data:** `select max(trade_date) from swing.ohlcv_daily` should equal the last session by 19:00 IST. The catch-up (`POSTCLOSE_CATCHUP`) repairs a missed 18:30 load.
+6. **Push windows:**
+   - No engine push 09:10–15:45 on trading days.
+   - Avoid 18:25–18:45 (postclose), 19:00, 19:25–19:55 (report and scan), the XBRL slots (:45, 21:45–02:45), the bhav slots (20:35, 21:20, 22:20, 23:20), results_fin (03:15 / 04:15 / 05:15) and the pledge parser (04:45 / 05:45).
+
+## 15. Open items
+
+| # | Item | Status |
+|---|---|---|
+| 1 | The first forward data | Starts 24 Dec; no verdict before 30 closed trades per group |
+| 2 | 75 of 190 Swing candidates have no fresh base | By design (mid-trend or stale breakouts); pullbacks in strong trends are covered by the PULLBACK setup. Review after two weeks of data |
+| 3 | Conviction for symbols outside the Swing report uses proxies | Can reach 100 with all tilts; tiers mean less there. The Swing layer scores cover about 190 symbols |
+| 4 | Pledge parser (SHP XBRL) | First run 04:45 IST on 24 Dec; element names unverified until `SHP|PLEDGE|NAMES` is read. Until then every pledge check is "no data" (never confirmed) |
+| 5 | Announcements in signals | Shadow only; waits for the owner's approval after a review of the interpretations |
+| 6 | Survivor-free highs / lows in the bhav archive | Not done (database space, free plan 500 MB) |
+| 7 | Upstox fundamentals into the Swing Desk's Layer 3 | Not done: the Swing Desk stays as it is |
+| 8 | 15-minute store for research | Off (R-124); the poll reads intraday candles live for the armed names only |
+| 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
+
+## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
+
+- **17:13 / R-158:** the setups are a forward monitoring test, manual execution, live on Surge.
+- **18:20:** Surge must differ from the Swing Desk; audit and fix gaps; use the Upstox financials.
+- **18:42:** cards in the Swing Desk's format.
+- **20:05 / R-162:** fix the "not wired" error; entry, target and stop on cards.
+- **23:00 / R-163:** combine the Swing Desk into Surge; remediate everything on Surge only; the Swing Desk stays as is; live on 24 Dec.
+- **23:0x answers:** regime is a tilt and RSI a warning; forming cards show probable levels; announcements are built and interpreted in shadow; go-live (push, switches, publish) approved.
+- **23:34:** the Surge frame mirrors the Swing Desk, including mobile; the structure types sit inside the card, readable when expanded.
+- **23:36:** a detailed Surge handover document (this file).
