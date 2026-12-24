@@ -222,7 +222,7 @@ def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict |
 def health_on(env=None) -> bool:
     """R-174 (owner, 24 Dec 18:28-18:36 IST: "We must not trade the stock which is financially, fundamentally unhealthy and has the potential of regulatory
     restriction, liquidation, bankruptcy"; "Distress-only"): SURGE_HEALTH on = the financial-health hard block. off = R-163 exactly."""
-    return ((os.environ if env is None else env).get("SURGE_HEALTH", "off") or "off").strip().lower() == "on"
+    return ((os.environ if env is None else env).get("SURGE_HEALTH", "off") or "off").strip().lower() in ("on", "v2")
 
 
 def health_flags(rows4: list[dict], up: dict, de, fin_co: bool) -> dict:
@@ -248,7 +248,62 @@ def health_flags(rows4: list[dict], up: dict, de, fin_co: bool) -> dict:
     else:
         out["distress_loss_with_debt"] = None if loss is None or de is None else bool(loss and de > 1.0)
         out["distress_loss_and_cash_burn"] = None if loss is None or burn is None else bool(loss and burn)
+    if health_v2():                                                                     # R-179: before "cannot be verified", read the filings and the key ratios
+        if ttm is None and up.get("filing_ttm_pat") is not None:                        # NSE XBRL quarterly filings (swing.results_fin): the sum of the latest PAT
+            ttm = up["filing_ttm_pat"]
+        if ttm is None:                                                                 # Upstox key ratios: ROE, else P/E, gives the sign of the trailing profit
+            for k in ("roe", "pe"):
+                if up.get(k) is not None and up[k] != 0:
+                    ttm = float(up[k]); break
+        loss = None if ttm is None else bool(ttm < 0)
+        if nw is None:
+            nw = up.get("filing_equity")
+        if nw is None and up.get("pb") is not None and up["pb"] != 0:                   # price / book below zero = book value below zero
+            nw = float(up["pb"])
+        if not fin_co and de is None:
+            de = up.get("filing_de")
+        out = {"negative_net_worth": None if nw is None else bool(nw < 0)}
+        if fin_co:
+            out["lender_loss"] = loss
+            out["lender_net_npa_over_3"] = None if npa is None else bool(npa > 3.0)
+        else:
+            out["distress_loss_with_debt"] = None if loss is None or de is None else bool(loss and de > 1.0)
+            out["distress_loss_and_cash_burn"] = None if loss is None or burn is None else bool(loss and burn)
     out["health_no_data"] = bool(ttm is None and nw is None and (de is None or fin_co))
+    return out
+
+
+def health_v2(env=None) -> bool:
+    """R-179 (owner, 24 Dec 22:02 IST: "make sure such good companies are not excluded because of the rule ... implement a better rule which only excludes the ones
+    which must be excluded not the healthy ones"): SURGE_HEALTH=v2 = R-174 plus two more sources before a stock counts as "cannot be verified": the NSE XBRL quarterly
+    filings already stored (swing.results_fin: profit, equity, borrowings) and the Upstox key ratios (ROE / P/E for the sign of the profit, P/B for the sign of net worth).
+    Only a stock with no figure from any source stays blocked as no data; the distress rules themselves are unchanged."""
+    return ((os.environ if env is None else env).get("SURGE_HEALTH", "off") or "off").strip().lower() == "v2"
+
+
+def filings_health(conn, symbols: list[str], d: date) -> dict:
+    """R-179: symbol -> {filing_ttm_pat, filing_quarters, filing_equity, filing_de} from swing.results_fin, filings published on or before d for quarters ending in the
+    last 15 months. Per quarter the consolidated filing is preferred. Profit = the sum of the PAT of the latest four such quarters (at least two needed); equity and
+    borrowings / equity from the latest filing that carries equity (18 months). Values are in rupees: only signs and ratios are used."""
+    if not symbols:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute("""select symbol, period_to, consolidated, pat, equity, borrowings from results_fin
+                       where symbol = any(%s) and period_to > %s and period_to <= %s and (filing_date is null or filing_date <= %s)
+                       order by symbol, period_to desc, consolidated desc""", (symbols, d - timedelta(days=548), d, d))
+        rows = cur.fetchall()
+    by: dict = {}
+    for sym, pt, cons, pat, eq, bor in rows:
+        q = by.setdefault(sym, {"pats": {}, "eq": None, "de": None})
+        if pat is not None and pt not in q["pats"] and pt > d - timedelta(days=457):
+            q["pats"][pt] = float(pat)
+        if q["eq"] is None and eq is not None:
+            q["eq"] = float(eq)
+            q["de"] = float(bor) / float(eq) if bor is not None and float(eq) > 0 else None
+    out = {}
+    for sym, q in by.items():
+        last4 = [v for _, v in sorted(q["pats"].items(), reverse=True)[:4]]
+        out[sym] = {"filing_ttm_pat": sum(last4) if len(last4) >= 2 else None, "filing_quarters": len(last4), "filing_equity": q["eq"], "filing_de": q["de"]}
     return out
 
 
@@ -400,6 +455,15 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                 t2t = {r[0] for r in cur.fetchall()}
         except Exception:                                                               # noqa: BLE001
             log.exception("SURGE|SETUPV2|HEALTH series check failed: no trade-for-trade block this scan")
+    if uni and health_v2():                                                              # R-179: the stored NSE filings as a second health source
+        try:
+            with conn.transaction():
+                fh = filings_health(conn, sorted(set(names) | set(sw_rows)), d)
+            for s_, v_ in fh.items():
+                upf[s_] = {**upf.get(s_, {}), **v_}
+            out["health_sources"] = {"filings": len(fh), "upstox": sum(1 for u in upf.values() if u.get("roe") is not None or u.get("pe") is not None)}
+        except Exception:                                                               # noqa: BLE001
+            log.exception("SURGE|SETUPV2|HEALTH filings not readable: health from Upstox and quarterly results only this scan")
 
     news: dict = {}
     if uni:                                                                              # R-175: announcements in the decision when CORP_ANN=live

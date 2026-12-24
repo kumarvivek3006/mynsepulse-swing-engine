@@ -220,4 +220,4 @@ def summarise(bodies: dict, d: date) -> dict:
             "cfo_pos2": cfo_positive_last2(bodies.get("cash-flow")), "earnings_decline_2q": earnings_declined_2q(bodies.get("income-statement")),
             "promoter_cut_over_2": promoter_cut_over_2(bodies.get("share-holdings")), "corporate_action_30d": corporate_action_30d(bodies.get("corporate-actions"), d),
             "net_worth": net_worth(bodies.get("balance-sheet")), "cfo_neg2": cfo_negative_last2(bodies.get("cash-flow")), "ttm_profit": ttm_profit(bodies.get("income-statement")),
-            "net_npa": net_npa(kr)}
+            "net_npa": net_npa(kr), "pe": ratio(kr, r"^\s*P\s*/\s*E\s*$", r"price\s*(to|/)\s*earn")[0], "pb": ratio(kr, r"^\s*P\s*/\s*B\s*$", r"price\s*(to|/)\s*book")[0]}

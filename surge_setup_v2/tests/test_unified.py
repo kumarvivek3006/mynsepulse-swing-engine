@@ -4,7 +4,7 @@ Pure parts always; the end-to-end part on the throwaway Postgres (env SETUPV2_TE
 """
 from __future__ import annotations
 import json, math, os, sys
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -301,6 +301,40 @@ _is = {"income_statement": [{"category": "Net Profit", "history": [{"period": p_
 check("health", "parsers: net worth (latest), cash burn, last-four-quarter profit",
       FP.net_worth(_bs) == -20 and FP.cfo_negative_last2(_cf) is True and FP.ttm_profit(_is) == -4, str((FP.net_worth(_bs), FP.cfo_negative_last2(_cf), FP.ttm_profit(_is))))
 
+print("8e2. R-179 better health rule: filings and key ratios before 'cannot be verified' (owner 24 Dec 22:02 IST)")
+_env = os.environ.get("SURGE_HEALTH")
+os.environ["SURGE_HEALTH"] = "on"
+_h = HF([], {"roe": 12.9, "pb": 8.5}, None, False)
+check("health v2", "with SURGE_HEALTH=on (R-174) key ratios alone do not count: no data, blocked (unchanged)", _h["health_no_data"] is True, str(_h))
+os.environ["SURGE_HEALTH"] = "v2"
+check("health v2", "v2 is still the health block (health_on true) and the switch reads 'v2'", WF.health_on() and WF.health_v2() and not WF.health_v2({"SURGE_HEALTH": "on"}), "")
+_h = HF([], {"roe": 12.9, "pb": 8.5}, None, True)
+check("health v2", "an insurer with only key ratios (SBILIFE: ROE 12.9 %, P/B 8.6) is verified and NOT blocked", not any(v is True for v in _h.values()), str(_h))
+_h = HF([], {"filing_ttm_pat": 7.3e9, "filing_equity": 1.5e10, "filing_de": 0.01}, None, False)
+check("health v2", "a company with no Upstox statements but NSE filings (PAGEIND) is verified from the filings and NOT blocked", not any(v is True for v in _h.values()), str(_h))
+_h = HF([], {"filing_ttm_pat": -2e9, "filing_equity": 1e10, "filing_de": 2.5}, None, False)
+check("health v2", "the filings still catch distress: loss AND borrowings / equity above 1.0 -> blocked", _h["distress_loss_with_debt"] is True, str(_h))
+_h = HF([], {"roe": -8.0, "pb": -1.2}, None, False)
+check("health v2", "negative P/B (book value below zero) -> negative net worth, blocked", _h["negative_net_worth"] is True, str(_h))
+_h = HF([], {"roe": -3.0, "net_npa": 1.0}, 0.0, True)
+check("health v2", "a lender with a negative ROE (loss) -> blocked as lender loss", _h["lender_loss"] is True, str(_h))
+_h = HF([], {"roe": -3.0}, None, False)
+check("health v2", "a non-lender loss with no debt or cash-flow figure is NOT blocked (distress-only: a loss alone never blocks)", not any(v is True for v in _h.values()), str(_h))
+_h = HF([], {}, None, False)
+check("health v2", "nothing from any source -> still 'cannot be verified', blocked", _h["health_no_data"] is True, str(_h))
+_h = HF(_q([5, 3, 2, 1]), {"net_worth": -10.0, "filing_equity": 5e9, "pb": 3.0}, None, False)
+check("health v2", "the first source wins: the Upstox balance sheet's negative net worth is not overridden by the filings or P/B", _h["negative_net_worth"] is True, str(_h))
+from surge_setup_v2 import fundamentals_parse as _FP2
+_kr = [{"name": "P/E", "company_value": "66.14"}, {"name": "P/B", "company_value": "8.55"}, {"name": "ROE", "company_value": "12.93%"}]
+_sm = _FP2.summarise({"key-ratios": _kr}, date(2026, 12, 24))
+check("health v2", "the key ratios parse P/E and P/B", _sm.get("pe") == 66.14 and _sm.get("pb") == 8.55, str((_sm.get("pe"), _sm.get("pb"))))
+from surge_setup_v2 import upstox_fundamentals as _UF2
+check("health v2", "an all-empty consolidated statement is recognised; a standalone or filled one is not",
+      _UF2._empty_consolidated({"type": "consolidated", "history": []}) and _UF2._empty_consolidated({"type": "consolidated", "income_statement": [{"history": []}, {"history": []}]})
+      and not _UF2._empty_consolidated({"type": "standalone", "history": []}) and not _UF2._empty_consolidated({"type": "consolidated", "history": [{"period": "Mar 2026"}]}), "")
+if _env is None: os.environ.pop("SURGE_HEALTH", None)
+else: os.environ["SURGE_HEALTH"] = _env
+
 print("8f. R-175 announcements: severe events block, the rest tilt (owner 24 Dec 18:21-18:36 IST)")
 import corp_announcements as CA
 from datetime import date as _dd
@@ -460,6 +494,49 @@ if conn is not None:
           st1[1][1] == "FIRED" and abs(st1[1][2] - 100.4) < 1e-6 and st1[1][3] == "ltf_15m_close", str(st1))
     if _old_dh is None: os.environ.pop("SURGE_POLL_DAY_HIGH", None)
     else: os.environ["SURGE_POLL_DAY_HIGH"] = _old_dh
+    print("9h. R-179 filings and the standalone fallback (database)")
+    with conn.cursor() as cur:
+        cur.execute("set search_path to svu")
+        cur.execute("create table if not exists results_fin (symbol text, period_to date, seq_number text, filing_date date, consolidated boolean, pat numeric, equity numeric, borrowings numeric)")
+        for pt, fd, pat, eq, bor, cons in (("2026-09-30", "2026-10-28", 6.2e9, None, 1e11, False), ("2026-06-30", "2026-07-21", 5.0e9, None, None, False),
+                                            ("2026-03-31", "2026-04-28", 5.3e9, 2.0e11, 1.4e11, False), ("2025-12-31", "2026-01-22", 2.0e9, None, None, False),
+                                            ("2025-09-30", "2025-10-30", -9.9e10, None, None, False), ("2026-09-30", "2026-10-28", 7.0e9, None, None, True)):
+            cur.execute("insert into results_fin values ('FH', %s, 'x', %s, %s, %s, %s, %s)", (pt, fd, cons, pat, eq, bor))
+        cur.execute("insert into results_fin values ('FL', '2026-09-30', 'x', '2026-11-20', false, 1e9, 1e9, 0)")
+    _fh = WF.filings_health(conn, ["FH", "FL", "ZZ"], date(2026, 11, 10))
+    check("health v2", "filings: latest four quarters, consolidated preferred, the older fifth ignored; equity and borrowings / equity from the latest filing carrying equity",
+          _fh.get("FH", {}).get("filing_quarters") == 4 and abs(_fh["FH"]["filing_ttm_pat"] - (7.0e9 + 5.0e9 + 5.3e9 + 2.0e9)) < 1 and _fh["FH"]["filing_equity"] == 2.0e11 and abs(_fh["FH"]["filing_de"] - 0.7) < 1e-9, str(_fh.get("FH")))
+    check("health v2", "filings: a filing published after the scan date is not used (point in time); unknown symbols are absent", "FL" not in _fh and "ZZ" not in _fh, str(sorted(_fh)))
+    conn.rollback()
+    _env = os.environ.get("SURGE_HEALTH"); os.environ["SURGE_HEALTH"] = "v2"
+    _tok = os.environ.get("UPSTOX_ANALYTICS_TOKEN"); os.environ["UPSTOX_ANALYTICS_TOKEN"] = "TEST-TOKEN"
+    _calls = []
+    class _R:
+        def __init__(self, code, body): self.status_code, self.text = code, json.dumps({"data": body})
+    def _get2(url, headers):
+        _calls.append(url)
+        if "type=standalone" in url:
+            return _R(200, {"type": "standalone", "income_statement": [{"category": "net_profit", "history": [{"period": "Sep 2026", "value": 5.0}]}]})
+        if "type=consolidated" in url:
+            return _R(200, {"type": "consolidated", "history": [], "income_statement": [{"history": []}], "cash_flow": [{"history": []}]})
+        return _R(200, [])
+    with conn.cursor() as cur: cur.execute("set search_path to svu")
+    _o = _UF2.collect(conn, get=_get2, sleep=lambda x: None, pairs=[("SA", "INE000SA0001")])
+    with conn.cursor() as cur:
+        cur.execute("select endpoint, body->>'type' from surge_setup_v2_fundamentals where symbol = 'SA' and endpoint = 'income-statement'"); _r = cur.fetchone()
+    check("health v2", "an empty consolidated statement is fetched again as standalone and the standalone body is stored", _r is not None and _r[1] == "standalone" and _o.get("standalone_calls") == 3, str((_r, _o.get("standalone_calls"))))
+    _n0 = len(_calls)
+    _UF2.collect(conn, get=_get2, sleep=lambda x: None, pairs=[("SA", "INE000SA0001")])
+    check("health v2", "the stored standalone bodies count as fresh: no refetch on the next run", len(_calls) == _n0, str(len(_calls) - _n0))
+    os.environ["SURGE_HEALTH"] = "on"
+    with conn.cursor() as cur: cur.execute("delete from surge_setup_v2_fundamentals where symbol = 'SB'")
+    _n1 = len(_calls)
+    _UF2.collect(conn, get=_get2, sleep=lambda x: None, pairs=[("SB", "INE000SB0001")])
+    check("health v2", "with SURGE_HEALTH=on the collector never asks for standalone accounts (exactly as before)", not any("standalone" in u for u in _calls[_n1:]), "")
+    if _env is None: os.environ.pop("SURGE_HEALTH", None)
+    else: os.environ["SURGE_HEALTH"] = _env
+    if _tok is None: os.environ.pop("UPSTOX_ANALYTICS_TOKEN", None)
+    else: os.environ["UPSTOX_ANALYTICS_TOKEN"] = _tok
     conn.close()
 
 print(f"\nper group: {COUNT}")

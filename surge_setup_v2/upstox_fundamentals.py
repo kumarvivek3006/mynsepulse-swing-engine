@@ -47,6 +47,21 @@ def universe_isins(conn, n: int = 250, floor_cr: float = 10.0) -> list[tuple[str
         return [(a, b) for a, b in cur.fetchall()]
 
 
+def standalone_on(env=None) -> bool:
+    """R-179: with SURGE_HEALTH=v2, a statement that comes back with no consolidated history is fetched again as standalone (companies without subsidiaries,
+    and some insurers / banks, publish standalone accounts only). Otherwise exactly as before."""
+    return ((os.environ if env is None else env).get("SURGE_HEALTH", "off") or "off").strip().lower() == "v2"
+
+
+def _empty_consolidated(body) -> bool:
+    """A consolidated statement body whose every history list is empty (the 24 Dec bodies of SBILIFE, IRFC, PAGEIND, BANDHANBNK ...)."""
+    if not isinstance(body, dict) or str(body.get("type", "consolidated")).lower() != "consolidated":
+        return False
+    lists = [body.get("history")] + [x.get("history") for k in ("income_statement", "cash_flow") for x in (body.get(k) or []) if isinstance(x, dict)]
+    lists = [x for x in lists if x is not None]
+    return bool(lists) and all(isinstance(x, list) and not x for x in lists)
+
+
 def collect(conn, get=None, sleep=time.sleep, now=None, pairs=None) -> dict:
     tok = token()
     if not tok:
@@ -59,8 +74,9 @@ def collect(conn, get=None, sleep=time.sleep, now=None, pairs=None) -> dict:
         from .watchlist_flow import universe_unified, universe_floor_cr                 # R-177: fundamentals for the one universe (floor, no top-250 cap)
         pairs = universe_isins(conn, 2000, universe_floor_cr()) if universe_unified() else universe_isins(conn)
     with conn.cursor() as cur:
-        cur.execute("select symbol, endpoint, fetched_at from surge_setup_v2_fundamentals where status = 200")
-        fresh = {(s, e) for s, e, at in cur.fetchall() if at is not None and now - at < timedelta(days=REFRESH_DAYS)}
+        cur.execute("select symbol, endpoint, fetched_at, body from surge_setup_v2_fundamentals where status = 200")
+        sa = standalone_on()
+        fresh = {(s, e) for s, e, at, b in cur.fetchall() if at is not None and now - at < timedelta(days=REFRESH_DAYS) and not (sa and _empty_consolidated(b))}
     out = {"symbols": len(pairs), "calls": 0, "ok": 0, "statuses": {}}
     for sym, isin in pairs:
         for ep, q in ENDPOINTS.items():
@@ -79,6 +95,15 @@ def collect(conn, get=None, sleep=time.sleep, now=None, pairs=None) -> dict:
                 if status == 200:
                     j = json.loads(r.text)
                     body = j.get("data", j) if isinstance(j, dict) else j
+                if status == 200 and sa and "type=consolidated" in q and _empty_consolidated(body):   # R-179: no consolidated accounts -> the standalone ones
+                    sleep(PACE)
+                    r2 = get(url.replace("type=consolidated", "type=standalone"), {"Authorization": f"Bearer {tok}", "Accept": "application/json"})
+                    out["standalone_calls"] = out.get("standalone_calls", 0) + 1
+                    if r2.status_code == 200:
+                        j2 = json.loads(r2.text)
+                        b2 = j2.get("data", j2) if isinstance(j2, dict) else j2
+                        if isinstance(b2, dict):
+                            body = {**b2, "type": "standalone"}
             except Exception as exc:                                                    # noqa: BLE001
                 status = -1
                 log.warning("SURGE|SETUPV2|FUND %s %s %s", sym, ep, type(exc).__name__)

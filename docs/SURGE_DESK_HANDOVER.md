@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 24 Dec 2026, about 21:05 IST)
+# Surge Desk: handover (as of 24 Dec 2026, about 22:20 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -277,7 +277,7 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
   - **At switch-on (24 Dec):** 6 symbols blocked, all CIRP filings (AGSTRA, AURIGROW, BILVYAPAR, DPSCLTD, GTLINFRA, SHRENIK); 155 tilted.
   - The Performance page groups trades with announcements in their conviction separately.
 
-## 10a. Financial-health block (R-174, `SURGE_HEALTH=on`, distress-only)
+## 10a. Financial-health block (R-174, R-179: `SURGE_HEALTH=v2`, distress-only)
 
 Owner (24 Dec 18:28 / 18:36 IST): never trade a stock that is financially unhealthy or at risk of regulatory restriction, liquidation or bankruptcy; distress-only, so funded loss-makers and turnarounds stay tradable.
 
@@ -291,6 +291,14 @@ Owner (24 Dec 18:28 / 18:36 IST): never trade a stock that is financially unheal
 | `health_no_data` | No profit, net worth or leverage figure at all: health cannot be verified, so no trade |
 
 **First live scan (24 Dec 20:56 IST, boot scan after the push of 3c048cc):** universe 270, 0 new armed, 166 forming, 271 rejected; desk: Core Watchlist 5 symbols, 0R watch-only 108, Skipped 211; no Traceback. Health blocks: no data 16, negative net worth 2 (GMRAIRPORT, IDEA), loss and cash burn 2 (OLAELEC, SWIGGY), loss with debt 1 (INDIGO), lender loss 1 (SAMMAANCAP), trade-for-trade 2 (MTARTECH, STLTECH: series BE). Announcements: 213 symbols read, 0 blocked (the 6 CIRP filers are below the ₹50 crore universe floor). URBANCO stays armed.
+
+**R-179 better rule (`SURGE_HEALTH=v2`, owner 24 Dec 22:02 IST: "make sure such good companies are not excluded because of the rule").** The first live scan refused 16 healthy companies as "no data" only because the quarterly-results table and the Upstox statements were empty for them. Before a stock counts as "cannot be verified", v2 now reads, in this order (the first source that has the figure wins, so no existing distress finding is ever overridden):
+1. `swing.fundamentals_quarterly` and the Upstox statements (as R-174);
+2. the NSE XBRL quarterly filings already stored (`swing.results_fin`): profit = the sum of the latest four quarters' PAT (consolidated preferred, at least two quarters, filed on or before the scan date), net worth = the latest equity, D/E = borrowings / equity of that filing;
+3. the Upstox key ratios: ROE (else P/E) for the sign of the profit, P/B for the sign of net worth, net NPA for lenders.
+
+Only a stock with no figure from any source stays blocked as no data. The distress rules are unchanged: they still need a loss together with debt, cash burn, negative net worth or a lender's bad loans. The Upstox collector also refetches a statement as standalone when the consolidated one comes back empty (companies without subsidiaries, some banks / insurers).
+Check on the 16 before switching: all 16 profitable with positive net worth (14 from the filings, ICICIGI and SBILIFE from ROE / P/B), so none is blocked under v2.
 
 A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter loss (ATHERENERG, COHANCE, CROMPTON, INDIGO, MEESHO, PPLPHARMA, SWIGGY, TMPV, URBANCO); they trade unless one of the rules above applies.
 
@@ -323,7 +331,7 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 | `SURGE_SETUP_V2_{BOS_RETEST,...,WYCKOFF}` | (unset) | Per-setup overrides |
 | `SURGE_U_MAX_RISK_NEAR/MEDIUM/LONG` | (unset: 10 / 12 / 15) | Tier-0 structural risk limits |
 | `CORP_ANN` | **live** (R-175) | Announcements block and tilt; `shadow` = collect only; `off` stops it |
-| `SURGE_HEALTH` | **on** (R-174) | Distress-only health block; `off` = no health block |
+| `SURGE_HEALTH` | **v2** (R-179) | Distress-only health block reading quarterly results, Upstox statements, NSE filings and key ratios; `on` = R-174 (quarterly results and Upstox statements only); `off` = no health block |
 | `SURGE_POLL_DAY_HIGH` | **on** (R-173) | Fill when the day's high reached the buy-stop; `off` = LTP at the check only |
 | `SURGE_UNIVERSE` / `SURGE_UNIVERSE_FLOOR_CR` | **unified** / **50** (R-177) | One universe for all 8 setups; `off` = top 250 + Swing report candidates |
 | `SV2_CACHE_SECONDS` / `HTTP_GZIP` | (unset: 300 / on) (R-176) | Page cache and compression; `60` / `off` = before |
@@ -337,7 +345,7 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 ## 13. Tests
 
 **Engine:**
-- `python -m surge_setup_v2.tests.test_unified`: 101/101 with the switches off; 108/108 with v2 / v2 / unified, health on, day high on, announcements live.
+- `python -m surge_setup_v2.tests.test_unified`: 118/118 with the switches off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
 - `python -m surge_setup_v2.tests.test_setup_v2`: 324/324, with the switch off.
 - Golden `python3 test_surge_v3_whole.py`: 46/46, hash `fa3684fb…ab703` unchanged.
 
@@ -370,11 +378,12 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 8 | 15-minute store for research | Off (R-124); the poll reads intraday candles live for the armed names only |
 | 10 | Forming Swing-family rows more than 5 % under the pivot | Not polled intraday; they arm at the evening scan |
 | 11 | Weak 2024–26 record in every replay | See Section 17: a market-regime effect, magnified by survivor-only data flattering 2019–23; measured live on the Performance page |
-| 12 | 16 universe stocks blocked as `health_no_data` | Since R-177 widened the universe, 16 stocks have no quarterly results stored at all (BANDHANBNK, BDL, CUB, ENRIN, GRSE, GVT&D, ICICIAMC, ICICIGI, IRFC, KARURVYSYA, LGEINDIA, NETWEB, PAGEIND, POWERINDIA, SBICARD, SBILIFE). By the owner's rule (no data = no trade) they are refused until their results are loaded; a backfill needs the owner's go-ahead |
+| 12 | 16 universe stocks blocked as `health_no_data` | Fixed by R-179 (`SURGE_HEALTH=v2`): verified from the NSE filings / key ratios; all 16 pass |
 | 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
 
+- 24 Dec 22:02 IST (R-179): "Yes, you should make sure such good companies are not excluded because of the rule. If needed, implement a better rule which only excludes the ones which must be excluded not the healthy ones."
 - 24 Dec 18:36 IST (R-173..R-177): "to my knowledge Distress - Only is an option to go with ... If agree, I approve all 4 along with Distress-only call." (day's-high trigger, lighter page, one universe replayed first, announcements as blocks and tilts, distress-only health block.) 03:57 IST: "drop it" (52-week-high breakout trigger, R-169: 2024–26 −0.11R).
 - 24 Dec 00:53 IST (R-165): "Yes to all your questions. implement all of these including measured move change and make it live and then report it in daily EOD. Fib pivot points - both weekly and monthly."
 
