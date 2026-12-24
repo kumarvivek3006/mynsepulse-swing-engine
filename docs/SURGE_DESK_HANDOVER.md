@@ -57,7 +57,7 @@ GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payloa
 | `surge_setup_v2/report_integration.py` | Switches and modes (the Swing family joins under unified), jobs, payload, view slices (incl. `performance`) |
 | `surge_setup_v2/pivot_detector.py` | 5-5 / 3-3 pivots, non-repainting; equal highs count under unified |
 | `surge_setup_v2/{bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_pullback, wyckoff_acc}.py` | The seven detectors (order block needs a break of structure under unified) |
-| `corp_announcements.py` | NSE announcements collector + interpreter (shadow) |
+| `corp_announcements.py` | NSE announcements collector + interpreter; `assess` / `for_symbols` give the blocks and tilts (R-175) |
 | `surge_routes.py` | `GET /jobs/surge-setups-v2?view=desk\|open\|forming\|skipped\|activity\|health\|performance`, `POST /jobs/surge-setups-v2/scan` |
 | `bulk_block.py` | Waits for the shared NSE lock instead of skipping silently |
 
