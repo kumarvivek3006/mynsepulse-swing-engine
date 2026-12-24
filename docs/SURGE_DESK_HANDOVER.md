@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 25 Dec 2026, about 03:30 IST)
+# Surge Desk: handover (as of 25 Dec 2026, about 04:00 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -176,6 +176,7 @@ The owner's combination of the breakout pullback and the FVG fill (the standalon
 - Stop: min(gap bottom, pivot) − 0.5 ATR. T1: measured move (pivot + base height); supply gates R:R as for every setup. Time stop 120 sessions.
 - Forming: "a pullback into the breakout gap a–b (50 % fill at x) holding above y"; the card shows the gap as the zone.
 - Replay (R-184, the shipped module): 131 signals in 7 years, 9 fills with the close fill, +0.37R [−0.72, +1.72], 2024–26 −0.48 on 4: rare, no evidence either way.
+- Live from 25 Dec 03:39 IST (push ff2168f). First scan (03:52 IST): 3 forming (BELRISE, BSE, ENGINERSIN), 1 skipped (ANANDRATHI, earnings bottom tenth); FVG fill retired with 0 new rows.
 
 ### Setups
 
