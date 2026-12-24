@@ -77,6 +77,19 @@ p = SP.parse_pledge(XML('<in:PercentageOfSharesPledged contextRef="T">140</in:Pe
 check("a value outside 0-100 is rejected", p["pct"] is None and p["ambiguous"], str(p))
 p = SP.parse_pledge(XML('<in:SomethingElse contextRef="T">5</in:SomethingElse>'))
 check("no pledge facts: None, not zero", p["pct"] is None and not p["ambiguous"] and p["names"] == [])
+XML2 = lambda body: ('<?xml version="1.0"?><xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:in="http://x" xmlns:xbrldi="http://www.xbrl.org/2006/xbrldi">'
+                     '<xbrli:context id="P"><xbrli:entity><xbrli:segment><xbrldi:explicitMember dimension="in:CategoryAxis">in:ShareholdingOfPromoterAndPromoterGroupMember</xbrldi:explicitMember></xbrli:segment></xbrli:entity><xbrli:period><xbrli:instant>2026-09-30</xbrli:instant></xbrli:period></xbrli:context>'
+                     '<xbrli:context id="Q"><xbrli:entity><xbrli:segment><xbrldi:explicitMember dimension="in:CategoryAxis">in:PublicShareholdingMember</xbrldi:explicitMember></xbrli:segment></xbrli:entity><xbrli:period><xbrli:instant>2026-09-30</xbrli:instant></xbrli:period></xbrli:context>'
+                     '<xbrli:context id="R"><xbrli:entity><xbrli:segment><xbrldi:explicitMember dimension="in:CategoryAxis">in:ShareholdingOfPromoterAndPromoterGroupMember</xbrldi:explicitMember><xbrldi:explicitMember dimension="in:NameAxis">in:Holder1Member</xbrldi:explicitMember></xbrli:segment></xbrli:entity><xbrli:period><xbrli:instant>2026-09-30</xbrli:instant></xbrli:period></xbrli:context>'
+                     + body + '</xbrli:xbrl>').encode()
+p = SP.parse_pledge(XML2('<in:PledgedSharesAsAPercentageOfTotalShares contextRef="P">51</in:PledgedSharesAsAPercentageOfTotalShares><in:PledgedSharesAsAPercentageOfTotalShares contextRef="R">90</in:PledgedSharesAsAPercentageOfTotalShares>'
+                         '<in:EncumberedSharesAsAPercentageOfTotalShares contextRef="P">60</in:EncumberedSharesAsAPercentageOfTotalShares><in:PledgedSharesAsAPercentageOfTotalShares contextRef="Q">0</in:PledgedSharesAsAPercentageOfTotalShares>'))
+check("R-170: pledge facts only in dimensional contexts -> the promoter-group TOTAL context (one member) is read, 'pledged' preferred over total encumbrance; the holder row and the public row are ignored",
+      p["pct"] == 51.0 and p["how"] == "promoter_member" and p["facts"] == 4, str(p))
+p = SP.parse_pledge(XML2('<in:NumberOfSharesPledged contextRef="P">250</in:NumberOfSharesPledged><in:NumberOfSharesHeld contextRef="P">1000</in:NumberOfSharesHeld>'))
+check("R-170: promoter context without a percentage: pledged shares / the group's shares", p["pct"] == 25.0 and p["how"] == "promoter_member", str(p))
+p = SP.parse_pledge(XML2('<in:SharesPledgedPercent contextRef="Q">5</in:SharesPledgedPercent>'))
+check("R-170: pledge facts only for the public: no promoter context, None (never guessed), but facts counted", p["pct"] is None and p["facts"] == 1 and not p["ambiguous"], str(p))
 try:
     SP.parse_pledge(b"<not xml")
     check("bad xml raises ValueError", False)

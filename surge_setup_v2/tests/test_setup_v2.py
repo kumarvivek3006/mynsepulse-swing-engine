@@ -221,7 +221,7 @@ for f in sorted(os.listdir(pkg)):
 try:
     diff = subprocess.run(["git", "diff", "--name-only", "origin/main"], capture_output=True, text=True, cwd=ROOT).stdout.split()
     new = subprocess.run(["git", "ls-files", "--others", "--exclude-standard"], capture_output=True, text=True, cwd=ROOT).stdout.split()
-    allowed_mod = {"scheduler.py", "surge_routes.py", "PROJECT_HANDOVER.md", "surge_setup_detectors.py", "surge_state_machine.py", "bulk_block.py"}   # bulk_block: R-163 lock wait
+    allowed_mod = {"scheduler.py", "surge_routes.py", "PROJECT_HANDOVER.md", "surge_setup_detectors.py", "surge_state_machine.py", "bulk_block.py", "shp_pledge.py", "test_surge_smartmoney.py"}   # bulk_block: R-163 lock wait; shp_pledge + its test: R-170 pledge mapping
     changed = [f for f in diff if not f.startswith("surge_setup_v2/") and not f.startswith("docs/") and not f.startswith("research_21dec/")]
     check("collision", "only the allowed existing files changed (scheduler / routes hooks, handover, DIAGNOSTIC markers)", set(changed) <= allowed_mod, str(sorted(set(changed) - allowed_mod)))
     for f in ("surge_setup_detectors.py", "surge_state_machine.py"):

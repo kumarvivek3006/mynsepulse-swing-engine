@@ -38,27 +38,56 @@ def _num(txt):
         return None
 
 
+PROMOTER_MEMBER = re.compile(r"Promoter", re.I)
+PLEDGE_ONLY = re.compile(r"Pledg", re.I)
+RESET_BEFORE = "2026-12-24 01:00:00+00"     # R-170: rows parsed before this fix with no figure are re-queued (the first two runs found no pledge facts at all)
+
+
 def parse_pledge(data) -> dict:
-    """{pct, how, names, ambiguous}: pct = pledged % of the promoter group's shares (0-100) or None; how = 'percent_fact' | 'shares_ratio' | None."""
+    """{pct, how, names, ambiguous, facts, members}: pct = pledged % of the promoter group's shares (0-100) or None;
+    how = 'percent_fact' | 'shares_ratio' | 'promoter_member' | None; facts = pledge-named facts in ANY context (0 = the mapping found nothing in this file);
+    members = a sample of the dimension members of the contexts those facts use (diagnostic).
+    R-170 (24 Dec 2026): the live files' pledge facts sit only in DIMENSIONAL contexts (23-24 Dec runs: 1,596 files, every non-dimensional name list empty),
+    so a second stage reads the contexts whose dimension member names the promoter group."""
     try:
         root = ET.fromstring(data)
     except ET.ParseError as exc:
         raise ValueError("bad xml") from exc
-    dimensional = set()
+    dimensional, members = set(), {}
     for el in root.iter():
         if RX._local(el.tag) == "context":
-            if any(RX._local(ch.tag).lower() in ("explicitmember", "typedmember") for ch in el.iter()):
+            mem = [RX._local((ch.text or "").strip()) for ch in el.iter() if RX._local(ch.tag).lower() in ("explicitmember", "typedmember")]
+            if mem or any(RX._local(ch.tag).lower() in ("explicitmember", "typedmember") for ch in el.iter()):
                 dimensional.add(el.get("id"))
+                members[el.get("id")] = [m for m in mem if m]
     pl_pct, pl_sh, prom_sh, names = [], [], [], set()
+    dim_pct: dict[str, list[tuple[str, float]]] = {}
+    dim_sh: dict[str, list[float]] = {}
+    dim_prom: dict[str, list[float]] = {}
+    facts, dim_names, used = 0, set(), []
     for el in root.iter():
         ln = RX._local(el.tag)
         cr = el.get("contextRef")
-        if cr is None or el.text is None or cr in dimensional:
+        if cr is None or el.text is None:
             continue
         v = _num(el.text)
         if v is None:
             continue
+        if cr in dimensional:
+            if PLEDGE_NAME.search(ln):
+                facts += 1
+                dim_names.add(ln)
+                if cr not in used:
+                    used.append(cr)
+                if PERCENT_NAME.search(ln):
+                    dim_pct.setdefault(cr, []).append((ln, v))
+                elif SHARES_NAME.search(ln):
+                    dim_sh.setdefault(cr, []).append(v)
+            elif any(p.search(ln) for p in PROMOTER_SHARES) or re.search(r"NumberOfShares|SharesHeld", ln, re.I):
+                dim_prom.setdefault(cr, []).append(v)
+            continue
         if PLEDGE_NAME.search(ln):
+            facts += 1
             names.add(ln)
             if PERCENT_NAME.search(ln):
                 pl_pct.append(v)
@@ -66,7 +95,8 @@ def parse_pledge(data) -> dict:
                 pl_sh.append(v)
         elif any(p.search(ln) for p in PROMOTER_SHARES):
             prom_sh.append(v)
-    out = {"pct": None, "how": None, "names": sorted(names)[:12], "ambiguous": False}
+    sample = {c: members.get(c, []) for c in used[:6]}
+    out = {"pct": None, "how": None, "names": sorted(names)[:12], "ambiguous": False, "facts": facts, "dim_names": sorted(dim_names)[:12], "members": sample}
     if pl_pct:
         cands = sorted(set(round(x, 4) for x in pl_pct))
         if len(cands) == 1 or max(cands) - min(cands) < 1e-6:
@@ -85,6 +115,33 @@ def parse_pledge(data) -> dict:
             out.update(pct=round(100.0 * a[0] / b[0], 2), how="shares_ratio")
         else:
             out["ambiguous"] = True
+        return out
+    # stage 2 (R-170): the promoter group's own context(s). Prefer the "pledged" column (XIV) over total encumbrance (XVII). One context whose members name
+    # the promoter group and no other member (the group TOTAL) wins; several promoter contexts that disagree = ambiguous, never guessed.
+    prom_ctx = [c for c in set(dim_pct) | set(dim_sh) if any(PROMOTER_MEMBER.search(m) for m in members.get(c, []))]
+    if not prom_ctx:
+        return out
+    def pct_of(c):
+        vals = dim_pct.get(c) or []
+        pick = [v for n, v in vals if PLEDGE_ONLY.search(n)] or [v for _n, v in vals]
+        if pick:
+            u = sorted(set(round(x, 4) for x in pick))
+            return u[0] if len(u) == 1 else "amb"
+        sh, pr = dim_sh.get(c) or [], dim_prom.get(c) or []
+        if len(set(sh)) == 1 and len(set(pr)) >= 1:
+            tot = max(pr)
+            return round(100.0 * sh[0] / tot, 4) if tot > 0 and 0 <= sh[0] <= tot else "amb"
+        return None
+    total = [c for c in prom_ctx if len(members.get(c, [])) == 1] or prom_ctx
+    vals = {c: pct_of(c) for c in total}
+    good = sorted(set(v for v in vals.values() if isinstance(v, float)))
+    if any(v == "amb" for v in vals.values()) or len(good) != 1:
+        out["ambiguous"] = bool(good or any(v == "amb" for v in vals.values()))
+        return out
+    if 0.0 <= good[0] <= 100.0:
+        out.update(pct=round(good[0], 2), how="promoter_member")
+    else:
+        out["ambiguous"] = True
     return out
 
 
@@ -94,11 +151,14 @@ PENDING = """select symbol, period_end, xbrl_url from shareholding where xbrl_ur
 def fetch_pending(conn, session, max_requests: int | None = None, sleep: float | None = None) -> dict:
     max_requests = int(os.environ.get("SHP_PLEDGE_MAX_REQUESTS", "800")) if max_requests is None else max_requests
     sleep = float(os.environ.get("SHP_PLEDGE_SLEEP", "0.6")) if sleep is None else sleep
-    with conn.cursor() as cur:
+    with conn.cursor() as cur:                                                       # R-170: re-queue the files the first runs marked without a figure
+        cur.execute("update shareholding set pledge_parsed_at = null where promoter_pledge_pct is null and pledge_parsed_at is not null and pledge_parsed_at < %s", (RESET_BEFORE,))
+        requeued = cur.rowcount
         cur.execute(PENDING, (max_requests,))
         todo = cur.fetchall()
-    st = {"todo": len(todo), "pledge_found": 0, "unresolved": 0, "http_other": 0, "bad_xml": 0, "stopped": None}
-    streak = shown = 0
+    conn.commit()
+    st = {"todo": len(todo), "pledge_found": 0, "unresolved": 0, "no_pledge_facts": 0, "http_other": 0, "bad_xml": 0, "stopped": None, "requeued": requeued}
+    streak = shown = nofacts = 0
     for sym, pend, raw_url in todo:
         url = RX.url_of(raw_url)
         if url is None:
@@ -131,13 +191,23 @@ def fetch_pending(conn, session, max_requests: int | None = None, sleep: float |
             continue
         if shown < 5:
             shown += 1
-            log.info("SHP|PLEDGE|NAMES %s %s %s", sym, pend, p["names"])
+            log.info("SHP|PLEDGE|NAMES %s %s total=%s dimensional=%s members=%s facts=%s how=%s pct=%s", sym, pend, p["names"], p.get("dim_names"), json.dumps(p.get("members"), default=str), p.get("facts"), p.get("how"), p.get("pct"))
+        if not p.get("facts"):                                                      # R-170: no pledge fact anywhere = the mapping, not the company; never mark it parsed
+            st["no_pledge_facts"] += 1
+            nofacts += 1
+            if nofacts >= 20:
+                st["stopped"] = "mapping finds no pledge facts in 20 files in a row"
+                log.error("SHP|PLEDGE|MAPPING no pledge-named fact in 20 consecutive files; stopping without marking them")
+                break
+            time.sleep(sleep)
+            continue
+        nofacts = 0
         with conn.cursor() as cur:
             cur.execute("update shareholding set promoter_pledge_pct = %s, pledge_parsed_at = now() where symbol = %s and period_end = %s", (p["pct"], sym, pend))
         if p["pct"] is None:
             st["unresolved"] += 1
             if p["ambiguous"]:
-                log.error("SHP|PLEDGE|AMBIGUOUS %s %s %s", sym, pend, p["names"])
+                log.error("SHP|PLEDGE|AMBIGUOUS %s %s %s %s %s", sym, pend, p["names"], p.get("dim_names"), json.dumps(p.get("members"), default=str))
         else:
             st["pledge_found"] += 1
         if (st["pledge_found"] + st["unresolved"]) % 100 == 0:
