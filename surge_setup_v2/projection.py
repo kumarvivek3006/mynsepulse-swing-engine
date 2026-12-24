@@ -13,6 +13,7 @@ Per setup (the zone low `zl` the setup bar is assumed to touch, and the stop rul
   BO_PULLBACK      zl = breakout pivot                           stop = pivot - 0.5 ATR          (module: same)
   BO_FVG           zl = 50 % of the breakout gap                 stop = min(gap low, pivot) - 0.5 ATR (module: same); T1 = measured move
   WYCKOFF_ACC      zl = today's low (the last point of support)  stop = spring - 1 ATR           (module: same); T1 = entry + 2R
+                   R-187 SURGE_WYCKOFF_STOP=lps: stop = zl - 1 ATR (module: LPS bar low - 1 ATR)
 T1: the setup's structural target where the module has one that does not need the setup bar (order block prior swing high or measured move, pullback swing high,
 Wyckoff 2R), else the next 5-5 pivot high above the projected entry; gates.levels then applies the minimum R:R and T2 exactly as for an armed setup.
 """
@@ -44,7 +45,8 @@ def _zone(name: str, c: dict, b, t: int, atr: float):
     if name == "BO_PULLBACK" and fin(c.get("pivot")):
         z = float(c["pivot"]); return z, z - 0.5 * atr, None, (None, None)
     if name == "WYCKOFF_ACC" and fin(c.get("spring")):
-        return float(b.l[t]), float(c["spring"]) - 1.0 * atr, None, (float(c["sc"]) if fin(c.get("sc")) else None, float(c["ar"]) if fin(c.get("ar")) else None)
+        from .unified import wyckoff_lps_stop                                             # R-187: SURGE_WYCKOFF_STOP=lps -> the assumed LPS bar's low (zl) - 1 ATR
+        return float(b.l[t]), (float(b.l[t]) if wyckoff_lps_stop() else float(c["spring"])) - 1.0 * atr, None, (float(c["sc"]) if fin(c.get("sc")) else None, float(c["ar"]) if fin(c.get("ar")) else None)
     return None
 
 

@@ -25,7 +25,9 @@ def evaluate(b, t: int, P, x=None) -> dict | None:
     atr = b.atr14[t]
     if not fin(atr) or atr <= 0:
         return None
-    for k in range(t, max(60, t - 15) - 1, -1):                                         # the breakout bar, within the last 15 sessions
+    from .unified import bo_pullback_oldest_first                                       # R-187: the switch is read in unified (this module stays pure)
+    ks = range(max(60, t - 15), t + 1) if bo_pullback_oldest_first() else range(t, max(60, t - 15) - 1, -1)
+    for k in ks:                                                                       # the breakout bar, within the last 15 sessions (R-187 v2: oldest first)
         base = base_before(b, k)
         if base is None:
             continue

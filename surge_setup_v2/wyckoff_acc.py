@@ -2,8 +2,10 @@
 from __future__ import annotations
 import numpy as np
 from .definitions import fin, close_top, vol_ratio, candle, armed, forming
+from . import unified as U
 
 NAME = "WYCKOFF_ACC"
+LPS_BASIS = "last point of support low - 1.0 ATR"                                   # R-187 (SURGE_WYCKOFF_STOP=lps, read in unified)
 
 
 def events(b, t: int):
@@ -44,7 +46,8 @@ def evaluate(b, t: int, P, x=None) -> dict | None:
         return None
     k = w["sos_bar"]
     if t < k + 10:
-        return forming(NAME, t, f"a low-volume last point of support between sessions {k + 10 - t} and {k + 20 - t} from now", **w)
+        return forming(NAME, t, f"a low-volume last point of support between sessions {k + 10 - t} and {k + 20 - t} from now", **w,
+                       **({"stop_basis": LPS_BASIS} if U.wyckoff_lps_stop() else {}))
     if t > k + 20:
         return None
     if any(b.l[q] <= w["spring"] for q in range(k + 1, t + 1)):
@@ -52,5 +55,8 @@ def evaluate(b, t: int, P, x=None) -> dict | None:
     vr = vol_ratio(b, t)
     checks = {"trigger": bool(b.l[t] > w["spring"] and b.c[t] > w["ar"]), "volume": bool(vr is not None and vr < 0.7), "close_quality": close_top(b, t, 0.30),
               "candle": candle(b, t, atr) is not None, "hold": bool(b.c[t] > w["ar"]), "lps_volume_ratio": vr}
+    if U.wyckoff_lps_stop():                                                         # R-187: under the last point of support
+        stop = float(b.l[t]) - 1.0 * float(atr)
+        return armed(NAME, b, t, stop, None, "entry + 2R (base top is below entry)", (w["sc"], w["ar"]), stop, checks, float(b.l[t]), **w, stop_basis=LPS_BASIS)
     stop = w["spring"] - 1.0 * float(atr)
     return armed(NAME, b, t, stop, None, "entry + 2R (base top is below entry)", (w["sc"], w["ar"]), stop, checks, float(b.l[t]), **w)

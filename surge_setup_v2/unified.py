@@ -83,6 +83,23 @@ def targets_v2(env=None) -> bool:
     return ((os.environ if env is None else env).get(TARGETS_SWITCH, "off") or "off").strip().lower() == "v2"
 
 
+BO_PULLBACK_SWITCH = "SURGE_BO_PULLBACK"     # R-187 (audit F2, owner approved 25 Dec 2026 04:10 IST): off | v2 - breakouts read oldest first
+WYCKOFF_STOP_SWITCH = "SURGE_WYCKOFF_STOP"   # R-187 (audit F4, owner approved 25 Dec 2026 04:10 IST): off | lps - the stop under the last point of support
+
+
+def bo_pullback_oldest_first(env=None) -> bool:
+    """SURGE_BO_PULLBACK=v2: bo_pullback reads breakouts oldest first. After a real breakout the base rule can also accept a window that contains the breakout bar
+    itself; reading newest first can stop on that false breakout. off = the newest-first loop exactly."""
+    return ((os.environ if env is None else env).get(BO_PULLBACK_SWITCH, "off") or "off").strip().lower() == "v2"
+
+
+def wyckoff_lps_stop(env=None) -> bool:
+    """SURGE_WYCKOFF_STOP=lps: the Wyckoff stop goes under the last point of support (the setup bar's low) - 1 ATR instead of the spring - 1 ATR (median risk 17 %,
+    60 % of armed setups rejected as stop too far). The LPS low is always above the spring (a break of the spring voids the setup), so it is always the tighter stop.
+    off = spring - 1 ATR exactly."""
+    return ((os.environ if env is None else env).get(WYCKOFF_STOP_SWITCH, "off") or "off").strip().lower() == "lps"
+
+
 PULLBACK_ZONE_SWITCH = "SURGE_PULLBACK_ZONE"   # R-165 (owner, 24 Dec 2026 00:47-00:53 IST): off | on - the support-zone pullback (pullback.evaluate_zone)
 
 
@@ -187,12 +204,10 @@ def _levels_v2(entry: float, R: float, base: dict, min_rr: float | None, pool: l
     return {**base, "t1": None, "t1_rule": "open air: no structural level or projection above, trail only", "t2": None, "t2_rule": None, "rr": None, "open_air": True,
             "targets": "v2"}
 
-def find_base(b, P, t: int, max_depth: float = 0.35, min_len: int = 10, max_len: int = 120, broken_within: int | None = 5, fail_atr: float | None = None) -> dict | None:
+def find_base(b, P, t: int, max_depth: float = 0.35, min_len: int = 10, max_len: int = 120, broken_within: int = 5) -> dict | None:
     """A base from real swing points (audit R1): the pivot is a confirmed swing high; the base is the range from it to today (intact) or to the breakout bar.
     Intact: no close above the pivot since it formed, at least `min_len` sessions, depth <= `max_depth`. Broken: the first close above the pivot came within the
-    last `broken_within` sessions after such a base. Returns pivot, base_low, depth, length, status, breakout bar, last contraction low, tightening.
-    R-185 (SURGE_LATE_RETEST=v2, owner 25 Dec 02:12 IST: no fixed time for a LATE entry): broken_within=None keeps a broken base with no time limit; fail_atr ends it on
-    a close below pivot - fail_atr ATR. A newer confirmed swing high is examined first, so a new base under a new higher high (>= min_len sessions) takes over."""
+    last `broken_within` sessions after such a base. Returns pivot, base_low, depth, length, status, breakout bar, last contraction low, tightening."""
     highs = [int(k) for k in P.usable("swing", "high", t) if k >= t - max_len]
     for k in reversed(highs):
         piv = float(b.h[k])
@@ -210,10 +225,8 @@ def find_base(b, P, t: int, max_depth: float = 0.35, min_len: int = 10, max_len:
             if bo is None:
                 continue
             return None
-        if bo is not None and broken_within is not None and t - bo > broken_within:
+        if bo is not None and t - bo > broken_within:
             return None                                                                  # the latest base broke too long ago: no fresh structure
-        if bo is not None and fail_atr is not None and fin(b.atr14[t]) and any(b.c[j] < piv - fail_atr * float(b.atr14[t]) for j in range(bo + 1, t + 1)):
-            return None                                                                  # R-185: the breakout failed (a close below pivot - fail_atr ATR): the structure is invalid
         lows = [int(j) for j in P.usable("internal", "low", end) if k < j <= end and b.l[j] < piv]
         last_low = float(b.l[lows[-1]]) if lows else lo
         half = max(2, length // 2)

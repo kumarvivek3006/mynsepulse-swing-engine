@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 25 Dec 2026, about 04:00 IST)
+# Surge Desk: handover (as of 25 Dec 2026, about 05:50 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -353,8 +353,10 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 | `SURGE_MCAP_FLOOR_CR` | **5000** (R-181, on 25 Dec) | Minimum market cap; known caps only, unknown stays in |
 | `SURGE_SERIES_DAILY` | **on** (R-181, 25 Dec) | Trade-for-trade status from today's NSE bhavcopy instead of the monthly list |
 | `SURGE_PROMOTER_CUT` | **v2** (R-181, 25 Dec) | Promoter-cut flag excuses minimum-public-shareholding sales and dilution |
-| `SURGE_HEALTH_TWO_LOSS` | **on** (R-181, 25 Dec) |
-| `SURGE_LATE_RETEST` | (unset: off; `v2`) (R-185) | Base-breakout late retest by structure, no time window. Replayed worse than off (R-185: +0.295R vs +0.473R; total +80.5R vs +88.9R): stays off | Block two back-to-back loss quarters inside a positive four-quarter total |
+| `SURGE_HEALTH_TWO_LOSS` | **on** (R-181, 25 Dec) | Block two back-to-back loss quarters inside a positive four-quarter total |
+| `SURGE_BO_PULLBACK` | (unset: off; `v2`) (R-187) | Breakout pullback reads breakouts oldest first (audit F2). Replayed −0.209R vs −0.166R, total −15.0R vs −11.8R (two trades differ): stays off |
+| `SURGE_WYCKOFF_STOP` | (unset: off; `lps`) (R-187) | Wyckoff stop under the last point of support − 1 ATR (audit F4). 73 fills at +0.01R vs 5 at +1.38R; total +0.9R vs +6.9R: stays off |
+| ~~`SURGE_LATE_RETEST`~~ | removed (R-187) | The R-185 structure-based late retest replayed worse; the owner dropped it 25 Dec 04:10 IST and the code is gone |
 | `SURGE_U_TARGETS` | **v2** (R-165) | Projections are reference targets, only supply gates R:R; `off` = R-163 levels exactly |
 | `SURGE_PULLBACK_ZONE` | **v2** (R-166) | The support-zone pullback; `on` = R-165 as first shipped; `off` = the exact 20-EMA touch exactly |
 | `UPSTOX_ANALYTICS_TOKEN` | set by the owner | Never read, logged or asked for |
@@ -364,8 +366,9 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 ## 13. Tests
 
 **Engine:**
-- `python -m surge_setup_v2.tests.test_unified`: 147/147 with the switches off (R-185); 154/154 with every switch on; earlier 133/133 (R-181); 140/140 with v2 / v2 / unified / health v2 (earlier: 118/118 off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
-- `python -m surge_setup_v2.tests.test_setup_v2`: 353/353 (R-184: the BO_FVG textbook case added).
+- `python -m surge_setup_v2.tests.test_unified`: 149/149 (R-187: the R-185 tests removed, 4c R-187 added); earlier 147/147 with the switches off (R-185); 154/154 with every switch on; earlier 133/133 (R-181); 140/140 with v2 / v2 / unified / health v2 (earlier: 118/118 off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
+- `python -m surge_setup_v2.tests.test_setup_v2`: 353/353 (R-187: unchanged, golden hash too; R-184: the BO_FVG textbook case added).
+- `python3 test_surge_live.py`: 26/26 (R-187).
 - Golden `python3 test_surge_v3_whole.py`: 46/46, hash `fa3684fb…ab703` unchanged.
 
 Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname=suetest user=postgres`).
@@ -404,13 +407,15 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 16 | Health checks not covered | Interest coverage (a profitable company that cannot pay its interest), the trend of the last two quarters inside a positive four-quarter total, auditor qualifications (`auditor_flag` always null; only an auditor resignation announcement blocks), lenders' capital adequacy / gross NPA, insurers' solvency ratio, one-off gains inside PAT, staleness of the Upstox ratios used as fallback, pledge (parser verification 25 Dec 04:45 IST) |
 | 17 | R-181 replay: a ₹20 crore floor is worse than ₹50 crore for both setups (ex-2023 and 2024–26), so the floor stays ₹50 crore; `docs/r181_universe_and_health_fixes.md`. Universe size (owner, 24 Dec 23:04 IST: "why we have fixed 269 stocks ... Shouldnt universe be larger") | Not a fixed number: the base list is the Nifty 500 constituents (`UNIVERSE=nifty500`, `ingest.sync_universe`, monthly; 531 active symbols carry prices), then the 20-day median traded value >= ₹50 crore (R-177) -> 275 today (270 after missing / quarantined bars). Counts by floor today: ₹100 cr 190, ₹50 cr 275, ₹25 cr 361, ₹20 cr 388, ₹10 cr 475, ₹5 cr 513. The ₹50 crore line came from the R-177 replay (₹10-50 crore band: 44 fills, ex-2023 −0.17R, 2024-26 −0.48R on 13): thin evidence. Nothing outside the Nifty 500 has price data, so it cannot be scanned at all |
 | 20 | R-183 (`docs/r183_bofvg_and_late_retest.md`) | The FVG + breakout-pullback combination is not a candidate (9–15 trades in 7 years, no evidence, 2024–26 negative). Late base-breakout retests keep the original breakout's stop (POONAWALLA ₹468.78, 12.2 %), so the live rule almost never trades them (1 fill in 2,042 retests); entering above the retest bar with the stop under its low − 0.5 ATR replayed +0.19R (ex-2023 +0.07, 2024–26 +0.12, 143 fills). Building it needs a late-retest arming step and a ~15-session retest window; switch off until the owner decides |
-| 21 | R-186 levels audit (`docs/r186_levels_audit.md`) | F1 base breakout 3–5 % below the pivot armed then rejected as chase (fix NEAR_PIVOT 0.97); F2 breakout pullback reads breakouts newest first (fix oldest first, replay); F4 Wyckoff stop too far (60 %); F5 R:R to first supply (by design); F6 pivot confirmation lag; F7 order-block stops widest. All wait for the owner |
+| 21 | R-186 levels audit (`docs/r186_levels_audit.md`) | F1 base breakout 3–5 % below the pivot armed then rejected as chase (fix NEAR_PIVOT 0.97): offered, waits for the owner. F2 / F4 built and replayed by R-187 (`docs/r187_bopullback_wyckoff_fixes.md`): both worse, both off. F5 R:R to first supply (by design); F6 pivot confirmation lag; F7 order-block stops widest |
+| 22 | Standalone breakout pullback loses in every replay (R-182 / R-187: −0.17R, 2024–26 −0.34R on 40; only 2023 positive) | The owner kept it live (25 Dec 02:29 IST); his call whether to retire it |
 | 19 | The six other setups, replayed under the current rules (R-182, `docs/r182_six_setups_replay.md`; absolute net R, ex-2023 / 2024–26) | BOS retest +0.33 (+0.16 / +0.03, 612 fills); order block +0.48 (+0.41 / +0.43, 84); liquidity sweep +0.13 (+0.09 / −0.08, 385); FVG fill +0.14 (−0.08 / −0.15, 287); breakout pullback −0.17 (−0.47 / −0.34, 71); Wyckoff 5 fills. FVG fill and breakout pullback are candidates for shadow (owner's call) |
 | 18 | Fixed by R-182 (setup name, pullback support line, other setups on the card). The setup name was not on the card front (owner, 25 Dec 00:11 IST: "do not see any mention of other set ups besides pullback and breakout") | All 8 setups are live (modes all live_ui) and run through the same tree: 25 Dec 00:16 IST scan by setup (forming / rejected): BOS retest 13 / 18, order block 31 / 6, liquidity sweep 3 / 12, FVG fill 24 / 11, pullback 32 / 9, breakout pullback 1 / 0, Wyckoff 2 / 6, base breakout 65 / 204; armed: URBANCO is an FVG fill, ETERNAL a pullback, DIVISLAB a base breakout. But the Swing card's front line (`card-labels.setupWhy`) speaks only the Swing vocabulary ("Breakout", "Pullback to 20EMA", "Armed · x % below pivot", "Setting up"), the setup name sits only in the thesis inside the details, and the canonical desk shows one row per symbol and horizon (`desk-canonical` best row), so a symbol's other setups are hidden. The six setups other than the base breakout and the zone pullback have not been replayed under the current rules (R-151 measured the class at −0.10R vs matched before the remediations) |
 | 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
 
+- 25 Dec 04:10 IST (R-187): "in that case, drop the new rules. let me know if you dont agree. Additionally, approved the fixes for breakout pullback and wyckoff." (late-retest code removed; both fixes built behind switches and replayed: both worse, both off.)
 - 25 Dec 02:29 IST (R-184 / R-185): "I approve for all three. Before you start, I want you to drop standalone FVG structure and combine it with Breakout Pullback. Also, keep one breakout pullback as standalone structure." (all three = switch on the R-181 fixes with the ₹5,000 crore floor; build and replay the structure-based late retest; full levels audit of every structure.)
 - 25 Dec 00:23 IST (R-182): "that sounds like a plan. Before you start, pull back to 20 EMA and the support level/range will be better. do you agree?" (agreed: the card always shows the 20 EMA and the support actually held with its range; "Pullback to 20 EMA" only when the 20 EMA was that support).
 - 24 Dec 23:11 IST (R-181): "approved" (replay a ₹20 crore floor; build the market-cap floor, daily trade-for-trade status, promoter-cut refinement and two-loss-quarters block, all off until the owner has seen the results).

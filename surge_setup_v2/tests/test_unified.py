@@ -148,29 +148,34 @@ rows_bo = base_rows()[:-1] + [(103.8, 106.0, 103.5, 105.8, 6e6), (106.5, 109.0, 
 b3 = S.bars(rows_bo); t3 = b3.n - 1
 c3 = SF.candidate(b3, t3, Pivots(b3, plateau=True), "near", {"symbol": "TB"})
 check("swing", "broken and more than 3 % above the pivot -> LATE: wait for the retest, no entry", c3["stage"] == "FORMING" and c3.get("late") and "LATE" in c3["waiting"], str((c3.get("stage"), c3.get("waiting"))))
-print("4b. R-185 late retest by structure, no time window (SURGE_LATE_RETEST=v2; owner 25 Dec 02:12-02:29 IST)")
-_side = [(107.0 + 0.3 * (k % 3), 108.2, 106.4, 107.2, 2e6) for k in range(8)]                    # sideways above the pivot for 8 sessions (no new confirmed high above 109)
-_rows_side = rows_bo + _side
-_retest = (106.0, 106.3, 103.8, 104.6, 2e6)                                                         # dips to 103.8 (<= pivot 104), closes 104.6 (inside the zone)
-_ev = os.environ.get("SURGE_LATE_RETEST")
-os.environ["SURGE_LATE_RETEST"] = "off"
-_bs = S.bars(_rows_side); _cs0 = SF.candidate(_bs, _bs.n - 1, Pivots(_bs, plateau=True), "near", {"symbol": "TB"})
-check("late", "off (R-163): 10 sessions after the breakout the base is too old -> no valid base", _cs0["stage"] == "REJECTED", str((_cs0.get("stage"), _cs0.get("reasons"))))
-os.environ["SURGE_LATE_RETEST"] = "v2"
-_cs = SF.candidate(_bs, _bs.n - 1, Pivots(_bs, plateau=True), "near", {"symbol": "TB"})
-_a = float(_bs.atr14[_bs.n - 1]); _zl = 104.0 - 0.5 * _a
-check("late", "v2: still LATE 10 sessions after the breakout (no time limit); the probable stop is the zone bottom - 0.5 ATR, not the base's low",
-      _cs["stage"] == "FORMING" and _cs.get("late") and abs(_cs["stop"] - (round(_zl, 2) - 0.5 * _a)) < 0.02 and "dips into" in _cs["waiting"], str((_cs.get("stage"), _cs.get("stop"), _zl - 0.5 * _a)))
-_br = S.bars(_rows_side + [_retest]); _tr = _br.n - 1; _cr = SF.candidate(_br, _tr, Pivots(_br, plateau=True), "near", {"symbol": "TB"})
-check("late", "v2: a bar that dips into the pivot zone and closes back in it arms the retest: buy-stop above that bar, stop under its low - 0.5 ATR",
-      _cr["stage"] == "ARMED" and _cr.get("late_retest") and abs(_cr["entry"] - round(max(106.3, 104.0) * 1.0025, 4)) < 1e-6 and abs(_cr["stop"] - (103.8 - 0.5 * float(_br.atr14[_tr]))) < 1e-6,
-      str((_cr.get("stage"), _cr.get("entry"), _cr.get("stop"), _cr.get("stop_basis"))))
-_bf = S.bars(_rows_side + [(106.0, 106.2, 100.5, 101.0, 3e6)]); _cf2 = SF.candidate(_bf, _bf.n - 1, Pivots(_bf, plateau=True), "near", {"symbol": "TB"})
-check("late", "v2: a close below pivot - 1 ATR ends the structure (failed breakout): no base", _cf2["stage"] == "REJECTED" and "no_valid_base_from_swing_points" in (_cf2.get("reasons") or []), str((_cf2.get("stage"), _cf2.get("reasons"))))
-_c3v2 = SF.candidate(b3, t3, Pivots(b3, plateau=True), "near", {"symbol": "TB"})
-check("late", "v2: the day after an extended breakout is LATE as before (the fresh entry is not offered once price ran past the chase limit)", _c3v2["stage"] == "FORMING" and _c3v2.get("late"), str(_c3v2.get("stage")))
-if _ev is None: os.environ.pop("SURGE_LATE_RETEST", None)
-else: os.environ["SURGE_LATE_RETEST"] = _ev
+print("4c. R-187 breakout pullback read oldest first (SURGE_BO_PULLBACK=v2) and the Wyckoff stop under the last point of support (SURGE_WYCKOFF_STOP=lps)")
+from surge_setup_v2 import bo_pullback as BP, wyckoff_acc as WY, projection as PJ
+_env = {k: os.environ.get(k) for k in ("SURGE_BO_PULLBACK", "SURGE_WYCKOFF_STOP")}
+def _bp(rows, v):
+    os.environ["SURGE_BO_PULLBACK"] = v; _b = S.bars(rows); return BP.evaluate(_b, _b.n - 1, Pivots(_b))
+_tb = C.bo_pullback()
+_o, _n = _bp(_tb, "off"), _bp(_tb, "v2")
+check("r187", "textbook breakout pullback: the same signal both ways (pivot 100.5, same entry and stop)",
+      _o and _n and _o["stage"] == _n["stage"] == "ARMED" and _o["pivot"] == _n["pivot"] == 100.5 and _o["entry"] == _n["entry"] and _o["stop"] == _n["stop"], str((_o and _o.get("pivot"), _n and _n.get("pivot"))))
+_fb = (S.background() + S.flat(30, 100) + S.flat(10, 100, vol=0.5e6) + [(100.6, 101.9, 100.5, 101.85, 2e6), (101.9, 101.95, 101.5, 101.7, 0.5e6), (101.7, 101.9, 101.4, 101.6, 0.5e6),
+       (101.6, 102.6, 101.6, 102.5, 1.6e6), (102.4, 102.5, 101.85, 102.3, 0.4e6)])      # real breakout of 100.5, its retest (low 101.4), then a push above the breakout bar's own high
+_o, _n = _bp(_fb, "off"), _bp(_fb, "v2")
+check("r187", "off (newest first) arms a false breakout whose 'base' contains the real breakout bar (pivot 101.95)", _o is not None and _o["stage"] == "ARMED" and _o["pivot"] == 101.95, str(_o and (_o["stage"], _o.get("pivot"))))
+check("r187", "v2 (oldest first) finds the real breakout (pivot 100.5) whose first retest already happened: no signal", _n is None, str(_n and (_n["stage"], _n.get("pivot"))))
+_wr = C.wyckoff_acc(); _wb = S.bars(_wr); _wt = _wb.n - 1; _wa = float(_wb.atr14[_wt]); _wP = Pivots(_wb)
+os.environ["SURGE_WYCKOFF_STOP"] = "off"; _w0 = WY.evaluate(_wb, _wt, _wP)
+os.environ["SURGE_WYCKOFF_STOP"] = "lps"; _w1 = WY.evaluate(_wb, _wt, _wP)
+check("r187", "Wyckoff off: stop = spring low 94.4 - 1 ATR, no stop basis override", _w0["stage"] == "ARMED" and abs(_w0["stop"] - (94.4 - _wa)) < 1e-9 and "stop_basis" not in _w0, str(_w0.get("stop")))
+check("r187", "Wyckoff lps: stop = the last point of support low 99.4 - 1 ATR, same entry, basis says so",
+      _w1["stage"] == "ARMED" and abs(_w1["stop"] - (99.4 - _wa)) < 1e-9 and _w1["entry"] == _w0["entry"] and _w1["inval"] == _w1["stop"] and _w1.get("stop_basis") == WY.LPS_BASIS, str((_w1.get("stop"), _w1.get("stop_basis"))))
+check("r187", "Wyckoff lps: risk is far smaller than under the spring", (_w1["entry"] - _w1["stop"]) < 0.5 * (_w0["entry"] - _w0["stop"]), str((_w1["entry"] - _w1["stop"], _w0["entry"] - _w0["stop"])))
+_fc = {"setup": "WYCKOFF_ACC", "spring": 94.4, "sc": 95.0, "ar": 98.8}
+os.environ["SURGE_WYCKOFF_STOP"] = "off"; _p0 = PJ._zone("WYCKOFF_ACC", _fc, _wb, _wt, _wa)
+os.environ["SURGE_WYCKOFF_STOP"] = "lps"; _p1 = PJ._zone("WYCKOFF_ACC", _fc, _wb, _wt, _wa)
+check("r187", "forming Wyckoff probable stop: spring - 1 ATR off, the assumed LPS bar's low - 1 ATR under lps", abs(_p0[1] - (94.4 - _wa)) < 1e-9 and abs(_p1[1] - (float(_wb.l[_wt]) - _wa)) < 1e-9, str((_p0[1], _p1[1])))
+for _k, _v in _env.items():
+    if _v is None: os.environ.pop(_k, None)
+    else: os.environ[_k] = _v
 
 print("5. exits: the Swing ladder, no partials, laggard-only time stop, net R (audit E1, E2, F4, F5)")
 class B:
