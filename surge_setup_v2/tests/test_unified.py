@@ -271,6 +271,18 @@ check("pullback", "v2: a rejection candle alone does not arm (not a textbook rev
       _rej and not (_own and _own.get("stage") == "ARMED") and not (_v2r and _v2r.get("stage") == "ARMED")
       and _v2c and _v2c["stage"] == "ARMED" and _v2c.get("reversal") == "rejection_candle" and abs(_v2c["entry"] - _bc.h[_bc.n - 1] * 1.0025) < 1e-6,
       str((_rej, _own and _own.get("stage"), _v2r and _v2r.get("stage"), _v2c and (_v2c.get("stage"), _v2c.get("reversal")))))
+print("8d2. R-182 card front: setup name, 20 EMA, the supports touched and their range (owner 25 Dec 00:11-00:23 IST)")
+check("card", "an armed zone pullback carries the supports it touched with their levels (the named support among them)",
+      _z3 and _z3.get("support_levels") and any(n == _z3["zone_name"] and abs(v - _z3["zone_support"]) < 0.01 for n, v in _z3["support_levels"]), str(_z3 and _z3.get("support_levels")))
+check("card", "the confirmed rejection-candle path keeps the supports", _v2c and _v2c.get("support_levels"), str(_v2c and _v2c.get("support_levels")))
+_crz = CR.surge_row({**_z3, "symbol": "X", "weak": False, **O._unified_armed("PULLBACK", dict(_z3), b_p, t_p, dict(INFO), P_p)}, b_p, t_p, dict(INFO), "X") if _z3 else {}
+check("card", "the pullback card row names the setup, the 20 EMA and the support range (support levels +/- 0.5 ATR)",
+      _crz.get("setup_label") == "Pullback" and _crz.get("setup_id") == "PULLBACK" and _crz.get("ema20") is not None and _crz.get("support_levels")
+      and _crz["support_range"][0] < min(v for _n, v in _crz["support_levels"]) <= max(v for _n, v in _crz["support_levels"]) < _crz["support_range"][1],
+      str({k: _crz.get(k) for k in ("setup_label", "ema20", "support_levels", "support_range")}))
+check("card", "every other setup's card row names its setup (FVG fill)", cr.get("setup_label") == "FVG fill" and cr.get("setup_id") == "FVG_FILL" and "support_levels" not in cr, str(cr.get("setup_label")))
+_tr2 = CR.surge_trade({"symbol": "X", "setup": "ORDER_BLOCK", "setup_date": "2026-12-24", "state": "FIRED", "fill_price": 100.0, "stop0": 95.0}, None)
+check("card", "trade cards name their setup too", _tr2.get("setup_label") == "Order block", str(_tr2.get("setup_label")))
 os.environ["SURGE_PULLBACK_ZONE"] = _ENV0["SURGE_PULLBACK_ZONE"]
 import inspect
 check("deadlock", "the page read path runs no schema change (R-165: 'alter table' on every read deadlocked the 23 Dec scan)", "ensure(" not in inspect.getsource(RI.read_payload), "")

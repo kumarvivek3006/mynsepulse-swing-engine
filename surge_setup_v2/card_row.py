@@ -178,7 +178,16 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
           "Exit": {"score": None, "note": X.plan_text(h), "missing": []}}
     lb.update({k: {"score": v, "note": "Swing Desk layer score" if c.get("family") == "swing" or (info.get("layer_scores") or {}).get(k) is not None else "proxy", "missing": []}
                for k, v in (dec.get("composite_inputs") or {}).items()})
+    # R-182 (owner, 25 Dec 00:11-00:23 IST: "do not see any mention of other set ups besides pullback and breakout"; "pull back to 20 EMA and the support level/range
+    # will be better"): every row names its setup for the card front, carries the 20 EMA, and a zone pullback carries the supports it touched (name, level) and their range.
+    zl = [x for x in (c.get("support_levels") or []) if isinstance(x, (list, tuple)) and len(x) == 2 and fin(x[1])]
+    if not zl and str(c.get("variant") or "").startswith("zone") and c.get("zone_name") and fin(c.get("zone_support")):
+        zl = [[c["zone_name"], round(float(c["zone_support"]), 2)]]
+    _atr = float(b.atr14[t]) if fin(b.atr14[t]) else None
+    zr = ([round(min(v for _n, v in zl) - 0.5 * _atr, 2), round(max(v for _n, v in zl) + 0.5 * _atr, 2)] if zl and _atr else None)
     row.update({
+        "setup_id": c["setup"], "setup_label": "Pullback" if c["setup"] == "PULLBACK" else LABEL.get(c["setup"], c["setup"]),
+        "ema20": _r(b.ema20[t]) if hasattr(b, "ema20") else None, **({"support_levels": [[str(n), float(v)] for n, v in zl], "support_range": zr} if zl else {}), **({"reversal": str(c["reversal"])} if c.get("reversal") else {}),
         "desk_state": desk, **({"desk_note": desk_note} if desk_note else {}), **({"breakout_watch": breakout_level} if breakout_level is not None else {}), "setup_state": {"armed": "armed", "late": "late", "watchlist": "watchlist", "watch_only": "watchlist", "skipped": "rejected"}[desk],
         "horizon": "near" if h <= 40 else "medium" if h <= 130 else "long", "time_stop_sessions": h,
         "trigger_label": "Buy-stop" if c.get("stage") == "ARMED" else ("Probable buy-stop" if pj is not None else None),
@@ -217,6 +226,7 @@ def surge_trade(st: dict, row: dict | None) -> dict:
     closed = st.get("state") == "CLOSED"
     return {
         "id": f"v2:{st['symbol']}:{st['setup']}:{st.get('setup_date')}", "origin": "auto", "badge": "algorithmic", "symbol": st["symbol"],
+        "setup_id": st["setup"], "setup_label": "Pullback" if st["setup"] == "PULLBACK" else LABEL.get(st["setup"], st["setup"]),                 # R-182
         "horizon": (row or {}).get("horizon"), "state": "CLOSED" if closed else "ACTIVE", "entry_date": st.get("fill_date"), "entry_price": e,
         "initial_stop": s0, "current_stop": st.get("stop_now") or s0, "current_t1": st.get("t1"), "current_t2": st.get("t2"), "initial_t1": st.get("t1"), "initial_t2": st.get("t2"),
         "r_unit": _r(R), "rung": st.get("rung"), "t1_hit": bool(st.get("t1_hit")), "t2_hit": bool(st.get("t2_hit")), "sessions": held, "time_stop_sessions": h,

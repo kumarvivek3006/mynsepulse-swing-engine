@@ -158,7 +158,7 @@ def evaluate_zone(b, t: int, P, x=None, opts: dict | None = None) -> dict | None
         atr_t = float(b.atr14[t])
         return armed(NAME, b, t, prev["stop"], prev["t1_struct"], prev["t1_name"], prev["leg"], prev["stop"], prev["checks"], prev.get("fib_anchor") or float(b.l[t - 1]),
                      swing_high=prev.get("swing_high"), variant="zone_confirm", confluence=prev.get("confluence"), zone_support=prev.get("zone_support"),
-                     zone_name=prev.get("zone_name"), reversal=prev.get("reversal"), stop_basis=prev.get("stop_basis")) if atr_t > 0 else None
+                     zone_name=prev.get("zone_name"), reversal=prev.get("reversal"), stop_basis=prev.get("stop_basis"), support_levels=prev.get("support_levels")) if atr_t > 0 else None
     atr = b.atr14[t]
     if not fin(atr, b.ema20[t]) or atr <= 0 or t < 240:
         return None
@@ -209,5 +209,5 @@ def evaluate_zone(b, t: int, P, x=None, opts: dict | None = None) -> dict | None
               "supports": names, "confluence": len(names)}
     t1 = nearest_pivot_high_above(b, P, t, b.h[t] * 1.0025) or (H if H > b.h[t] * 1.0025 else None)
     return armed(NAME, b, t, stop, t1, "prior 5-5 pivot high", (L, H), stop, checks, float(zone_lo), swing_high=H, variant="zone" if o == V1 else "zone_v2", confluence=len(names),
-                 zone_support=round(float(hits[0][0]), 4), zone_name=hits[0][1], reversal=rev,
+                 zone_support=round(float(hits[0][0]), 4), zone_name=hits[0][1], reversal=rev, support_levels=[[n, round(float(v), 2)] for v, n in hits],
                  stop_basis="the lower of the reversal low and the support zone - 0.5 ATR")
