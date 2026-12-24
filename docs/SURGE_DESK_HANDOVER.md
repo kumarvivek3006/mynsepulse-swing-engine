@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 24 Dec 2026, about 19:15 IST)
+# Surge Desk: handover (as of 24 Dec 2026, about 21:05 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -290,6 +290,8 @@ Owner (24 Dec 18:28 / 18:36 IST): never trade a stock that is financially unheal
 | `trade_for_trade_or_inactive` | Series not EQ (BE, BZ ...) or inactive |
 | `health_no_data` | No profit, net worth or leverage figure at all: health cannot be verified, so no trade |
 
+**First live scan (24 Dec 20:56 IST, boot scan after the push of 3c048cc):** universe 270, 0 new armed, 166 forming, 271 rejected; desk: Core Watchlist 5 symbols, 0R watch-only 108, Skipped 211; no Traceback. Health blocks: no data 16, negative net worth 2 (GMRAIRPORT, IDEA), loss and cash burn 2 (OLAELEC, SWIGGY), loss with debt 1 (INDIGO), lender loss 1 (SAMMAANCAP), trade-for-trade 2 (MTARTECH, STLTECH: series BE). Announcements: 213 symbols read, 0 blocked (the 6 CIRP filers are below the ₹50 crore universe floor). URBANCO stays armed.
+
 A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter loss (ATHERENERG, COHANCE, CROMPTON, INDIGO, MEESHO, PPLPHARMA, SWIGGY, TMPV, URBANCO); they trade unless one of the rules above applies.
 
 ## 11. The Surge pages (nse-spark)
@@ -368,6 +370,7 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 8 | 15-minute store for research | Off (R-124); the poll reads intraday candles live for the armed names only |
 | 10 | Forming Swing-family rows more than 5 % under the pivot | Not polled intraday; they arm at the evening scan |
 | 11 | Weak 2024–26 record in every replay | See Section 17: a market-regime effect, magnified by survivor-only data flattering 2019–23; measured live on the Performance page |
+| 12 | 16 universe stocks blocked as `health_no_data` | Since R-177 widened the universe, 16 stocks have no quarterly results stored at all (BANDHANBNK, BDL, CUB, ENRIN, GRSE, GVT&D, ICICIAMC, ICICIGI, IRFC, KARURVYSYA, LGEINDIA, NETWEB, PAGEIND, POWERINDIA, SBICARD, SBILIFE). By the owner's rule (no data = no trade) they are refused until their results are loaded; a backfill needs the owner's go-ahead |
 | 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
