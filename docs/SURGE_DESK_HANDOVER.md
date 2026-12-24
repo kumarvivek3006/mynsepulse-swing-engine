@@ -299,6 +299,7 @@ Owner (24 Dec 18:28 / 18:36 IST): never trade a stock that is financially unheal
 
 Only a stock with no figure from any source stays blocked as no data. The distress rules are unchanged: they still need a loss together with debt, cash burn, negative net worth or a lender's bad loans. The Upstox collector also refetches a statement as standalone when the consolidated one comes back empty (companies without subsidiaries, some banks / insurers).
 Check on the 16 before switching: all 16 profitable with positive net worth (14 from the filings, ICICIGI and SBILIFE from ROE / P/B), so none is blocked under v2.
+Live (push a15e257 at 22:21 IST, boot scan 22:34 IST): health_no_data 0 (was 16); the other health blocks unchanged (GMRAIRPORT, IDEA, OLAELEC, SWIGGY, INDIGO, SAMMAANCAP, MTARTECH, STLTECH). The 16 are now judged on their charts: 12 skipped as Stage 4 / falling 200-day, NETWEB by the older promoter-holding-cut flag, ENRIN, KARURVYSYA and LGEINDIA forming (0R watch-only). Universe 270, 0 new armed, 171 forming, 266 rejected, no Traceback.
 
 A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter loss (ATHERENERG, COHANCE, CROMPTON, INDIGO, MEESHO, PPLPHARMA, SWIGGY, TMPV, URBANCO); they trade unless one of the rules above applies.
 
