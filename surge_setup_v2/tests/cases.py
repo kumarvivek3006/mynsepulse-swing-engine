@@ -40,10 +40,18 @@ def wyckoff_acc():
                (97.9, 100.2, 97.8, 100.0, 2.2e6)] + S.flat(11, 100.3, vol=0.8e6) + [(100.0, 100.35, 99.4, 100.3, 0.4e6)])
 
 
+def bo_fvg():
+    """R-184: tight base (high 100.5), breakout bar on 2x volume that is also the FVG's strong middle bar (bar 1 high 100.5 < bar 3 low 101.0), a pullback that fills half the
+    gap (100.75) on the last bar, which closes strong: ARMED, stop = min(gap bottom 100.5, pivot 100.5) - 0.5 ATR."""
+    return S.background() + S.flat(30, 100) + S.flat(10, 100, vol=0.5e6) + [(100.6, 102.4, 100.5, 102.3, 2e6), (102.3, 103.0, 101.0, 102.8, 1.2e6), (102.8, 103.0, 102.0, 102.2, 0.8e6),
+                                                                           (102.1, 102.3, 101.3, 101.5, 0.7e6), (101.2, 102.0, 100.7, 101.95, 0.8e6)]
+
+
 CASES = {"BOS_RETEST": (bos_retest, lambda b, t: (b.h[t] * 1.0025, b.l[t] - 0.5 * b.atr14[t])),
          "ORDER_BLOCK": (order_block, lambda b, t: (b.h[t] * 1.0025, 99.8 - 0.5 * b.atr14[t])),
          "LIQUIDITY_SWEEP": (liquidity_sweep, lambda b, t: (b.h[t] * 1.0025, 97.4 - 0.5 * b.atr14[t])),
          "FVG_FILL": (fvg_fill, lambda b, t: (b.h[t] * 1.0025, 100.5 - 0.5 * b.atr14[t])),
          "PULLBACK": (pullback, lambda b, t: (b.h[t] * 1.0025, b.l[t] - 0.5 * b.atr14[t])),
          "BO_PULLBACK": (bo_pullback, lambda b, t: (b.h[t] * 1.0025, 100.5 - 0.5 * b.atr14[t])),
-         "WYCKOFF_ACC": (wyckoff_acc, lambda b, t: (b.h[t] * 1.0025, 94.4 - 1.0 * b.atr14[t]))}
+         "WYCKOFF_ACC": (wyckoff_acc, lambda b, t: (b.h[t] * 1.0025, 94.4 - 1.0 * b.atr14[t])),
+         "BO_FVG": (bo_fvg, lambda b, t: (b.h[t] * 1.0025, 100.5 - 0.5 * b.atr14[t]))}

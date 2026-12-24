@@ -2,7 +2,7 @@
 Switches, the route payload (setup_v2_* namespace) and the scheduling of setup v2. The Surge report itself is NOT modified: v2 runs its own daily job and serves
 its own endpoint (/jobs/surge-setups-v2), so the report payload and its golden hash cannot change whatever the switches say.
 
-SURGE_SETUP_V2_ENGINE = off | shadow | live_ui (default off). SURGE_SETUP_V2_<SETUP> = off | shadow | live_ui overrides the master per setup (unset = follow the master).
+SURGE_SETUP_V2_ENGINE = off | shadow | live_ui (default off). SURGE_SETUP_V2_<SETUP> = off | shadow | live_ui | retired overrides the master per setup (unset = follow the master; retired = no new signals, open rows still managed and shown, R-184).
 SURGE_SETUP_V2_UI = off | on (default off): the page shows rows only when this is on AND the row's setup runs in live_ui. There is no execute mode: display only.
 Jobs: daily scan once 10 minutes after start and Mon-Fri 19:50 IST; trigger poll every 15 minutes 09:15-15:30 IST (live_ui setups only).
 """
@@ -18,7 +18,7 @@ from . import SETUPS
 from .orchestrator import SWITCH_KEY
 
 log = logging.getLogger("surge.setup_v2")
-MODES = ("off", "shadow", "live_ui")
+MODES = ("off", "shadow", "live_ui", "retired")           # R-184: retired = no new signals; its ARMED / FIRED rows are still polled, advanced and shown until they close
 _scan_lock, _poll_lock = threading.Lock(), threading.Lock()
 
 
@@ -95,7 +95,7 @@ def fund_job() -> dict:
 
 def poll_job() -> dict:
     from . import watchlist_flow as WF
-    live = [n for n, m in modes().items() if m == "live_ui"]
+    live = [n for n, m in modes().items() if m in ("live_ui", "retired")]             # R-184: a retired setup's armed rows still fill / expire
     now = datetime.now(WF.IST)
     if not live:
         return {"skipped": "no live_ui setup"}
@@ -174,7 +174,7 @@ def slice_payload(full: dict, view: str = "") -> dict:
 def read_payload(conn, days: int = 5) -> dict:
     """What /surge/setups-v2 shows. Rows only for live_ui setups and only with SURGE_SETUP_V2_UI=on; shadow rows stay in the tables."""
     md = modes()
-    vis = [n for n, m in md.items() if m == "live_ui"] if ui_on() else []
+    vis = [n for n, m in md.items() if m in ("live_ui", "retired")] if ui_on() else []   # R-184: a retired setup's open and closed trades stay visible
     out = {"setup_v2_engine": master(), "setup_v2_ui": "on" if ui_on() else "off", "setup_v2_switches": md, "setup_v2_visible_setups": vis, "setup_v2_as_of": None,
            "setup_v2_armed": [], "setup_v2_fired": [], "setup_v2_closed": [], "setup_v2_forming": [], "setup_v2_rejected": [], "setup_v2_skipped": [], "setup_v2_heartbeat": {},
            "setup_v2_activity": [], "setup_v2_daily": [],

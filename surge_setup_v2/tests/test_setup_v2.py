@@ -235,10 +235,10 @@ print("10. NaN / None handling")
 rows, b, t, c = CAND["BOS_RETEST"]
 bn = S.bars(rows); bn.v = bn.v.copy(); bn.v[t] = np.nan
 rs = O.scan_symbol(bn, t, info_for("BOS_RETEST"), SETUPS)
-check("nan", "NaN volume on the bar -> one REJECTED row per setup with the reason", len(rs) == 7 and all(r["stage"] == "REJECTED" and "nan_volume" in r["reasons"] for r in rs))
+check("nan", "NaN volume on the bar -> one REJECTED row per setup with the reason", len(rs) == len(SETUPS) and all(r["stage"] == "REJECTED" and "nan_volume" in r["reasons"] for r in rs))
 bn = S.bars(rows); bn.atr14 = bn.atr14.copy(); bn.atr14[t] = np.nan
 rs = O.scan_symbol(bn, t, info_for("BOS_RETEST"), SETUPS)
-check("nan", "NaN ATR -> REJECTED with nan_atr (not dropped)", len(rs) == 7 and all("nan_atr" in r["reasons"] for r in rs))
+check("nan", "NaN ATR -> REJECTED with nan_atr (not dropped)", len(rs) == len(SETUPS) and all("nan_atr" in r["reasons"] for r in rs))
 bn = S.bars(rows); bn.rsi14 = bn.rsi14.copy(); bn.rsi14[t] = np.nan
 rs = O.scan_symbol(bn, t, info_for("BOS_RETEST"), ["BOS_RETEST"])
 check("nan", "NaN RSI -> REJECTED with rsi_no_data", rs and rs[0]["stage"] == "REJECTED" and "rsi_no_data" in rs[0]["reasons"])

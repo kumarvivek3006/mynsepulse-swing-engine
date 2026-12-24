@@ -11,6 +11,7 @@ Per setup (the zone low `zl` the setup bar is assumed to touch, and the stop rul
   FVG_FILL         zl = 50 % of the gap                          stop = gap low - 0.5 ATR        (module: same)
   PULLBACK         zl = 20 EMA today                             stop = zl - 0.5 ATR             (module: setup bar low - 0.5 ATR)
   BO_PULLBACK      zl = breakout pivot                           stop = pivot - 0.5 ATR          (module: same)
+  BO_FVG           zl = 50 % of the breakout gap                 stop = min(gap low, pivot) - 0.5 ATR (module: same); T1 = measured move
   WYCKOFF_ACC      zl = today's low (the last point of support)  stop = spring - 1 ATR           (module: same); T1 = entry + 2R
 T1: the setup's structural target where the module has one that does not need the setup bar (order block prior swing high or measured move, pullback swing high,
 Wyckoff 2R), else the next 5-5 pivot high above the projected entry; gates.levels then applies the minimum R:R and T2 exactly as for an armed setup.
@@ -37,6 +38,9 @@ def _zone(name: str, c: dict, b, t: int, atr: float):
         z = float(c["zone_support"]); H = c.get("swing_high"); return z, z - 0.5 * atr, (float(H) if fin(H) else None), (None, float(H) if fin(H) else None)
     if name == "PULLBACK" and fin(b.ema20[t]):
         z = float(b.ema20[t]); H = c.get("swing_high"); return z, z - 0.5 * atr, (float(H) if fin(H) else None), (None, float(H) if fin(H) else None)
+    if name == "BO_FVG" and c.get("zone") and fin(c.get("pivot")):                        # R-184: the bar is assumed at the 50 % fill; stop = min(gap bottom, pivot) - 0.5 ATR
+        glo, ghi = (float(x) for x in c["zone"]); p = float(c["pivot"]); bl = c.get("base_low")
+        return (glo + ghi) / 2.0, min(glo, p) - 0.5 * atr, (p + (p - float(bl)) if fin(bl) else None), ((float(bl) if fin(bl) else None), None)
     if name == "BO_PULLBACK" and fin(c.get("pivot")):
         z = float(c["pivot"]); return z, z - 0.5 * atr, None, (None, None)
     if name == "WYCKOFF_ACC" and fin(c.get("spring")):

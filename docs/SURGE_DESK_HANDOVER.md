@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 25 Dec 2026, about 02:15 IST)
+# Surge Desk: handover (as of 25 Dec 2026, about 03:30 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -14,7 +14,7 @@ The result is the **unified Surge engine**, switch `SURGE_UNIFIED=on` (set 23 De
 | Family | Source | Setup id |
 |---|---|---|
 | Swing structures | Base breakouts found from price on every universe stock (R-177, `SURGE_UNIVERSE=unified`); the Swing Desk's nightly report only lends horizon and layer scores. With the switch off: the Swing report's candidates only | `SW_BASE_BREAKOUT` |
-| Setups | The seven setup detectors on every stock with at least ₹50 crore daily traded value (R-177; off = the 250 most liquid) | `BOS_RETEST`, `ORDER_BLOCK`, `LIQUIDITY_SWEEP`, `FVG_FILL`, `PULLBACK`, `BO_PULLBACK`, `WYCKOFF_ACC` |
+| Setups | The setup detectors on every stock with at least ₹50 crore daily traded value (R-177; off = the 250 most liquid) | `BOS_RETEST`, `ORDER_BLOCK`, `LIQUIDITY_SWEEP`, `PULLBACK`, `BO_PULLBACK`, `BO_FVG` (R-184, breakout + FVG pullback), `WYCKOFF_ACC`; `FVG_FILL` retired 25 Dec (no new signals; open rows still managed) |
 
 **Display only.** The engine never places an order. Position sizing is the user's (owner, 23 Dec 22:20 IST), so every card has `size_r = None`.
 
@@ -165,6 +165,17 @@ The Surge Trade Desk uses the Swing Desk's own canonical desk and chips, so a si
 **Stop.** The base's last contraction low (the last 3-3 internal swing low inside the base) − 1.25 ATR. That is a 0.25 structure buffer plus the validated 1.0 ATR (R-94).
 
 **Horizon.** Near 40 sessions; medium 130.
+
+### Breakout + FVG pullback (`BO_FVG`, R-184, owner 25 Dec 02:29 IST)
+
+The owner's combination of the breakout pullback and the FVG fill (the standalone FVG fill is retired; the standalone breakout pullback stays):
+1. A tight base (15–40 sessions, ≤ 20 % deep, ≤ 3 ATR range, volume dry-up) breaks out: the first close above the pivot, volume ≥ 1.5×, close in the top quarter, within the last 15 sessions (breakouts read oldest first).
+2. The breakout leg leaves a strict 3-bar bullish fair-value gap; its strong middle bar (body ≥ 1 ATR, close in the top quarter) is the breakout bar or the next one.
+3. Price fills at least half of the gap with no close below min(gap bottom, pivot) − 0.5 ATR.
+4. On the fill bar or the next, a continuation bar closes strong (top 30 %, engulfing or hammer): ARMED, buy-stop above it + 0.25 %, 15-minute confirmation.
+- Stop: min(gap bottom, pivot) − 0.5 ATR. T1: measured move (pivot + base height); supply gates R:R as for every setup. Time stop 120 sessions.
+- Forming: "a pullback into the breakout gap a–b (50 % fill at x) holding above y"; the card shows the gap as the zone.
+- Replay (R-184, the shipped module): 131 signals in 7 years, 9 fills with the close fill, +0.37R [−0.72, +1.72], 2024–26 −0.48 on 4: rare, no evidence either way.
 
 ### Setups
 
@@ -330,7 +341,7 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 | `SURGE_SETUP_V2_ENGINE` | live_ui | Master for the setups and the Swing family |
 | `SURGE_SETUP_V2_UI` | on | The Surge pages show rows |
 | `SURGE_SETUP_V2_SWING` | (unset: follows the master) | Per-family override for the Swing family |
-| `SURGE_SETUP_V2_{BOS_RETEST,...,WYCKOFF}` | (unset) | Per-setup overrides |
+| `SURGE_SETUP_V2_{BOS_RETEST,...,WYCKOFF,BO_FVG}` | (unset); **FVG_FILL = retired** (R-184) | Per-setup overrides: off / shadow / live_ui / retired (no new signals, open rows still managed and shown) |
 | `SURGE_U_MAX_RISK_NEAR/MEDIUM/LONG` | (unset: 10 / 12 / 15) | Tier-0 structural risk limits |
 | `CORP_ANN` | **live** (R-175) | Announcements block and tilt; `shadow` = collect only; `off` stops it |
 | `SURGE_HEALTH` | **v2** (R-179) | Distress-only health block reading quarterly results, Upstox statements, NSE filings and key ratios; `on` = R-174 (quarterly results and Upstox statements only); `off` = no health block |
@@ -338,10 +349,11 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 | `SURGE_UNIVERSE` / `SURGE_UNIVERSE_FLOOR_CR` | **unified** / **50** (R-177) | One universe for all 8 setups; `off` = top 250 + Swing report candidates |
 | `SV2_CACHE_SECONDS` / `HTTP_GZIP` | (unset: 300 / on) (R-176) | Page cache and compression; `60` / `off` = before |
 | `SURGE_MAX_SYMBOLS` | (unset) (R-171) | Cap on the live-price symbol list |
-| `SURGE_MCAP_FLOOR_CR` | (unset: 0 = off) (R-181) | Minimum market cap; known caps only, unknown stays in. Waits for the owner's floor |
-| `SURGE_SERIES_DAILY` | (unset: off) (R-181) | Trade-for-trade status from today's NSE bhavcopy instead of the monthly list |
-| `SURGE_PROMOTER_CUT` | (unset: off; `v2`) (R-181) | Promoter-cut flag excuses minimum-public-shareholding sales and dilution |
-| `SURGE_HEALTH_TWO_LOSS` | (unset: off) (R-181) | Block two back-to-back loss quarters inside a positive four-quarter total |
+| `SURGE_MCAP_FLOOR_CR` | **5000** (R-181, on 25 Dec) | Minimum market cap; known caps only, unknown stays in |
+| `SURGE_SERIES_DAILY` | **on** (R-181, 25 Dec) | Trade-for-trade status from today's NSE bhavcopy instead of the monthly list |
+| `SURGE_PROMOTER_CUT` | **v2** (R-181, 25 Dec) | Promoter-cut flag excuses minimum-public-shareholding sales and dilution |
+| `SURGE_HEALTH_TWO_LOSS` | **on** (R-181, 25 Dec) |
+| `SURGE_LATE_RETEST` | (unset: off; `v2`) (R-185) | Base-breakout late retest by structure, no time window: waits for its replay | Block two back-to-back loss quarters inside a positive four-quarter total |
 | `SURGE_U_TARGETS` | **v2** (R-165) | Projections are reference targets, only supply gates R:R; `off` = R-163 levels exactly |
 | `SURGE_PULLBACK_ZONE` | **v2** (R-166) | The support-zone pullback; `on` = R-165 as first shipped; `off` = the exact 20-EMA touch exactly |
 | `UPSTOX_ANALYTICS_TOKEN` | set by the owner | Never read, logged or asked for |
@@ -351,8 +363,8 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 ## 13. Tests
 
 **Engine:**
-- `python -m surge_setup_v2.tests.test_unified`: 133/133 with the switches off (R-181); 140/140 with v2 / v2 / unified / health v2 (earlier: 118/118 off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
-- `python -m surge_setup_v2.tests.test_setup_v2`: 324/324, with the switch off.
+- `python -m surge_setup_v2.tests.test_unified`: 147/147 with the switches off (R-185); 154/154 with every switch on; earlier 133/133 (R-181); 140/140 with v2 / v2 / unified / health v2 (earlier: 118/118 off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
+- `python -m surge_setup_v2.tests.test_setup_v2`: 353/353 (R-184: the BO_FVG textbook case added).
 - Golden `python3 test_surge_v3_whole.py`: 46/46, hash `fa3684fb…ab703` unchanged.
 
 Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname=suetest user=postgres`).
@@ -397,6 +409,7 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
 
+- 25 Dec 02:29 IST (R-184 / R-185): "I approve for all three. Before you start, I want you to drop standalone FVG structure and combine it with Breakout Pullback. Also, keep one breakout pullback as standalone structure." (all three = switch on the R-181 fixes with the ₹5,000 crore floor; build and replay the structure-based late retest; full levels audit of every structure.)
 - 25 Dec 00:23 IST (R-182): "that sounds like a plan. Before you start, pull back to 20 EMA and the support level/range will be better. do you agree?" (agreed: the card always shows the 20 EMA and the support actually held with its range; "Pullback to 20 EMA" only when the 20 EMA was that support).
 - 24 Dec 23:11 IST (R-181): "approved" (replay a ₹20 crore floor; build the market-cap floor, daily trade-for-trade status, promoter-cut refinement and two-loss-quarters block, all off until the owner has seen the results).
 - 24 Dec 22:02 IST (R-179): "Yes, you should make sure such good companies are not excluded because of the rule. If needed, implement a better rule which only excludes the ones which must be excluded not the healthy ones."

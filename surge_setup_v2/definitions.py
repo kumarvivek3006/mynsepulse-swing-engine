@@ -20,6 +20,7 @@ SPEC = {
     "PULLBACK":        {"h": 60,  "base": 1.0, "cool": 15, "valid": 3, "min_rr": 1.5},
     "BO_PULLBACK":     {"h": 120, "base": 1.0, "cool": 15, "valid": 3, "min_rr": 1.5},
     "WYCKOFF_ACC":     {"h": 250, "base": 0.5, "cool": 30, "valid": 5, "min_rr": 1.5},
+    "BO_FVG":          {"h": 120, "base": 1.0, "cool": 15, "valid": 3, "min_rr": 1.5},        # R-184: breakout pullback + FVG (the R-183 replay's horizon / R:R)
     "SW_BASE_BREAKOUT": {"h": 40,  "base": 1.0, "cool": 10, "valid": 5, "min_rr": 1.5},       # R-163: Swing-family base breakout (SURGE_UNIFIED=on only; horizon per row: near 40 / medium 130)
 }
 

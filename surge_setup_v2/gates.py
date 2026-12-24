@@ -2,7 +2,7 @@
 from __future__ import annotations
 from .definitions import SPEC, MAX_RISK_FRAC, CHASE_MAX, extension
 
-CONTINUATION = ("BOS_RETEST", "ORDER_BLOCK", "FVG_FILL", "PULLBACK", "BO_PULLBACK")
+CONTINUATION = ("BOS_RETEST", "ORDER_BLOCK", "FVG_FILL", "PULLBACK", "BO_PULLBACK", "BO_FVG")
 G, PR = "GATE", "PROMOTER"
 
 

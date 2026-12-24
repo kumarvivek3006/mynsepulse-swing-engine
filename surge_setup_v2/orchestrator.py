@@ -1,14 +1,14 @@
 """Daily scan across the seven setups for one symbol on its last bar: detect, gate, level, size. Pure given the per-symbol context `info`."""
 from __future__ import annotations
-from . import bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_pullback, wyckoff_acc
+from . import bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_pullback, wyckoff_acc, bo_fvg
 from .definitions import fin, resistances_above, SPEC
 from .gates import classify, levels, chase_ok, size
 from .pivot_detector import Pivots
 from .projection import project
 from . import unified as U
 
-MODULES = {m.NAME: m for m in (bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_pullback, wyckoff_acc)}
-SWITCH_KEY = {"BOS_RETEST": "BOS_RETEST", "ORDER_BLOCK": "ORDER_BLOCK", "LIQUIDITY_SWEEP": "LIQUIDITY_SWEEP", "FVG_FILL": "FVG_FILL", "PULLBACK": "PULLBACK", "BO_PULLBACK": "BO_PULLBACK", "WYCKOFF_ACC": "WYCKOFF", "SW_BASE_BREAKOUT": "SWING"}
+MODULES = {m.NAME: m for m in (bos_retest, order_block, liquidity_sweep, fvg_fill, pullback, bo_pullback, wyckoff_acc, bo_fvg)}
+SWITCH_KEY = {"BOS_RETEST": "BOS_RETEST", "ORDER_BLOCK": "ORDER_BLOCK", "LIQUIDITY_SWEEP": "LIQUIDITY_SWEEP", "FVG_FILL": "FVG_FILL", "PULLBACK": "PULLBACK", "BO_PULLBACK": "BO_PULLBACK", "WYCKOFF_ACC": "WYCKOFF", "BO_FVG": "BO_FVG", "SW_BASE_BREAKOUT": "SWING"}
 
 
 def scan_symbol(b, t: int, info: dict, setups, P=None) -> list[dict]:

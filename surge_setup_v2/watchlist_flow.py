@@ -46,7 +46,7 @@ DDL = [
     "alter table surge_setup_v2_state add column if not exists net_r real",
     "alter table surge_setup_v2_state add column if not exists ltf_pending boolean",
 ]
-LTF_SETUPS = ("BOS_RETEST", "ORDER_BLOCK", "FVG_FILL", "LIQUIDITY_SWEEP")           # R-163 (audit R4): the smart-money setups confirm on a 15-minute close above the buy-stop
+LTF_SETUPS = ("BOS_RETEST", "ORDER_BLOCK", "FVG_FILL", "LIQUIDITY_SWEEP", "BO_FVG")           # R-163 (audit R4): the smart-money setups confirm on a 15-minute close above the buy-stop
 
 
 _ENSURED = False
@@ -461,8 +461,9 @@ def event_blocks(conn, symbols: list[str], d: date) -> dict:
 
 # ------------------------------------------------------------------ daily scan
 def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
-    """setups_mode: setup -> 'shadow' | 'live_ui' (enabled setups only)."""
+    """setups_mode: setup -> 'shadow' | 'live_ui' | 'retired' (enabled setups only). R-184: a retired setup finds no new candidates; its open rows are still advanced."""
     ensure(conn)
+    detect = [n for n, m in setups_mode.items() if m != "retired"]
     P = ctx.panels
     i = len(P.cal) - 1
     d = P.cal[i].date()
@@ -671,14 +672,14 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
             fq, flags = fundamentals_info(ctx, s, d, med, upf.get(s), sector=sec if uni else None)
             info = build_info(s, b, t, sec, fq, flags, ic)
             if uni:
-                for cand in scan_symbol(b, t, info, list(setups_mode), Pv):
+                for cand in scan_symbol(b, t, info, detect, Pv):
                     handle(s, cand, b, t, info, sec, setups_mode[cand["setup"]])
                 for (lvl, kind), arr in Pv.p.items():
                     for B in arr[arr >= max(0, t - 250)]:
                         if B + Pv.n[lvl] <= t:
                             piv_rows.append((s, b.date[B].astype(object), f"{lvl}_{kind}", float(b.h[B] if kind == "high" else b.l[B]), b.date[B + Pv.n[lvl]].astype(object)))
                 continue
-            for cand in scan_symbol(b, t, info, list(setups_mode), Pv):
+            for cand in scan_symbol(b, t, info, detect, Pv):
                 cand["symbol"] = s
                 try:
                     cand["surge_row"] = CR.surge_row(cand, b, t, info, sec)                  # the Swing Desk card shape (owner, 23 Dec 18:42 IST)
@@ -712,7 +713,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                         piv_rows.append((s, b.date[B].astype(object), f"{lvl}_{kind}", float(b.h[B] if kind == "high" else b.l[B]), b.date[B + Pv.n[lvl]].astype(object)))
         except Exception:                                                               # noqa: BLE001
             log.exception("SURGE|SETUPV2|ERROR|%s", s)
-    if uni and "SW_BASE_BREAKOUT" in setups_mode:
+    if uni and "SW_BASE_BREAKOUT" in detect:
         mode_sw = setups_mode["SW_BASE_BREAKOUT"]
         if universe_unified():                                                         # R-177: every universe stock, with its Swing metadata when the report has it
             sw_iter = [(s_, sw_rows.get(s_, ("near", None, {}))) for s_ in names]

@@ -148,6 +148,29 @@ rows_bo = base_rows()[:-1] + [(103.8, 106.0, 103.5, 105.8, 6e6), (106.5, 109.0, 
 b3 = S.bars(rows_bo); t3 = b3.n - 1
 c3 = SF.candidate(b3, t3, Pivots(b3, plateau=True), "near", {"symbol": "TB"})
 check("swing", "broken and more than 3 % above the pivot -> LATE: wait for the retest, no entry", c3["stage"] == "FORMING" and c3.get("late") and "LATE" in c3["waiting"], str((c3.get("stage"), c3.get("waiting"))))
+print("4b. R-185 late retest by structure, no time window (SURGE_LATE_RETEST=v2; owner 25 Dec 02:12-02:29 IST)")
+_side = [(107.0 + 0.3 * (k % 3), 108.2, 106.4, 107.2, 2e6) for k in range(8)]                    # sideways above the pivot for 8 sessions (no new confirmed high above 109)
+_rows_side = rows_bo + _side
+_retest = (106.0, 106.3, 103.8, 104.6, 2e6)                                                         # dips to 103.8 (<= pivot 104), closes 104.6 (inside the zone)
+_ev = os.environ.get("SURGE_LATE_RETEST")
+os.environ["SURGE_LATE_RETEST"] = "off"
+_bs = S.bars(_rows_side); _cs0 = SF.candidate(_bs, _bs.n - 1, Pivots(_bs, plateau=True), "near", {"symbol": "TB"})
+check("late", "off (R-163): 10 sessions after the breakout the base is too old -> no valid base", _cs0["stage"] == "REJECTED", str((_cs0.get("stage"), _cs0.get("reasons"))))
+os.environ["SURGE_LATE_RETEST"] = "v2"
+_cs = SF.candidate(_bs, _bs.n - 1, Pivots(_bs, plateau=True), "near", {"symbol": "TB"})
+_a = float(_bs.atr14[_bs.n - 1]); _zl = 104.0 - 0.5 * _a
+check("late", "v2: still LATE 10 sessions after the breakout (no time limit); the probable stop is the zone bottom - 0.5 ATR, not the base's low",
+      _cs["stage"] == "FORMING" and _cs.get("late") and abs(_cs["stop"] - (round(_zl, 2) - 0.5 * _a)) < 0.02 and "dips into" in _cs["waiting"], str((_cs.get("stage"), _cs.get("stop"), _zl - 0.5 * _a)))
+_br = S.bars(_rows_side + [_retest]); _tr = _br.n - 1; _cr = SF.candidate(_br, _tr, Pivots(_br, plateau=True), "near", {"symbol": "TB"})
+check("late", "v2: a bar that dips into the pivot zone and closes back in it arms the retest: buy-stop above that bar, stop under its low - 0.5 ATR",
+      _cr["stage"] == "ARMED" and _cr.get("late_retest") and abs(_cr["entry"] - round(max(106.3, 104.0) * 1.0025, 4)) < 1e-6 and abs(_cr["stop"] - (103.8 - 0.5 * float(_br.atr14[_tr]))) < 1e-6,
+      str((_cr.get("stage"), _cr.get("entry"), _cr.get("stop"), _cr.get("stop_basis"))))
+_bf = S.bars(_rows_side + [(106.0, 106.2, 100.5, 101.0, 3e6)]); _cf2 = SF.candidate(_bf, _bf.n - 1, Pivots(_bf, plateau=True), "near", {"symbol": "TB"})
+check("late", "v2: a close below pivot - 1 ATR ends the structure (failed breakout): no base", _cf2["stage"] == "REJECTED" and "no_valid_base_from_swing_points" in (_cf2.get("reasons") or []), str((_cf2.get("stage"), _cf2.get("reasons"))))
+_c3v2 = SF.candidate(b3, t3, Pivots(b3, plateau=True), "near", {"symbol": "TB"})
+check("late", "v2: the day after an extended breakout is LATE as before (the fresh entry is not offered once price ran past the chase limit)", _c3v2["stage"] == "FORMING" and _c3v2.get("late"), str(_c3v2.get("stage")))
+if _ev is None: os.environ.pop("SURGE_LATE_RETEST", None)
+else: os.environ["SURGE_LATE_RETEST"] = _ev
 
 print("5. exits: the Swing ladder, no partials, laggard-only time stop, net R (audit E1, E2, F4, F5)")
 class B:
@@ -530,6 +553,29 @@ if conn is not None:
           st1[1][1] == "FIRED" and abs(st1[1][2] - 100.4) < 1e-6 and st1[1][3] == "ltf_15m_close", str(st1))
     if _old_dh is None: os.environ.pop("SURGE_POLL_DAY_HIGH", None)
     else: os.environ["SURGE_POLL_DAY_HIGH"] = _old_dh
+    print("9g2. R-184 a retired setup finds nothing new; BO_FVG runs in the same scan (database)")
+    _envs = {k: os.environ.get(k) for k in ("SURGE_UNIVERSE", "SURGE_UNIVERSE_FLOOR_CR", "SURGE_HEALTH")}
+    os.environ.update({"SURGE_UNIVERSE": "unified", "SURGE_UNIVERSE_FLOOR_CR": "0", "SURGE_HEALTH": "off"})
+    _cf = Ctx({"TF": C.CASES["FVG_FILL"][0](), "TG": C.CASES["BO_FVG"][0]()[-len(C.CASES["FVG_FILL"][0]()):]})
+    with conn.cursor() as cur: cur.execute("set search_path to svu"); cur.execute("delete from surge_setup_v2_signals")
+    _d = _cf.bb["TF"].date[-1].astype(object)
+    _o1 = WF.daily_scan(conn, _cf, {"FVG_FILL": "live_ui", "BO_FVG": "live_ui"}, today=_d)
+    with conn.cursor() as cur: cur.execute("delete from surge_setup_v2_signals"); cur.execute("delete from surge_setup_v2_state where symbol in ('TF', 'TG')")
+    _o2 = WF.daily_scan(conn, _cf, {"FVG_FILL": "retired", "BO_FVG": "live_ui"}, today=_d)
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from surge_setup_v2_signals where setup = 'FVG_FILL'"); _nf = cur.fetchone()[0]
+    _bs1, _bs2 = _o1.get("by_setup", {}), _o2.get("by_setup", {})
+    _n1 = sum(v for v in (_bs1.get("FVG_FILL") or {}).values()); _n2 = sum(v for v in (_bs2.get("FVG_FILL") or {}).values())
+    check("r184", "FVG fill live finds its textbook case; the same scan with FVG fill retired finds nothing for it (no rows stored)", _n1 >= 1 and _n2 == 0 and _nf == 0, str((_bs1.get("FVG_FILL"), _bs2.get("FVG_FILL"), _nf)))
+    check("r184", "BO_FVG is scanned in the same run (its own by_setup entry)", "BO_FVG" in _bs2, str(list(_bs2)))
+    for k, v in _envs.items():
+        if v is None: os.environ.pop(k, None)
+        else: os.environ[k] = v
+    with conn.cursor() as cur: cur.execute("set search_path to svu")
+    check("r184", "the per-setup switch accepts 'retired'; retired counts as enabled (its open rows are managed) and poll / page include it",
+          RI.setup_mode("FVG_FILL", {"SURGE_SETUP_V2_ENGINE": "live_ui", "SURGE_SETUP_V2_FVG_FILL": "retired"}) == "retired"
+          and "FVG_FILL" in RI.enabled({"SURGE_SETUP_V2_ENGINE": "live_ui", "SURGE_SETUP_V2_FVG_FILL": "retired"}) and '"live_ui", "retired"' in inspect.getsource(RI.poll_job)
+          and '"live_ui", "retired"' in inspect.getsource(RI.read_payload), "")
     print("9h. R-179 filings and the standalone fallback (database)")
     with conn.cursor() as cur:
         cur.execute("set search_path to svu")

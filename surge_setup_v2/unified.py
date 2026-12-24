@@ -187,10 +187,12 @@ def _levels_v2(entry: float, R: float, base: dict, min_rr: float | None, pool: l
     return {**base, "t1": None, "t1_rule": "open air: no structural level or projection above, trail only", "t2": None, "t2_rule": None, "rr": None, "open_air": True,
             "targets": "v2"}
 
-def find_base(b, P, t: int, max_depth: float = 0.35, min_len: int = 10, max_len: int = 120, broken_within: int = 5) -> dict | None:
+def find_base(b, P, t: int, max_depth: float = 0.35, min_len: int = 10, max_len: int = 120, broken_within: int | None = 5, fail_atr: float | None = None) -> dict | None:
     """A base from real swing points (audit R1): the pivot is a confirmed swing high; the base is the range from it to today (intact) or to the breakout bar.
     Intact: no close above the pivot since it formed, at least `min_len` sessions, depth <= `max_depth`. Broken: the first close above the pivot came within the
-    last `broken_within` sessions after such a base. Returns pivot, base_low, depth, length, status, breakout bar, last contraction low, tightening."""
+    last `broken_within` sessions after such a base. Returns pivot, base_low, depth, length, status, breakout bar, last contraction low, tightening.
+    R-185 (SURGE_LATE_RETEST=v2, owner 25 Dec 02:12 IST: no fixed time for a LATE entry): broken_within=None keeps a broken base with no time limit; fail_atr ends it on
+    a close below pivot - fail_atr ATR. A newer confirmed swing high is examined first, so a new base under a new higher high (>= min_len sessions) takes over."""
     highs = [int(k) for k in P.usable("swing", "high", t) if k >= t - max_len]
     for k in reversed(highs):
         piv = float(b.h[k])
@@ -208,8 +210,10 @@ def find_base(b, P, t: int, max_depth: float = 0.35, min_len: int = 10, max_len:
             if bo is None:
                 continue
             return None
-        if bo is not None and t - bo > broken_within:
+        if bo is not None and broken_within is not None and t - bo > broken_within:
             return None                                                                  # the latest base broke too long ago: no fresh structure
+        if bo is not None and fail_atr is not None and fin(b.atr14[t]) and any(b.c[j] < piv - fail_atr * float(b.atr14[t]) for j in range(bo + 1, t + 1)):
+            return None                                                                  # R-185: the breakout failed (a close below pivot - fail_atr ATR): the structure is invalid
         lows = [int(j) for j in P.usable("internal", "low", end) if k < j <= end and b.l[j] < piv]
         last_low = float(b.l[lows[-1]]) if lows else lo
         half = max(2, length // 2)

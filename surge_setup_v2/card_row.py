@@ -8,15 +8,16 @@ from __future__ import annotations
 from .definitions import SPEC, fin
 
 LABEL = {"BOS_RETEST": "BOS retest", "ORDER_BLOCK": "Order block", "LIQUIDITY_SWEEP": "Liquidity sweep", "FVG_FILL": "FVG fill", "PULLBACK": "Pullback in a strong trend",
-         "BO_PULLBACK": "Breakout pullback", "WYCKOFF_ACC": "Wyckoff accumulation", "SW_BASE_BREAKOUT": "Swing base breakout"}
+         "BO_PULLBACK": "Breakout pullback", "WYCKOFF_ACC": "Wyckoff accumulation", "SW_BASE_BREAKOUT": "Swing base breakout", "BO_FVG": "Breakout + FVG pullback"}
 STOP_BASIS = {"BOS_RETEST": "retest bar low - 0.5 ATR", "ORDER_BLOCK": "order block low - 0.5 ATR", "LIQUIDITY_SWEEP": "sweep low - 0.5 ATR", "FVG_FILL": "gap bottom (bar 1 high) - 0.5 ATR",
               "PULLBACK": "pullback bar low - 0.5 ATR", "BO_PULLBACK": "breakout pivot - 0.5 ATR", "WYCKOFF_ACC": "spring low - 1.0 ATR",
-              "SW_BASE_BREAKOUT": "base contraction low - 1.25 ATR"}
+              "SW_BASE_BREAKOUT": "base contraction low - 1.25 ATR", "BO_FVG": "the lower of the gap bottom and the pivot - 0.5 ATR"}
 THESIS = {"BOS_RETEST": "A confirmed 5-5 swing high broke on volume and the retest held above it.", "ORDER_BLOCK": "Price returned into the last down bar before a displacement impulse and reacted.",
           "LIQUIDITY_SWEEP": "A confirmed swing low was swept and reclaimed within three bars.", "FVG_FILL": "A strong-bar fair-value gap was filled halfway and a continuation bar closed strong.",
           "PULLBACK": "After a strong advance, price pulled back to the 20 EMA on drying volume with an RSI reset and a reversal candle.",
           "BO_PULLBACK": "A tight base broke out on volume; the pivot retest held on low volume.", "WYCKOFF_ACC": "Selling climax, automatic rally, spring and reclaim, sign of strength, then a low-volume last point of support.",
-          "SW_BASE_BREAKOUT": "A Swing Desk candidate with a base built from real swing points; buy-stop at the base pivot."}
+          "SW_BASE_BREAKOUT": "A Swing Desk candidate with a base built from real swing points; buy-stop at the base pivot.",
+          "BO_FVG": "A tight base broke out on volume, the breakout leg left a fair-value gap, price filled half the gap and held, and a continuation bar closed strong."}
 
 
 def horizon(setup: str) -> str:
@@ -98,6 +99,7 @@ STRUCTURE = {
     "FVG_FILL": "Fair-value gap fill: a strong bar left a gap between bar 1's high and bar 3's low; price fills at least half of it and a continuation bar closes strong; 15-minute confirmation.",
     "PULLBACK": "Pullback in a strong trend: after an advance, price pulls back to the 20-day EMA on drying volume and turns up with a reversal candle.",
     "BO_PULLBACK": "Breakout pullback: a tight base broke out on volume and the pivot retest held on low volume.",
+    "BO_FVG": "Breakout + FVG pullback: a tight base broke out on volume and the breakout leg left a fair-value gap (bar 1's high below bar 3's low); price fills at least half of the gap without closing below the lower of the gap bottom and the pivot - 0.5 ATR, and a continuation bar closes strong; buy-stop above it, 15-minute confirmation.",
     "WYCKOFF_ACC": "Wyckoff accumulation: selling climax, automatic rally, a spring under the range and its reclaim, a sign of strength, then a low-volume last point of support.",
 }
 
