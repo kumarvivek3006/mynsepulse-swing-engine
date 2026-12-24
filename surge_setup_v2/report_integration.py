@@ -79,7 +79,16 @@ def fund_job() -> dict:
     from . import upstox_fundamentals as UF
     conn = connect()
     try:
-        return UF.collect(conn)
+        out = UF.collect(conn)
+        from . import watchlist_flow as WF
+        if WF.series_daily_on():                                                        # R-181: today's trading series (EQ / BE / BZ ...) from the NSE bhavcopy
+            try:
+                from nse_client import NSEClient
+                out = {**(out if isinstance(out, dict) else {}), "series": WF.sync_series(conn, NSEClient()._get_csv, datetime.now(WF.IST).date())}
+            except Exception:                                                           # noqa: BLE001
+                conn.rollback()
+                log.exception("SURGE|SETUPV2|SERIES daily series sync failed: the monthly symbols list stays the source")
+        return out
     finally:
         conn.close()
 

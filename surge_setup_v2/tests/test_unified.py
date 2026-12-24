@@ -335,6 +335,30 @@ check("health v2", "an all-empty consolidated statement is recognised; a standal
 if _env is None: os.environ.pop("SURGE_HEALTH", None)
 else: os.environ["SURGE_HEALTH"] = _env
 
+print("8e3. R-181 market cap, daily series, promoter-cut refinement, two loss quarters (owner 24 Dec 23:11 IST; all off by default)")
+check("r181", "every R-181 switch is off by default", WF.mcap_floor_cr({}) == 0 and not WF.series_daily_on({}) and not WF.promoter_cut_v2({}) and not WF.two_loss_on({}), "")
+from datetime import date as _D
+_t0, _t1 = {"period_end": _D(2026, 3, 31), "promoter_pct": 96.5}, {"period_end": _D(2026, 9, 30), "promoter_pct": 90.0}
+check("r181", "promoter cut: promoters above 75 % before the drop (minimum public shareholding, LICI 96.5 -> 90.0) is excused", WF.promoter_cut_excused(_t0, _t1, {}), "")
+_t0, _t1 = {"period_end": _D(2026, 3, 31), "promoter_pct": 60.0}, {"period_end": _D(2026, 9, 30), "promoter_pct": 57.0}
+_sh = {_D(2026, 3, 31): 100.0, _D(2026, 9, 30): 106.0}
+check("r181", "promoter cut: dilution (promoters' own shares unchanged while total shares grew 6 %) is excused", WF.promoter_cut_excused(_t0, _t1, _sh), "")
+check("r181", "promoter cut: the same drop with the share count unchanged is real selling: not excused", not WF.promoter_cut_excused(_t0, _t1, {_D(2026, 3, 31): 100.0, _D(2026, 9, 30): 100.0}), "")
+check("r181", "promoter cut: an implausible share-count jump (+77 % in two quarters, the CPPLUS data case) does not excuse the drop",
+      not WF.promoter_cut_excused(_t0, _t1, {_D(2026, 3, 31): 11.84, _D(2026, 9, 30): 20.91}), "")
+check("r181", "promoter cut: without share counts the drop is not excused (the old rule stands)", not WF.promoter_cut_excused(_t0, _t1, {}), "")
+_e = os.environ.get("SURGE_HEALTH_TWO_LOSS"); os.environ["SURGE_HEALTH_TWO_LOSS"] = "on"
+_h = HF(_q([5, 6, -1, -2]), {"net_worth": 100.0}, 0.3, False)
+check("r181", "two loss quarters inside a positive four-quarter total -> blocked", _h.get("recent_two_loss_quarters") is True, str(_h))
+_h = HF(_q([-5, -3, -2, -1]), {"net_worth": 500.0}, 0.4, False)
+check("r181", "a four-quarter loss-maker is not caught by it (the distress rules decide; a loss alone never blocks)", not any(v is True for v in _h.values()), str(_h))
+_h = HF(_q([5, -6, 3, -2]), {"net_worth": 100.0}, 0.3, False)
+check("r181", "one loss quarter, or losses not back to back, is not blocked", _h.get("recent_two_loss_quarters") is False, str(_h))
+os.environ["SURGE_HEALTH_TWO_LOSS"] = "off"
+check("r181", "with the switch off the flag is absent (as before)", "recent_two_loss_quarters" not in HF(_q([5, 6, -1, -2]), {}, 0.3, False), "")
+if _e is None: os.environ.pop("SURGE_HEALTH_TWO_LOSS", None)
+else: os.environ["SURGE_HEALTH_TWO_LOSS"] = _e
+
 print("8f. R-175 announcements: severe events block, the rest tilt (owner 24 Dec 18:21-18:36 IST)")
 import corp_announcements as CA
 from datetime import date as _dd
@@ -497,16 +521,48 @@ if conn is not None:
     print("9h. R-179 filings and the standalone fallback (database)")
     with conn.cursor() as cur:
         cur.execute("set search_path to svu")
-        cur.execute("create table if not exists results_fin (symbol text, period_to date, seq_number text, filing_date date, consolidated boolean, pat numeric, equity numeric, borrowings numeric)")
+        cur.execute("create table if not exists results_fin (symbol text, period_to date, seq_number text, filing_date date, consolidated boolean, pat numeric, equity numeric, borrowings numeric, pat_owners numeric, eps_basic numeric)")
         for pt, fd, pat, eq, bor, cons in (("2026-09-30", "2026-10-28", 6.2e9, None, 1e11, False), ("2026-06-30", "2026-07-21", 5.0e9, None, None, False),
                                             ("2026-03-31", "2026-04-28", 5.3e9, 2.0e11, 1.4e11, False), ("2025-12-31", "2026-01-22", 2.0e9, None, None, False),
                                             ("2025-09-30", "2025-10-30", -9.9e10, None, None, False), ("2026-09-30", "2026-10-28", 7.0e9, None, None, True)):
-            cur.execute("insert into results_fin values ('FH', %s, 'x', %s, %s, %s, %s, %s)", (pt, fd, cons, pat, eq, bor))
-        cur.execute("insert into results_fin values ('FL', '2026-09-30', 'x', '2026-11-20', false, 1e9, 1e9, 0)")
+            cur.execute("insert into results_fin values ('FH', %s, 'x', %s, %s, %s, %s, %s, null, %s)", (pt, fd, cons, pat, eq, bor, pat / 1e8 if pat and pat > 0 else None))
+        cur.execute("insert into results_fin values ('FL', '2026-09-30', 'x', '2026-11-20', false, 1e9, 1e9, 0, null, 10)")
+        cur.execute("create table if not exists ohlcv_daily (symbol text, trade_date date, close numeric, adj_close numeric)")      # a 2:1 split after 30 Sep: adjusted = raw / 2
+        cur.execute("insert into ohlcv_daily (symbol, trade_date, close, adj_close) values ('FH', '2026-09-30', 200, 100), ('FH', '2026-11-09', 120, 120)")
     _fh = WF.filings_health(conn, ["FH", "FL", "ZZ"], date(2026, 11, 10))
     check("health v2", "filings: latest four quarters, consolidated preferred, the older fifth ignored; equity and borrowings / equity from the latest filing carrying equity",
           _fh.get("FH", {}).get("filing_quarters") == 4 and abs(_fh["FH"]["filing_ttm_pat"] - (7.0e9 + 5.0e9 + 5.3e9 + 2.0e9)) < 1 and _fh["FH"]["filing_equity"] == 2.0e11 and abs(_fh["FH"]["filing_de"] - 0.7) < 1e-9, str(_fh.get("FH")))
     check("health v2", "filings: a filing published after the scan date is not used (point in time); unknown symbols are absent", "FL" not in _fh and "ZZ" not in _fh, str(sorted(_fh)))
+    check("health v2", "filings: share counts per quarter (profit / EPS) on today's basis (1e8 before a 2:1 split = 2e8 now) and the last two quarters' PAT (oldest first)",
+          abs(_fh["FH"]["filing_shares"][date(2026, 9, 30)] - 2e8) < 1 and len(_fh["FH"]["filing_shares"]) == 1 and _fh["FH"]["filing_last2_pat"] == [5.0e9, 7.0e9], str((_fh["FH"].get("filing_shares"), _fh["FH"].get("filing_last2_pat"))))
+    print("9i. R-181 market cap and daily series (database)")
+    with conn.cursor() as cur:
+        pass
+    _mc = WF.market_caps(conn, ["FH", "ZZ"], date(2026, 11, 10))
+    # shares 1e8 at every quarter; Sep-30 raw close 200 x (120 / 100) adjusted return = 240 -> 2.4e10 rupees = 2,400 crore (a 2:1 split after the filing does not halve it)
+    check("r181", "market cap = shares (profit / EPS) x the raw close at the quarter end x the adjusted return since (a later split does not distort it)", abs(_mc.get("FH", 0) - 2400.0) < 0.01 and "ZZ" not in _mc, str(_mc))
+    conn.rollback()
+    with conn.cursor() as cur: cur.execute("set search_path to svu")
+    _rows = [{" SYMBOL": f"S{k}", " SERIES": " EQ"} for k in range(520)] + [{" SYMBOL": "TD", " SERIES": " BE"}, {" SYMBOL": "TE", " SERIES": " BE"}, {" SYMBOL": "TE", " SERIES": " EQ"}]
+    _so = WF.sync_series(conn, lambda url: _rows if "24122026" in url else [], date(2026, 12, 24))
+    with conn.cursor() as cur:
+        cur.execute("select symbol, series from surge_symbol_series where symbol in ('TD', 'TE') order by 1"); _sr = cur.fetchall()
+    check("r181", "daily series: stored from the bhavcopy (leading-space columns), EQ wins when a symbol has two series", _so.get("symbols") == 522 and _sr == [("TD", "BE"), ("TE", "EQ")], str((_so, _sr)))
+    try:
+        WF.sync_series(conn, lambda url: _rows[:10], date(2026, 12, 24)); _tr = False
+    except ValueError:
+        _tr = True; conn.rollback()
+    check("r181", "a truncated bhavcopy (fewer than 500 symbols) fails loudly and stores nothing", _tr, "")
+    with conn.cursor() as cur:
+        cur.execute("set search_path to svu")
+        cur.execute("alter table symbols add column if not exists series text"); cur.execute("alter table symbols add column if not exists is_active boolean")
+        cur.execute("update symbols set series = 'BE', is_active = true where symbol in ('TD', 'TE')"); cur.execute("update symbols set series = 'EQ', is_active = true where symbol in ('TB', 'TC')")
+    _se = os.environ.get("SURGE_SERIES_DAILY")
+    os.environ["SURGE_SERIES_DAILY"] = "off"; _a = WF.t2t_symbols(conn, ["TB", "TC", "TD", "TE"], date(2026, 12, 24))
+    os.environ["SURGE_SERIES_DAILY"] = "on"; _b = WF.t2t_symbols(conn, ["TB", "TC", "TD", "TE"], date(2026, 12, 24))
+    if _se is None: os.environ.pop("SURGE_SERIES_DAILY", None)
+    else: os.environ["SURGE_SERIES_DAILY"] = _se
+    check("r181", "trade-for-trade: off reads the monthly list (TD, TE); on reads today's series where known (TE is back in EQ, as MTARTECH was)", _a == {"TD", "TE"} and _b == {"TD"}, str((_a, _b)))
     conn.rollback()
     _env = os.environ.get("SURGE_HEALTH"); os.environ["SURGE_HEALTH"] = "v2"
     _tok = os.environ.get("UPSTOX_ANALYTICS_TOKEN"); os.environ["UPSTOX_ANALYTICS_TOKEN"] = "TEST-TOKEN"

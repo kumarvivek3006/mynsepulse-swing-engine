@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 24 Dec 2026, about 23:10 IST)
+# Surge Desk: handover (as of 25 Dec 2026, about 00:05 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -337,6 +337,10 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 | `SURGE_UNIVERSE` / `SURGE_UNIVERSE_FLOOR_CR` | **unified** / **50** (R-177) | One universe for all 8 setups; `off` = top 250 + Swing report candidates |
 | `SV2_CACHE_SECONDS` / `HTTP_GZIP` | (unset: 300 / on) (R-176) | Page cache and compression; `60` / `off` = before |
 | `SURGE_MAX_SYMBOLS` | (unset) (R-171) | Cap on the live-price symbol list |
+| `SURGE_MCAP_FLOOR_CR` | (unset: 0 = off) (R-181) | Minimum market cap; known caps only, unknown stays in. Waits for the owner's floor |
+| `SURGE_SERIES_DAILY` | (unset: off) (R-181) | Trade-for-trade status from today's NSE bhavcopy instead of the monthly list |
+| `SURGE_PROMOTER_CUT` | (unset: off; `v2`) (R-181) | Promoter-cut flag excuses minimum-public-shareholding sales and dilution |
+| `SURGE_HEALTH_TWO_LOSS` | (unset: off) (R-181) | Block two back-to-back loss quarters inside a positive four-quarter total |
 | `SURGE_U_TARGETS` | **v2** (R-165) | Projections are reference targets, only supply gates R:R; `off` = R-163 levels exactly |
 | `SURGE_PULLBACK_ZONE` | **v2** (R-166) | The support-zone pullback; `on` = R-165 as first shipped; `off` = the exact 20-EMA touch exactly |
 | `UPSTOX_ANALYTICS_TOKEN` | set by the owner | Never read, logged or asked for |
@@ -346,7 +350,7 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 ## 13. Tests
 
 **Engine:**
-- `python -m surge_setup_v2.tests.test_unified`: 118/118 with the switches off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
+- `python -m surge_setup_v2.tests.test_unified`: 133/133 with the switches off (R-181); 140/140 with v2 / v2 / unified / health v2 (earlier: 118/118 off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
 - `python -m surge_setup_v2.tests.test_setup_v2`: 324/324, with the switch off.
 - Golden `python3 test_surge_v3_whole.py`: 46/46, hash `fa3684fb…ab703` unchanged.
 
@@ -380,15 +384,16 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 10 | Forming Swing-family rows more than 5 % under the pivot | Not polled intraday; they arm at the evening scan |
 | 11 | Weak 2024–26 record in every replay | See Section 17: a market-regime effect, magnified by survivor-only data flattering 2019–23; measured live on the Performance page |
 | 12 | 16 universe stocks blocked as `health_no_data` | Fixed by R-179 (`SURGE_HEALTH=v2`): verified from the NSE filings / key ratios; all 16 pass |
-| 13 | No market-cap floor (owner, 24 Dec 22:53 IST: "That's critical") | The universe is liquidity-only (>= ₹50 crore a day). `symbols.market_cap_cr` is empty for all 269. Rough estimate from stored data (P/E × four-quarter profit, else P/B × book): median ₹75,600 crore, 10th percentile ₹18,400 crore, 3 below ₹10,000 crore. A floor needs a market-cap source first (proposal: NSE issued shares × close, daily); waits for the owner's floor |
+| 13 | No market-cap floor (owner, 24 Dec 22:53 IST: "That's critical"). R-181 built it (`SURGE_MCAP_FLOOR_CR`, off): see `docs/r181_universe_and_health_fixes.md` | The universe is liquidity-only (>= ₹50 crore a day). `symbols.market_cap_cr` is empty for all 269. Rough estimate from stored data (P/E × four-quarter profit, else P/B × book): median ₹75,600 crore, 10th percentile ₹18,400 crore, 3 below ₹10,000 crore. A floor needs a market-cap source first (proposal: NSE issued shares × close, daily); waits for the owner's floor |
 | 14 | Exclusions are recomputed every scan (none is sticky) | But two inputs refresh slowly: series / active status (`symbols`, first Saturday of the month: a stock moved back from BE to EQ can stay blocked up to a month) and quarterly results / shareholding (Fridays in results months; the XBRL filings nightly) |
 | 15 | The promoter-cut flag (> 2 points in the last three shareholding filings) cannot tell selling from dilution or a government sale to meet minimum public shareholding | 24 Dec: 15 stocks blocked, e.g. LICI 96.5 → 90.0, COCHINSHIP 67.9 → 63.3, HINDCOPPER 66.1 → 60.1, NHPC 67.4 → 61.4, CPPLUS / ANTHEM from 74.7 (post-IPO), GLAND 51.8 → 45.8. Needs promoter share counts (SHP XBRL) to separate selling from dilution; the window counts filings, not quarters (off-cycle filings shorten it) |
 | 16 | Health checks not covered | Interest coverage (a profitable company that cannot pay its interest), the trend of the last two quarters inside a positive four-quarter total, auditor qualifications (`auditor_flag` always null; only an auditor resignation announcement blocks), lenders' capital adequacy / gross NPA, insurers' solvency ratio, one-off gains inside PAT, staleness of the Upstox ratios used as fallback, pledge (parser verification 25 Dec 04:45 IST) |
-| 17 | Universe size (owner, 24 Dec 23:04 IST: "why we have fixed 269 stocks ... Shouldnt universe be larger") | Not a fixed number: the base list is the Nifty 500 constituents (`UNIVERSE=nifty500`, `ingest.sync_universe`, monthly; 531 active symbols carry prices), then the 20-day median traded value >= ₹50 crore (R-177) -> 275 today (270 after missing / quarantined bars). Counts by floor today: ₹100 cr 190, ₹50 cr 275, ₹25 cr 361, ₹20 cr 388, ₹10 cr 475, ₹5 cr 513. The ₹50 crore line came from the R-177 replay (₹10-50 crore band: 44 fills, ex-2023 −0.17R, 2024-26 −0.48R on 13): thin evidence. Nothing outside the Nifty 500 has price data, so it cannot be scanned at all |
+| 17 | R-181 replay: a ₹20 crore floor is worse than ₹50 crore for both setups (ex-2023 and 2024–26), so the floor stays ₹50 crore; `docs/r181_universe_and_health_fixes.md`. Universe size (owner, 24 Dec 23:04 IST: "why we have fixed 269 stocks ... Shouldnt universe be larger") | Not a fixed number: the base list is the Nifty 500 constituents (`UNIVERSE=nifty500`, `ingest.sync_universe`, monthly; 531 active symbols carry prices), then the 20-day median traded value >= ₹50 crore (R-177) -> 275 today (270 after missing / quarantined bars). Counts by floor today: ₹100 cr 190, ₹50 cr 275, ₹25 cr 361, ₹20 cr 388, ₹10 cr 475, ₹5 cr 513. The ₹50 crore line came from the R-177 replay (₹10-50 crore band: 44 fills, ex-2023 −0.17R, 2024-26 −0.48R on 13): thin evidence. Nothing outside the Nifty 500 has price data, so it cannot be scanned at all |
 | 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
 
+- 24 Dec 23:11 IST (R-181): "approved" (replay a ₹20 crore floor; build the market-cap floor, daily trade-for-trade status, promoter-cut refinement and two-loss-quarters block, all off until the owner has seen the results).
 - 24 Dec 22:02 IST (R-179): "Yes, you should make sure such good companies are not excluded because of the rule. If needed, implement a better rule which only excludes the ones which must be excluded not the healthy ones."
 - 24 Dec 18:36 IST (R-173..R-177): "to my knowledge Distress - Only is an option to go with ... If agree, I approve all 4 along with Distress-only call." (day's-high trigger, lighter page, one universe replayed first, announcements as blocks and tilts, distress-only health block.) 03:57 IST: "drop it" (52-week-high breakout trigger, R-169: 2024–26 −0.11R).
 - 24 Dec 00:53 IST (R-165): "Yes to all your questions. implement all of these including measured move change and make it live and then report it in daily EOD. Fib pivot points - both weekly and monthly."

@@ -210,6 +210,8 @@ def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict |
         flags["pledge_over_10"] = bool(pledge > 10)
     if len(sh) >= 3 and sh[-1].get("promoter_pct") is not None and sh[-3].get("promoter_pct") is not None:
         flags["promoter_cut_over_2"] = bool(sh[-3]["promoter_pct"] - sh[-1]["promoter_pct"] > 2.0)
+        if flags["promoter_cut_over_2"] and promoter_cut_v2():
+            flags["promoter_cut_over_2"] = not promoter_cut_excused(sh[-3], sh[-1], up.get("filing_shares") or {})
     elif up.get("promoter_cut_over_2") is not None:
         flags["promoter_cut_over_2"] = up["promoter_cut_over_2"]
     flags["corporate_action_30d"] = up.get("corporate_action_30d")
@@ -217,6 +219,32 @@ def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict |
     if health_on() and sector is not None:
         flags.update(health_flags(F.last_n(d, 4) if F else [], up, de, fin_co))
     return fq, flags
+
+
+def promoter_cut_v2(env=None) -> bool:
+    """R-181 (owner, 24 Dec 23:11 IST, approved: the promoter-cut rule should ignore dilution and government stake sales): SURGE_PROMOTER_CUT=v2. off = R-163."""
+    return ((os.environ if env is None else env).get("SURGE_PROMOTER_CUT", "off") or "off").strip().lower() == "v2"
+
+
+def promoter_cut_excused(then: dict, now: dict, shares: dict) -> bool:
+    """A promoter-holding drop of more than 2 points that is not selling to worry about:
+      - minimum public shareholding: the promoters held more than 75 % before the drop (SEBI requires them to come down to 75 %), e.g. LICI 96.5 -> 90.0;
+      - dilution: the promoters' own share count did not fall (new shares were issued: QIP, ESOP, merger), total shares from the NSE filings (profit / EPS).
+    Government stake sales below 75 % (COCHINSHIP, HINDCOPPER, NHPC) need the promoter names of the SHP filings: not excused yet."""
+    p0, p1 = then.get("promoter_pct"), now.get("promoter_pct")
+    if p0 is None or p1 is None:
+        return False
+    if p0 > 75.0:
+        return True
+    def at(d):
+        ks = [k for k in shares if k <= d]
+        return shares[max(ks)] if ks else None
+    s0, s1 = at(then.get("period_end")), at(now.get("period_end"))
+    if s0 is None or s1 is None or then.get("period_end") is None or now.get("period_end") is None:
+        return False
+    if not (1.0 < s1 / s0 <= 1.3):                                                      # no new shares, or an implausible jump in the profit / EPS share count
+        return False                                                                    # (24 Dec: CPPLUS 11.8 -> 20.9 crore with no split): the old rule stands
+    return bool(p1 * s1 >= 0.99 * p0 * s0)
 
 
 def health_on(env=None) -> bool:
@@ -269,8 +297,104 @@ def health_flags(rows4: list[dict], up: dict, de, fin_co: bool) -> dict:
         else:
             out["distress_loss_with_debt"] = None if loss is None or de is None else bool(loss and de > 1.0)
             out["distress_loss_and_cash_burn"] = None if loss is None or burn is None else bool(loss and burn)
+    if two_loss_on():                                                                   # R-181: the last two quarters both losses inside a positive four-quarter total
+        q2 = [r.get("pat") for r in rows4[-2:]] if len(rows4) >= 2 else up.get("filing_last2_pat")
+        out["recent_two_loss_quarters"] = (None if ttm is None or not q2 or len(q2) < 2 or any(x is None for x in q2)
+                                           else bool(ttm > 0 and q2[0] < 0 and q2[1] < 0))
     out["health_no_data"] = bool(ttm is None and nw is None and (de is None or fin_co))
     return out
+
+
+def two_loss_on(env=None) -> bool:
+    """R-181 (owner, 24 Dec 23:11 IST, approved: "Block a company whose last two quarters were both losses, even when its four-quarter total is positive"):
+    SURGE_HEALTH_TWO_LOSS=on adds that Tier-0 health flag. A four-quarter loss-maker stays under the distress rules (a loss alone never blocks). off = as before."""
+    return ((os.environ if env is None else env).get("SURGE_HEALTH_TWO_LOSS", "off") or "off").strip().lower() == "on"
+
+
+def series_daily_on(env=None) -> bool:
+    """R-181: SURGE_SERIES_DAILY=on -> the trade-for-trade check reads today's series from the NSE bhavcopy (stored by the 18:45 IST job in surge_symbol_series)
+    instead of the monthly symbols list (24 Dec: MTARTECH traded in EQ again since October but the symbols list still said BE). off = as before."""
+    return ((os.environ if env is None else env).get("SURGE_SERIES_DAILY", "off") or "off").strip().lower() == "on"
+
+
+def sync_series(conn, get_csv, today: date, back: int = 5) -> dict:
+    """Store each symbol's series from the latest NSE full bhavcopy (today, else up to `back` weekdays earlier). A symbol listed in EQ counts as EQ; otherwise the
+    first other series seen (BE, BZ, ...)."""
+    with conn.cursor() as cur:
+        cur.execute("create table if not exists surge_symbol_series (symbol text primary key, series text not null, trade_date date not null, updated_at timestamptz not null default now())")
+        cur.execute("alter table surge_symbol_series enable row level security")
+    conn.commit()
+    x, k = today, 0
+    while k <= back:
+        if x.weekday() < 5:
+            try:
+                rows = get_csv(f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{x.strftime('%d%m%Y')}.csv")
+            except Exception:                                                           # noqa: BLE001
+                rows = []
+            if rows:
+                ser: dict = {}
+                for raw in rows:
+                    r = {str(a).strip(): (v.strip() if isinstance(v, str) else v) for a, v in raw.items() if a}
+                    sym, se = (r.get("SYMBOL") or "").upper(), (r.get("SERIES") or "").upper()
+                    if sym and se and (se == "EQ" or sym not in ser):
+                        ser[sym] = se
+                if len(ser) < 500:                                                      # a truncated file must not mark the market trade-for-trade
+                    raise ValueError(f"bhavcopy {x} has only {len(ser)} symbols")
+                with conn.cursor() as cur:
+                    for sym, se in ser.items():
+                        cur.execute("insert into surge_symbol_series (symbol, series, trade_date) values (%s,%s,%s) on conflict (symbol) do update set series = excluded.series, "
+                                    "trade_date = excluded.trade_date, updated_at = now()", (sym, se, x))
+                conn.commit()
+                out = {"date": str(x), "symbols": len(ser), "not_eq": sum(1 for v in ser.values() if v != "EQ")}
+                log.info("SURGE|SETUPV2|SERIES %s", json.dumps(out))
+                return out
+            k += 1
+        x -= timedelta(days=1)
+    log.warning("SURGE|SETUPV2|SERIES no bhavcopy in the last %d weekdays: the monthly symbols list stays the source", back)
+    return {"date": None}
+
+
+def t2t_symbols(conn, symbols: list[str], d: date) -> set[str]:
+    """R-174 / R-181: symbols in a trade-for-trade series (BE, BZ ...) or inactive. With SURGE_SERIES_DAILY=on the series is today's bhavcopy series where it is known
+    (within 7 days), else the monthly symbols list; is_active always comes from the symbols list."""
+    with conn.cursor() as cur:
+        if series_daily_on():
+            cur.execute("create table if not exists surge_symbol_series (symbol text primary key, series text not null, trade_date date not null, updated_at timestamptz not null default now())")
+            cur.execute("""select s.symbol from symbols s left join surge_symbol_series x on x.symbol = s.symbol and x.trade_date > %s
+                           where s.symbol = any(%s) and (coalesce(x.series, s.series, 'EQ') <> 'EQ' or s.is_active is false)""", (d - timedelta(days=7), symbols))
+        else:
+            cur.execute("select symbol from symbols where symbol = any(%s) and (coalesce(series, 'EQ') <> 'EQ' or is_active is false)", (symbols,))
+        return {r[0] for r in cur.fetchall()}
+
+
+def mcap_floor_cr(env=None) -> float:
+    """R-181 (owner, 24 Dec 22:53 IST: a minimum market cap is "critical"): SURGE_MCAP_FLOOR_CR > 0 removes universe stocks whose market cap is known and below the
+    floor. 0 / unset = off. A stock whose market cap cannot be computed stays in (it is a Nifty 500 member) and is counted in the summary."""
+    try:
+        return float((os.environ if env is None else env).get("SURGE_MCAP_FLOOR_CR", "0") or 0)
+    except ValueError:
+        return 0.0
+
+
+def market_caps(conn, symbols: list[str], d: date) -> dict:
+    """R-181: symbol -> market cap in Rs crore. Shares = profit / basic EPS of each of the latest four quarterly NSE filings (|EPS| >= 0.1, consolidated preferred, filed
+    on or before d), median over those quarters; market cap = shares x the raw close on the quarter's last session x the adjusted return since then (adjusted closes,
+    so a split or bonus after the filing does not distort it)."""
+    if not symbols:
+        return {}
+    with conn.cursor() as cur:
+        cur.execute("""with f as (select distinct on (symbol, period_to) symbol, period_to, coalesce(pat_owners, pat)::float8 / eps_basic::float8 as sh
+                                  from results_fin where symbol = any(%s) and period_to > %s and period_to <= %s and (filing_date is null or filing_date <= %s)
+                                    and eps_basic is not null and abs(eps_basic) >= 0.1 and coalesce(pat_owners, pat) is not null
+                                  order by symbol, period_to, consolidated desc),
+                            r as (select f.*, row_number() over (partition by symbol order by period_to desc) rn from f where sh > 0),
+                            p as (select r.symbol, r.sh, (select o.close::float8 * (l.adj_close::float8 / nullif(o.adj_close::float8, 0)) from ohlcv_daily o
+                                                          where o.symbol = r.symbol and o.trade_date <= r.period_to order by o.trade_date desc limit 1) as px
+                                  from r join lateral (select adj_close from ohlcv_daily where symbol = r.symbol and trade_date <= %s order by trade_date desc limit 1) l on true
+                                  where r.rn <= 4)
+                       select symbol, percentile_cont(0.5) within group (order by sh * px) / 1e7 from p where px is not null group by symbol""",
+                    (symbols, d - timedelta(days=400), d, d, d))
+        return {s: float(v) for s, v in cur.fetchall() if v is not None}
 
 
 def health_v2(env=None) -> bool:
@@ -284,17 +408,23 @@ def health_v2(env=None) -> bool:
 def filings_health(conn, symbols: list[str], d: date) -> dict:
     """R-179: symbol -> {filing_ttm_pat, filing_quarters, filing_equity, filing_de} from swing.results_fin, filings published on or before d for quarters ending in the
     last 15 months. Per quarter the consolidated filing is preferred. Profit = the sum of the PAT of the latest four such quarters (at least two needed); equity and
-    borrowings / equity from the latest filing that carries equity (18 months). Values are in rupees: only signs and ratios are used."""
+    borrowings / equity from the latest filing that carries equity (18 months). Values are in rupees: only signs and ratios are used. R-181: share counts per quarter
+    (profit / EPS, |EPS| >= 1) on today's share basis (divided by adjusted / raw close at the quarter end), for the promoter-cut dilution test."""
     if not symbols:
         return {}
     with conn.cursor() as cur:
-        cur.execute("""select symbol, period_to, consolidated, pat, equity, borrowings from results_fin
-                       where symbol = any(%s) and period_to > %s and period_to <= %s and (filing_date is null or filing_date <= %s)
-                       order by symbol, period_to desc, consolidated desc""", (symbols, d - timedelta(days=548), d, d))
+        cur.execute("""select f.symbol, f.period_to, f.consolidated, f.pat, f.equity, f.borrowings, coalesce(f.pat_owners, f.pat), f.eps_basic,
+                              (select o.adj_close::float8 / nullif(o.close::float8, 0) from ohlcv_daily o where o.symbol = f.symbol and o.trade_date <= f.period_to
+                               order by o.trade_date desc limit 1)
+                       from results_fin f
+                       where f.symbol = any(%s) and f.period_to > %s and f.period_to <= %s and (f.filing_date is null or f.filing_date <= %s)
+                       order by f.symbol, f.period_to desc, f.consolidated desc""", (symbols, d - timedelta(days=548), d, d))
         rows = cur.fetchall()
     by: dict = {}
-    for sym, pt, cons, pat, eq, bor in rows:
-        q = by.setdefault(sym, {"pats": {}, "eq": None, "de": None})
+    for sym, pt, cons, pat, eq, bor, po, eps, k in rows:
+        q = by.setdefault(sym, {"pats": {}, "eq": None, "de": None, "sh": {}})
+        if po is not None and eps is not None and abs(float(eps)) >= 1 and pt not in q["sh"] and float(po) / float(eps) > 0 and k:
+            q["sh"][pt] = float(po) / float(eps) / float(k)                            # on today's share basis: a later split / bonus scales the old count up
         if pat is not None and pt not in q["pats"] and pt > d - timedelta(days=457):
             q["pats"][pt] = float(pat)
         if q["eq"] is None and eq is not None:
@@ -303,7 +433,8 @@ def filings_health(conn, symbols: list[str], d: date) -> dict:
     out = {}
     for sym, q in by.items():
         last4 = [v for _, v in sorted(q["pats"].items(), reverse=True)[:4]]
-        out[sym] = {"filing_ttm_pat": sum(last4) if len(last4) >= 2 else None, "filing_quarters": len(last4), "filing_equity": q["eq"], "filing_de": q["de"]}
+        out[sym] = {"filing_ttm_pat": sum(last4) if len(last4) >= 2 else None, "filing_quarters": len(last4), "filing_equity": q["eq"], "filing_de": q["de"],
+                    "filing_last2_pat": list(reversed(last4[:2])) if len(last4) >= 2 else None, "filing_shares": q["sh"]}
     return out
 
 
@@ -400,6 +531,16 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     conn.commit()
     # 2. new candidates on the universe
     names = universe(ctx, i)
+    if universe_unified() and mcap_floor_cr() > 0:                                       # R-181: minimum market cap (known caps only; unknown stays in)
+        try:
+            with conn.transaction():
+                caps = market_caps(conn, names, d)
+            fl = mcap_floor_cr()
+            below = sorted(s_ for s_ in names if s_ in caps and caps[s_] < fl)
+            out["market_cap"] = {"floor_cr": fl, "known": sum(1 for s_ in names if s_ in caps), "unknown": sorted(s_ for s_ in names if s_ not in caps)[:30], "below_floor": below}
+            names = [s_ for s_ in names if s_ not in below]
+        except Exception:                                                               # noqa: BLE001
+            log.exception("SURGE|SETUPV2|MCAP market caps not readable: no market-cap floor this scan")
     out["universe"] = len(names)
     rg = regime_ok(ctx)
     comp = P.sector_comp
@@ -450,12 +591,11 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     t2t: set[str] = set()
     if uni and health_on():                                                              # R-174: trade-for-trade (BE / BZ ...) or inactive symbols never trade
         try:
-            with conn.transaction(), conn.cursor() as cur:                              # a savepoint: a failure here undoes nothing else in the scan
-                cur.execute("select symbol from symbols where symbol = any(%s) and (coalesce(series, 'EQ') <> 'EQ' or is_active is false)", (sorted(set(names) | set(sw_rows)),))
-                t2t = {r[0] for r in cur.fetchall()}
+            with conn.transaction():                                                    # a savepoint: a failure here undoes nothing else in the scan
+                t2t = t2t_symbols(conn, sorted(set(names) | set(sw_rows)), d)
         except Exception:                                                               # noqa: BLE001
             log.exception("SURGE|SETUPV2|HEALTH series check failed: no trade-for-trade block this scan")
-    if uni and health_v2():                                                              # R-179: the stored NSE filings as a second health source
+    if uni and (health_v2() or promoter_cut_v2()):                                      # R-179 / R-181: the stored NSE filings (health source; share counts)
         try:
             with conn.transaction():
                 fh = filings_health(conn, sorted(set(names) | set(sw_rows)), d)
