@@ -136,12 +136,31 @@ def register(app, require_internal_key, store=None):
             conn.close()
 
     @app.get("/jobs/surge-live")
-    def surge_live(request: Request):
-        """Last price and day change for the symbols on the stored surge report (read-only; one batched Upstox call, cached 20 s). The stored levels are never touched."""
+    def surge_live(request: Request, desk: str = ""):
+        """Last price and day change for the symbols on the stored surge report (read-only; one batched Upstox call, cached 20 s). The stored levels are never touched.
+        R-171: ?desk=surge prices the Surge Desk's own symbols instead (armed / fired / latest scan rows), with its own cache; no parameter = the Swing Desk, as before."""
         require_internal_key(request)
         import surge_live as SL
         import surge_report as R
         from ingest import connect
+        if (desk or "").strip().lower() == "surge":
+            conn = connect()
+            try:
+                ssyms = SL.surge_desk_symbols(conn)
+                srows: list[tuple[str, str]] = []
+                if ssyms:
+                    with conn.cursor() as cur:
+                        cur.execute("select symbol, upstox_instrument_key from symbols where symbol = any(%s) and upstox_instrument_key is not null", (ssyms,))
+                        srows = [(r[0], r[1]) for r in cur.fetchall()]
+            finally:
+                conn.close()
+
+            def sfetch(keys):
+                if store is None:
+                    raise RuntimeError("token store not available to the surge routes")
+                from upstox_client import UpstoxClient
+                return UpstoxClient(store=store).quotes(keys)
+            return SL.build(None, srows, sfetch, extra_symbols=ssyms, cache=SL._cache_surge, cap=SL.SURGE_MAX_SYMBOLS)
         conn = connect()
         try:
             rep = R.read_latest(conn)

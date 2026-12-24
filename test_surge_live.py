@@ -98,5 +98,30 @@ check("a database error returns [] and rolls back, never raises", TR.open_symbol
 if _old is None: os.environ.pop("SURGE_V3_TRADES", None)
 else: os.environ["SURGE_V3_TRADES"] = _old
 
+
+# ---- R-171: the Surge Desk's own quote list (owner, 24 Dec 11:16 IST)
+class _SConn:
+    def __init__(self, state, rows, boom=False): self.state, self.rows, self.boom, self.rolled, self.n = state, rows, boom, False, 0
+    def cursor(self): return self
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+    def execute(self, q, args=None):
+        if self.boom: raise RuntimeError("db down")
+        self.n += 1; self._last = q
+    def fetchall(self): return self.state if "surge_setup_v2_state" in self._last else self.rows
+    def rollback(self): self.rolled = True
+sc = _SConn([("FIRE1",), ("URBANCO",)], [("ZZZ", "watch_only"), ("ETERNAL", "watchlist"), ("URBANCO", "watch_only"), ("MCX", "late"), ("AAA", None)])
+check("R-171: Surge desk symbols: armed / fired first, then Core Watchlist, late, 0R; distinct", SL.surge_desk_symbols(sc) == ["FIRE1", "URBANCO", "ETERNAL", "MCX", "ZZZ", "AAA"], str(SL.surge_desk_symbols(sc)))
+check("R-171: the Surge list has its own cap", len(SL.surge_desk_symbols(_SConn([], [(f"S{i}", "watchlist") for i in range(500)]))) == SL.SURGE_MAX_SYMBOLS)
+bsc = _SConn([], [], boom=True)
+check("R-171: a database error returns [] and rolls back", SL.surge_desk_symbols(bsc) == [] and bsc.rolled)
+_calls = []
+def _fq(keys): _calls.append(list(keys)); return {}
+SL._cache.update(key=None, at=0.0, payload=None); SL._cache_surge.update(key=None, at=0.0, payload=None)
+a1 = SL.build(rep, [("AAA", "K1")], _fq)
+a2 = SL.build(None, [("URBANCO", "K9")], _fq, extra_symbols=["URBANCO"], cache=SL._cache_surge, cap=SL.SURGE_MAX_SYMBOLS)
+a3 = SL.build(rep, [("AAA", "K1")], _fq)
+check("R-171: the Surge quotes use their own cache; the Swing Desk's cached answer is untouched by a Surge call", a3.get("cached") is True and len(_calls) == 2 and a2["requested"] == 1, str((a3.get("cached"), _calls)))
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

@@ -21,9 +21,11 @@ import os
 # Cap on symbols priced per call (open-trade symbols come first). 150 default; the Upstox quote call batches 100 keys, so 400 is 4 requests per refresh. Raise via SURGE_LIVE_MAX_SYMBOLS (15 Dec: D1 conversions and COILING widen the lists).
 MAX_SYMBOLS = int(os.environ.get("SURGE_LIVE_MAX_SYMBOLS", "150") or 150)
 _cache: dict = {"key": None, "at": 0.0, "payload": None}
+_cache_surge: dict = {"key": None, "at": 0.0, "payload": None}                          # R-171: the Surge Desk's own quotes, cached apart from the Swing Desk's
+SURGE_MAX_SYMBOLS = int(os.environ.get("SURGE_DESK_LIVE_MAX_SYMBOLS", "300") or 300)
 
 
-def report_symbols(report: dict | None, extra=()) -> list[str]:
+def report_symbols(report: dict | None, extra=(), cap: int | None = None) -> list[str]:
     """Distinct symbols on the stored report's ready and watchlist lists, ready first, capped. `extra` (the symbols of open trades, 15 Dec) come FIRST so the cap can never drop one: an open
     trade needs a live price whether or not today's report still lists the symbol."""
     seen: dict[str, None] = {}
@@ -31,7 +33,7 @@ def report_symbols(report: dict | None, extra=()) -> list[str]:
         if s:
             seen.setdefault(str(s), None)
     if not report:
-        return list(seen)[:MAX_SYMBOLS]
+        return list(seen)[:(cap or MAX_SYMBOLS)]
     for status in ("ready", "watchlist", "background"):                                  # the Background pool is quoted too (R-78)
         for h in (report.get("horizons") or {}).values():
             for r in h.get(status) or []:
@@ -72,13 +74,15 @@ def parse_quotes(rows: list[tuple[str, str]], quotes: dict) -> tuple[list[dict],
     return out, unmatched
 
 
-def build(report: dict | None, key_rows: list[tuple[str, str]], fetch_quotes, now: datetime | None = None, use_cache: bool = True, extra_symbols=()) -> dict:
+def build(report: dict | None, key_rows: list[tuple[str, str]], fetch_quotes, now: datetime | None = None, use_cache: bool = True, extra_symbols=(),
+          cache: dict | None = None, cap: int | None = None) -> dict:
     """fetch_quotes(list[instrument_key]) -> dict. Never raises: a failed fetch is reported in `error` and the cards keep their stored levels."""
     now = now or datetime.now(IST)
-    syms = report_symbols(report, extra_symbols)
+    syms = report_symbols(report, extra_symbols, cap)
+    _c = _cache if cache is None else cache
     cache_key = (str((report or {}).get("as_of")), tuple(sorted(s for s, _ in key_rows)))
-    if use_cache and _cache["key"] == cache_key and time.time() - _cache["at"] < CACHE_SECONDS and _cache["payload"] is not None:
-        return {**_cache["payload"], "cached": True}
+    if use_cache and _c["key"] == cache_key and time.time() - _c["at"] < CACHE_SECONDS and _c["payload"] is not None:
+        return {**_c["payload"], "cached": True}
     error, quotes = None, {}
     if key_rows:
         try:
@@ -94,5 +98,31 @@ def build(report: dict | None, key_rows: list[tuple[str, str]], fetch_quotes, no
     if unmatched or no_key:
         log.warning("Surge live: no quote for %d/%d symbols: %s", len(unmatched) + len(no_key), len(syms), (unmatched + no_key)[:10])
     if not error:
-        _cache.update(key=cache_key, at=time.time(), payload=payload)
+        _c.update(key=cache_key, at=time.time(), payload=payload)
     return payload
+
+
+def surge_desk_symbols(conn, cap: int | None = None) -> list[str]:
+    """R-171 (owner, 24 Dec 2026 11:16 IST: "Why I don't see the LTP being updated on these stocks"): the Surge Desk's symbols, most actionable first -
+    armed / fired setups, then the latest scan's rows (Core Watchlist and late before 0R). The Swing Desk's quote list is untouched. Never raises: [] on error."""
+    cap = cap or SURGE_MAX_SYMBOLS
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select symbol from surge_setup_v2_state where state in ('ARMED', 'FIRED') order by case state when 'FIRED' then 0 else 1 end, symbol")
+            first = [r[0] for r in cur.fetchall()]
+            cur.execute("select symbol, detail->'surge_row'->>'desk_state' from surge_setup_v2_signals where as_of = (select max(as_of) from surge_setup_v2_signals) "
+                        "and stage = 'FORMING'")
+            rank = {"watchlist": 0, "late": 1, "watch_only": 2}
+            rest = [s for s, _d in sorted(cur.fetchall(), key=lambda x: (rank.get(x[1] or "", 3), x[0]))]
+    except Exception as exc:                                                            # noqa: BLE001
+        log.warning("Surge desk live: symbol list failed: %s", type(exc).__name__)
+        try:
+            conn.rollback()
+        except Exception:                                                               # noqa: BLE001
+            pass
+        return []
+    seen: dict[str, None] = {}
+    for s_ in first + rest:
+        if s_:
+            seen.setdefault(str(s_), None)
+    return list(seen)[:cap]
