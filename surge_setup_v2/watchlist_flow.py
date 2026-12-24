@@ -395,11 +395,10 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     t2t: set[str] = set()
     if uni and health_on():                                                              # R-174: trade-for-trade (BE / BZ ...) or inactive symbols never trade
         try:
-            with conn.cursor() as cur:
+            with conn.transaction(), conn.cursor() as cur:                              # a savepoint: a failure here undoes nothing else in the scan
                 cur.execute("select symbol from symbols where symbol = any(%s) and (coalesce(series, 'EQ') <> 'EQ' or is_active is false)", (sorted(set(names) | set(sw_rows)),))
                 t2t = {r[0] for r in cur.fetchall()}
         except Exception:                                                               # noqa: BLE001
-            conn.rollback()
             log.exception("SURGE|SETUPV2|HEALTH series check failed: no trade-for-trade block this scan")
 
     news: dict = {}

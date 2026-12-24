@@ -367,6 +367,12 @@ if conn is not None:
     with conn.cursor() as cur: cur.execute("set search_path to svu")
     modes = {"BOS_RETEST": "live_ui", "SW_BASE_BREAKOUT": "live_ui"}
     _fl = os.environ.get("SURGE_UNIVERSE_FLOOR_CR"); os.environ["SURGE_UNIVERSE_FLOOR_CR"] = "0"     # R-177: the synthetic bars trade little; the floor is tested in 8g
+    if WF.universe_unified() and WF.health_on():                                                       # R-174: the test symbols table has no series column: the check must fail alone
+        WF.daily_scan(conn, ctx, modes, today=ctx.bb["TB"].date[-1].astype(object))
+        with conn.cursor() as cur:
+            cur.execute("select count(*), count(*) filter (where 't0_red_flag_health_no_data' = any(reasons)) from surge_setup_v2_signals where setup = 'SW_BASE_BREAKOUT'"); _h = cur.fetchone()
+        check("health", "R-174: a failed trade-for-trade check leaves the rest of the scan working; stocks with no financials are refused", _h[0] >= 1 and _h[1] == _h[0], str(_h))
+        with conn.cursor() as cur: cur.execute("delete from surge_setup_v2_signals"); cur.execute("set search_path to svu")
     _hl = os.environ.get("SURGE_HEALTH"); os.environ["SURGE_HEALTH"] = "off"                         # R-174: the synthetic stocks carry no financials (health is tested in 8e)
     out = WF.daily_scan(conn, ctx, modes, today=ctx.bb["TB"].date[-1].astype(object))
     if _hl is None: os.environ.pop("SURGE_HEALTH", None)
