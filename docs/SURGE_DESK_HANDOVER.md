@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 24 Dec 2026, about 22:20 IST)
+# Surge Desk: handover (as of 24 Dec 2026, about 23:10 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -380,6 +380,10 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 10 | Forming Swing-family rows more than 5 % under the pivot | Not polled intraday; they arm at the evening scan |
 | 11 | Weak 2024–26 record in every replay | See Section 17: a market-regime effect, magnified by survivor-only data flattering 2019–23; measured live on the Performance page |
 | 12 | 16 universe stocks blocked as `health_no_data` | Fixed by R-179 (`SURGE_HEALTH=v2`): verified from the NSE filings / key ratios; all 16 pass |
+| 13 | No market-cap floor (owner, 24 Dec 22:53 IST: "That's critical") | The universe is liquidity-only (>= ₹50 crore a day). `symbols.market_cap_cr` is empty for all 269. Rough estimate from stored data (P/E × four-quarter profit, else P/B × book): median ₹75,600 crore, 10th percentile ₹18,400 crore, 3 below ₹10,000 crore. A floor needs a market-cap source first (proposal: NSE issued shares × close, daily); waits for the owner's floor |
+| 14 | Exclusions are recomputed every scan (none is sticky) | But two inputs refresh slowly: series / active status (`symbols`, first Saturday of the month: a stock moved back from BE to EQ can stay blocked up to a month) and quarterly results / shareholding (Fridays in results months; the XBRL filings nightly) |
+| 15 | The promoter-cut flag (> 2 points in the last three shareholding filings) cannot tell selling from dilution or a government sale to meet minimum public shareholding | 24 Dec: 15 stocks blocked, e.g. LICI 96.5 → 90.0, COCHINSHIP 67.9 → 63.3, HINDCOPPER 66.1 → 60.1, NHPC 67.4 → 61.4, CPPLUS / ANTHEM from 74.7 (post-IPO), GLAND 51.8 → 45.8. Needs promoter share counts (SHP XBRL) to separate selling from dilution; the window counts filings, not quarters (off-cycle filings shorten it) |
+| 16 | Health checks not covered | Interest coverage (a profitable company that cannot pay its interest), the trend of the last two quarters inside a positive four-quarter total, auditor qualifications (`auditor_flag` always null; only an auditor resignation announcement blocks), lenders' capital adequacy / gross NPA, insurers' solvency ratio, one-off gains inside PAT, staleness of the Upstox ratios used as fallback, pledge (parser verification 25 Dec 04:45 IST) |
 | 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
