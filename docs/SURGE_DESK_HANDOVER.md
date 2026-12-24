@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 24 Dec 2026, about 00:00 IST)
+# Surge Desk: handover (as of 24 Dec 2026, about 19:15 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -13,8 +13,8 @@ The result is the **unified Surge engine**, switch `SURGE_UNIFIED=on` (set 23 De
 
 | Family | Source | Setup id |
 |---|---|---|
-| Swing structures | The Swing Desk's own nightly candidates (read only), with their structure rebuilt from real swing points | `SW_BASE_BREAKOUT` |
-| Setups | The seven setup detectors on the 250 most liquid stocks | `BOS_RETEST`, `ORDER_BLOCK`, `LIQUIDITY_SWEEP`, `FVG_FILL`, `PULLBACK`, `BO_PULLBACK`, `WYCKOFF_ACC` |
+| Swing structures | Base breakouts found from price on every universe stock (R-177, `SURGE_UNIVERSE=unified`); the Swing Desk's nightly report only lends horizon and layer scores. With the switch off: the Swing report's candidates only | `SW_BASE_BREAKOUT` |
+| Setups | The seven setup detectors on every stock with at least ₹50 crore daily traded value (R-177; off = the 250 most liquid) | `BOS_RETEST`, `ORDER_BLOCK`, `LIQUIDITY_SWEEP`, `FVG_FILL`, `PULLBACK`, `BO_PULLBACK`, `WYCKOFF_ACC` |
 
 **Display only.** The engine never places an order. Position sizing is the user's (owner, 23 Dec 22:20 IST), so every card has `size_r = None`.
 
@@ -230,9 +230,9 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 
 ## 7. Triggering
 
-**Poll.** Every 15 minutes, 09:15–15:30 IST. LTP at or above the buy-stop leads to:
+**Poll.** Every 15 minutes, 09:15–15:30 IST. LTP at or above the buy-stop, or (R-173, `SURGE_POLL_DAY_HIGH=on`) today's high at or above it, leads to:
 - **Gap open more than 3 % above the buy-stop:** EXPIRED ("not an entry"). Audit X1.
-- **BOS retest, order block, FVG fill, liquidity sweep:** fire only when a completed 15-minute bar closes at or above the buy-stop. The fill is that close, taken from Upstox intraday candles. Until then the row is flagged `ltf_pending`. Audit R4.
+- **BOS retest, order block, FVG fill, liquidity sweep:** fire only when a completed 15-minute bar closes at or above the buy-stop (R-173: the first such bar today, not only the latest). The fill is that close, taken from Upstox intraday candles. Until then the row is flagged `ltf_pending`. Audit R4.
 - **The others** (Swing base breakout, pullback, breakout pullback, Wyckoff): the validated buy-stop fill.
 
 **End of day** (missed polls):
@@ -270,10 +270,27 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 ## 10. Earnings and announcements
 
 - **SUE.** From `sue_quarterly` (`sue_flag = 'ok'`), point-in-time decile against the filings of the previous 120 days (>= 400 references; the `sue_desk.pit_deciles` rule). The latest filing within 60 sessions counts. D10 is a +5 tilt and a card tag; D1 is a Tier-0 avoid. 189 symbols were scored on 23 Dec.
-- **Announcements** (`CORP_ANN=shadow`). NSE `/api/corporate-announcements`, last 3 days.
-  - **Interpreter:** 19 keyword categories with a polarity (order win, buyback, pledge created / released, promoter buy / sell, management exit, rating up / down, regulatory action, fund raise, and so on).
-  - **First run, 23 Dec:** 1,488 read; field names confirmed.
-  - **Use:** shown only on Health. No signal reads it until the owner approves (his answer: collect and tag in shadow first).
+- **Announcements** (`CORP_ANN=live`, R-175, owner 24 Dec 18:36 IST). NSE `/api/corporate-announcements`, last 3 days, three times a day.
+  - **Interpreter:** keyword categories with a polarity (order win, buyback, pledge created / released, promoter buy / sell, management exit, rating up / down, regulatory action, insolvency, fund raise, and so on).
+  - **Hard block (Tier 0), 7 days:** insolvency / liquidation (CIRP), default on debt, SEBI restraint / debarment / trading suspension, fraud / forensic audit, statutory auditor resignation, rating to D.
+  - **Tilt, 14 days, one per category, capped ±5:** order win +2, capacity +2, promoter buy +3, pledge released +1, rating upgrade +2, buyback +2; management exit −2, litigation −2, regulatory order −2 (mostly routine GST / tax orders, so never a block), pledge created −3, promoter sell −3, rating downgrade −3, disruption −2, fund raise −1.
+  - **At switch-on (24 Dec):** 6 symbols blocked, all CIRP filings (AGSTRA, AURIGROW, BILVYAPAR, DPSCLTD, GTLINFRA, SHRENIK); 155 tilted.
+  - The Performance page groups trades with announcements in their conviction separately.
+
+## 10a. Financial-health block (R-174, `SURGE_HEALTH=on`, distress-only)
+
+Owner (24 Dec 18:28 / 18:36 IST): never trade a stock that is financially unhealthy or at risk of regulatory restriction, liquidation or bankruptcy; distress-only, so funded loss-makers and turnarounds stay tradable.
+
+| Block (Tier 0 red flag) | Rule (last four quarters, `fundamentals_quarterly` / Upstox) |
+|---|---|
+| `negative_net_worth` | Net worth below zero |
+| `distress_loss_with_debt` | Four-quarter loss AND debt / equity above 1.0 |
+| `distress_loss_and_cash_burn` | Loss AND operating cash flow negative two years running |
+| `lender_loss`, `lender_net_npa_over_3` | Banks / NBFCs: a loss, or net NPA above 3 % |
+| `trade_for_trade_or_inactive` | Series not EQ (BE, BZ ...) or inactive |
+| `health_no_data` | No profit, net worth or leverage figure at all: health cannot be verified, so no trade |
+
+A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter loss (ATHERENERG, COHANCE, CROMPTON, INDIGO, MEESHO, PPLPHARMA, SWIGGY, TMPV, URBANCO); they trade unless one of the rules above applies.
 
 ## 11. The Surge pages (nse-spark)
 
@@ -289,7 +306,9 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 - **Reads:**
   - Each page reads only its own view.
   - A failed read shows its reason and keeps the earlier rows; "not wired" appears only on a 404 or with no engine settings.
-  - The engine builds the payload once per 60 s.
+  - The engine builds the payload once per 5 minutes (`SV2_CACHE_SECONDS`, R-176) and again straight after every scan and poll; responses are gzip-compressed (`HTTP_GZIP`).
+  - Live prices (R-171): `/jobs/surge-live?desk=surge` quotes every desk symbol (Surge-only ones included).
+  - Forming cards show the probable wait zone (R-172): "Zone a–b", "To zone", "Not armed yet: waiting for price to come back into …".
 
 ## 12. Switches (Railway, scanner service)
 
@@ -301,7 +320,12 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 | `SURGE_SETUP_V2_SWING` | (unset: follows the master) | Per-family override for the Swing family |
 | `SURGE_SETUP_V2_{BOS_RETEST,...,WYCKOFF}` | (unset) | Per-setup overrides |
 | `SURGE_U_MAX_RISK_NEAR/MEDIUM/LONG` | (unset: 10 / 12 / 15) | Tier-0 structural risk limits |
-| `CORP_ANN` | **shadow** | Announcements collector; `off` stops it |
+| `CORP_ANN` | **live** (R-175) | Announcements block and tilt; `shadow` = collect only; `off` stops it |
+| `SURGE_HEALTH` | **on** (R-174) | Distress-only health block; `off` = no health block |
+| `SURGE_POLL_DAY_HIGH` | **on** (R-173) | Fill when the day's high reached the buy-stop; `off` = LTP at the check only |
+| `SURGE_UNIVERSE` / `SURGE_UNIVERSE_FLOOR_CR` | **unified** / **50** (R-177) | One universe for all 8 setups; `off` = top 250 + Swing report candidates |
+| `SV2_CACHE_SECONDS` / `HTTP_GZIP` | (unset: 300 / on) (R-176) | Page cache and compression; `60` / `off` = before |
+| `SURGE_MAX_SYMBOLS` | (unset) (R-171) | Cap on the live-price symbol list |
 | `SURGE_U_TARGETS` | **v2** (R-165) | Projections are reference targets, only supply gates R:R; `off` = R-163 levels exactly |
 | `SURGE_PULLBACK_ZONE` | **v2** (R-166) | The support-zone pullback; `on` = R-165 as first shipped; `off` = the exact 20-EMA touch exactly |
 | `UPSTOX_ANALYTICS_TOKEN` | set by the owner | Never read, logged or asked for |
@@ -311,7 +335,7 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 ## 13. Tests
 
 **Engine:**
-- `python -m surge_setup_v2.tests.test_unified`: 60/60.
+- `python -m surge_setup_v2.tests.test_unified`: 101/101 with the switches off; 108/108 with v2 / v2 / unified, health on, day high on, announcements live.
 - `python -m surge_setup_v2.tests.test_setup_v2`: 324/324, with the switch off.
 - Golden `python3 test_surge_v3_whole.py`: 46/46, hash `fa3684fb…ab703` unchanged.
 
@@ -337,15 +361,18 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 1 | The first forward data | Starts 24 Dec; no verdict before 30 closed trades per group |
 | 2 | 75 of 190 Swing candidates have no fresh base | By design (mid-trend or stale breakouts); pullbacks in strong trends are covered by the PULLBACK setup. Review after two weeks of data |
 | 3 | Conviction for symbols outside the Swing report uses proxies | Can reach 100 with all tilts; tiers mean less there. The Swing layer scores cover about 190 symbols |
-| 4 | Pledge parser (SHP XBRL) | First run 04:45 IST on 24 Dec; element names unverified until `SHP|PLEDGE|NAMES` is read. Until then every pledge check is "no data" (never confirmed) |
-| 5 | Announcements in signals | Shadow only; waits for the owner's approval after a review of the interpretations |
+| 4 | Pledge parser (SHP XBRL) | R-170 rebuilt it (0 figures in 1,596 files on 24 Dec); first verification at 04:45 IST 25 Dec. Until then every pledge check is "no data" (never confirmed) |
+| 5 | Announcements in signals | Done: live 24 Dec (R-175) |
 | 6 | Survivor-free highs / lows in the bhav archive | Not done (database space, free plan 500 MB) |
 | 7 | Upstox fundamentals into the Swing Desk's Layer 3 | Not done: the Swing Desk stays as it is |
 | 8 | 15-minute store for research | Off (R-124); the poll reads intraday candles live for the armed names only |
+| 10 | Forming Swing-family rows more than 5 % under the pivot | Not polled intraday; they arm at the evening scan |
+| 11 | Weak 2024–26 record in every replay | See Section 17: a market-regime effect, magnified by survivor-only data flattering 2019–23; measured live on the Performance page |
 | 9 | The wider-stop evidence for the seven setups | The setups keep their own −0.5 ATR buffer; only the Swing family uses the validated −1.25 ATR |
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
 
+- 24 Dec 18:36 IST (R-173..R-177): "to my knowledge Distress - Only is an option to go with ... If agree, I approve all 4 along with Distress-only call." (day's-high trigger, lighter page, one universe replayed first, announcements as blocks and tilts, distress-only health block.) 03:57 IST: "drop it" (52-week-high breakout trigger, R-169: 2024–26 −0.11R).
 - 24 Dec 00:53 IST (R-165): "Yes to all your questions. implement all of these including measured move change and make it live and then report it in daily EOD. Fib pivot points - both weekly and monthly."
 
 - **17:13 / R-158:** the setups are a forward monitoring test, manual execution, live on Surge.
@@ -356,3 +383,28 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 - **23:0x answers:** regime is a tilt and RSI a warning; forming cards show probable levels; announcements are built and interpreted in shadow; go-live (push, switches, publish) approved.
 - **23:34:** the Surge frame mirrors the Swing Desk, including mobile; the structure types sit inside the card, readable when expanded.
 - **23:36:** a detailed Surge handover document (this file).
+
+## 17. Why every replay is weaker in 2024–26 (owner's question, 24 Dec 19:02 IST)
+
+Measured on the replay data itself (csv_clean, 512–539 stocks, rule-free: a "breakout" here is any close above the 20-day high while above the 200-day average):
+
+| Half-year | Stocks above 200-day | Breakout 20-day return | Breakouts up > 3 % in 10 days | Breakouts down > 3 % in 10 days |
+|---|---|---|---|---|
+| 2023 H1 | 58 % | +4.4 % | 37 % | 20 % |
+| 2023 H2 | 86 % | +5.3 % | 39 % | 23 % |
+| 2024 H1 | 80 % | +4.7 % | 38 % | 28 % |
+| 2024 H2 | 72 % | −0.4 % | 29 % | 35 % |
+| 2025 H1 | 34 % | +1.5 % | 29 % | 34 % |
+| 2025 H2 | 58 % | +0.3 % | 27 % | 29 % |
+| 2026 H1 | 40 % | +1.2 % | 33 % | 34 % |
+| 2026 H2 | 48 % | +0.3 % | 26 % | 27 % |
+
+Yearly median stock return: 2021 +37.5 %, 2023 +42.3 %, 2024 +22.5 %, 2025 −1.2 %, 2026 −3.9 %.
+
+1. **Mainly regime.** The break is at the September 2024 market peak: breakout follow-through fell by about a quarter and failures rose by half. That shows in raw prices before any rule of ours touches them. Breakouts still beat the average uptrend stock in 2024–26 (by +0.3 to +0.8 % over 20 days), but the absolute move is too small to pay a 1R stop plus 0.5 % cost.
+2. **Data: survivor-only flatters the early years.** The replay universe is today's listed stocks; the ones that collapsed or delisted are missing, and today's large names were picked with hindsight. That bias is largest in 2019–21 (R-117) and shrinks toward today, so 2024–26 is the most honest window, not the broken one. R-115 showed the same direction on a survivor-free set.
+3. **No sign of a data fault in recent years:** price jumps above 20 % in a day: 2019 41, 2020 77, 2024 17, 2025 9, 2026 9 (no adjustment glitches); stock counts rise steadily (389 → 539).
+4. **2023 carries most averages.** It was the cleanest breakout year in the sample (fewest failures); any strategy averaged across 2019–26 leans on it, which is why "ex-2023" is reported.
+5. **Small samples:** 2024–26 cells hold 100–150 trades; most intervals include zero.
+
+Script: `research_21dec/r178_regime_check.py`.
