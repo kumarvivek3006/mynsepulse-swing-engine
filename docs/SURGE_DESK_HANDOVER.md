@@ -28,18 +28,18 @@ The result is the **unified Surge engine**, switch `SURGE_UNIFIED=on` (set 23 De
 ```
 19:30 IST  Swing Desk report (surge_report.py, unchanged)  ->  engine_settings['surge_report']
 18:45 IST  Upstox fundamentals collector (surge_setup_v2/upstox_fundamentals.py)  ->  surge_setup_v2_fundamentals
-08:40 / 13:10 / 18:40 IST  NSE corporate announcements (corp_announcements.py, shadow)  ->  corp_announcements
+08:40 / 13:10 / 18:40 IST  NSE corporate announcements (corp_announcements.py, live: blocks + tilts)  ->  corp_announcements
 19:50 IST + 10 min after every start: the Surge daily scan (surge_setup_v2/watchlist_flow.daily_scan)
     1. advance open rows through new bars (fills, gap guard, ladder exits, fill-day stop)
-    2. universe = top 250 by 20-day traded value >= Rs 10 crore (quarantined symbols excluded)
+    2. universe = every stock with 20-day traded value >= Rs 50 crore (R-177, SURGE_UNIVERSE=unified; off = top 250 >= Rs 10 crore); quarantined symbols excluded
     3. per symbol context: regime, Weinstein stage, weekly trend, RS percentile, sector strength, fundamentals (Upstox / quarterly),
-       red flags, results / board-meeting block, ASM / GSM list, falling 200-day, SUE decile, the Swing layer scores
+       red flags, distress-only health block (R-174), announcement blocks / tilts (R-175), results / board-meeting block, ASM / GSM list, falling 200-day, SUE decile, the Swing layer scores
     4. setups family: 7 detectors -> FORMING / ARMED -> structural levels -> three-tier decision
-    5. Swing family: every near / medium Swing row -> base from swing points -> FORMING / ARMED / LATE -> levels -> decision
+    5. Swing family: every universe stock (R-177; off = every near / medium Swing row) -> base from swing points -> FORMING / ARMED / LATE -> levels -> decision
     6. weak third flagged; cards built (Swing Desk card shape + the unified fields)
     7. edge meter: matched controls for new fills, marks for all
 09:15-15:30 IST every 15 minutes: the trigger poll (watchlist_flow.poll): LTP vs buy-stop, gap guard, 15-minute confirmation -> FIRED
-GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payload build per 60 s; one slice per page)
+GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payload build per 300 s and after every scan / poll, gzip; one slice per page)
 ```
 
 ## 3. Code map (engine repo `kumarvivek3006/mynsepulse-swing-engine`)
