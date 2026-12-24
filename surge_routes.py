@@ -23,7 +23,8 @@ try:
 except ValueError:
     VIEW_CACHE_SECONDS = 20.0
 _VIEW_CACHE: dict = {}
-SV2_CACHE_SECONDS = 60                                                  # R-162: setup v2 payload shared for 60 s (it changes at most every 15 min)
+SV2_CACHE_SECONDS = int(os.environ.get("SV2_CACHE_SECONDS", "300") or 300)   # R-176: 5 min (was 60 s: most page loads waited ~4 s for a rebuild); a scan or poll
+                                                                                    # rebuilds it at once (report_integration.GENERATION), so a fire is never hidden
 _SV2_CACHE: dict = {"lock": threading.Lock(), "at": 0.0, "days": None, "full": None, "bodies": {}}
 
 
@@ -197,14 +198,15 @@ def register(app, require_internal_key, store=None):
         if v and v not in SV2.VIEWS:
             return Response(content=json.dumps({"error": f"unknown view {v}", "views": sorted(SV2.VIEWS)}), status_code=400, media_type="application/json")
         with _SV2_CACHE["lock"]:
-            if _SV2_CACHE["full"] is None or time.monotonic() - _SV2_CACHE["at"] >= SV2_CACHE_SECONDS or _SV2_CACHE["days"] != days:
+            if (_SV2_CACHE["full"] is None or time.monotonic() - _SV2_CACHE["at"] >= SV2_CACHE_SECONDS or _SV2_CACHE["days"] != days
+                    or _SV2_CACHE.get("gen") != SV2.GENERATION[0]):
                 from ingest import connect
                 conn = connect()
                 try:
                     _SV2_CACHE["full"] = SV2.read_payload(conn, days)
                 finally:
                     conn.close()
-                _SV2_CACHE.update({"at": time.monotonic(), "days": days, "bodies": {}})
+                _SV2_CACHE.update({"at": time.monotonic(), "days": days, "bodies": {}, "gen": SV2.GENERATION[0]})
             body = _SV2_CACHE["bodies"].get(v)
             if body is None:
                 sl = SV2.slice_payload(_SV2_CACHE["full"], v)

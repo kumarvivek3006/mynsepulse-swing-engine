@@ -48,6 +48,9 @@ def ui_on(env=None) -> bool:
 
 
 # ------------------------------------------------------------------ jobs
+GENERATION = [0]          # R-176: bumped after every scan and poll; the page cache in surge_routes rebuilds when it changes (so a longer cache never hides a fire)
+
+
 def scan_job() -> dict:
     en = enabled()
     if not en:
@@ -64,6 +67,7 @@ def scan_job() -> dict:
             return WF.daily_scan(conn, ctx, en)
         finally:
             conn.close()
+            GENERATION[0] += 1
     finally:
         _scan_lock.release()
 
@@ -109,6 +113,7 @@ def poll_job() -> dict:
             return WF.poll(conn, cl.quotes, now, live, fetch_candles=cl.intraday_today if U.on() else None)
         finally:
             conn.close()
+            GENERATION[0] += 1
     finally:
         _poll_lock.release()
 
@@ -186,6 +191,7 @@ def read_payload(conn, days: int = 5) -> dict:
             d = {k: (str(v) if k in ("setup_date", "as_of", "fill_date", "exit_date", "fired_at", "updated_at") and v is not None else v) for k, v in zip(cols + ("updated_at",), r)}
             det = d.get("detail") if isinstance(d.get("detail"), dict) else (json.loads(d["detail"]) if isinstance(d.get("detail"), str) else {})
             row = dict(det.get("surge_row") or {}) or None
+            d["detail"] = {k: det.get(k) for k in ("candle", "t1_rule") if det.get(k) is not None}     # R-176: the site reads only these two; the full record stays in the table
             if row is not None:
                 row["arm_expiry_sessions"] = max(0, (d.get("valid") or 0) - (d.get("sessions_waited") or 0)) if d["state"] == "ARMED" else row.get("arm_expiry_sessions")
                 if d["state"] in ("FIRED", "CLOSED"):

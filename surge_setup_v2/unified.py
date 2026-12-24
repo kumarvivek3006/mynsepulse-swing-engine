@@ -244,6 +244,8 @@ def tier0(c: dict, info: dict) -> list[str]:
             out.append(f"t0_red_flag_{k}")
     if info.get("sue_decile") == 1:
         out.append("t0_earnings_surprise_bottom_tenth")
+    if info.get("news_block"):                                                           # R-175: insolvency, default, SEBI restriction, fraud, auditor exit, rating D
+        out.append(f"t0_announcement_{info['news_block']}")
     return out
 
 
@@ -284,6 +286,8 @@ def tilts(c: dict, info: dict, rsi: float | None) -> tuple[float, list[str], lis
         add(2, "confirming candle")
     if c.get("no_overhead") is True:
         add(2, "no resistance within 1R")
+    if info.get("news_tilt"):                                                            # R-175: announcements of the last ~10 sessions, capped +/- 5 inside the +/- 15
+        add(float(info["news_tilt"]), "announcements: " + "; ".join(info.get("news_why") or []))
     if (c.get("confluence") or 0) >= 2:                                                  # R-165: support-zone pullback, two or more supports in the zone
         add(2, f"support confluence ({c['confluence']} levels)")
     if rsi is not None and not (50.0 <= rsi <= 75.0):

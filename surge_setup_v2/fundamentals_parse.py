@@ -175,6 +175,40 @@ def corporate_action_30d(body, d: date) -> bool | None:
     return False
 
 
+def net_worth(body) -> float | None:
+    """R-174: total assets - total liabilities, latest period (negative = negative net worth). None when missing."""
+    if not isinstance(body, dict) or not isinstance(body.get("history"), list) or not body["history"]:
+        return None
+    rows = sorted([h for h in body["history"] if isinstance(h, dict)], key=lambda h: _period_key(h.get("period")))
+    if not rows:
+        return None
+    ta, tl = _f(rows[-1].get("total_asset")), _f(rows[-1].get("total_liability"))
+    return None if ta is None or tl is None else round(ta - tl, 4)
+
+
+def cfo_negative_last2(body) -> bool | None:
+    """R-174: operating cash flow below zero in BOTH of the last two reported periods (cash burn)."""
+    if not isinstance(body, dict):
+        return None
+    h = _hist(body.get("cash_flow"), lambda s: s.lower().startswith("operat"))
+    if not h or len(h) < 2:
+        return None
+    return bool(h[-1] < 0 and h[-2] < 0)
+
+
+def ttm_profit(body) -> float | None:
+    """R-174: the sum of the last four quarterly net profits (EPS when the statement carries only EPS: same sign). None with fewer than four quarters."""
+    e = earnings_series(body)
+    if not e or len(e) < 4:
+        return None
+    return round(sum(e[-4:]), 4)
+
+
+def net_npa(body) -> float | None:
+    """R-174: a lender's net NPA % from the key ratios (Upstox carries it for banks / NBFCs)."""
+    return ratio(body, r"net\s*npa")[0]
+
+
 def summarise(bodies: dict, d: date) -> dict:
     """All the fields setup v2 uses, from the stored bodies of one symbol (missing -> None)."""
     kr = bodies.get("key-ratios")
@@ -184,4 +218,6 @@ def summarise(bodies: dict, d: date) -> dict:
         de, de_name = de_from_balance(bodies.get("balance-sheet")), "balance sheet: borrowings (else non-current liabilities) / (assets - liabilities)"
     return {"roe": r, "roe_sector": r_sec, "roe_name": r_name, "de": de, "de_name": de_name, "ratio_names": ratio_names(kr),
             "cfo_pos2": cfo_positive_last2(bodies.get("cash-flow")), "earnings_decline_2q": earnings_declined_2q(bodies.get("income-statement")),
-            "promoter_cut_over_2": promoter_cut_over_2(bodies.get("share-holdings")), "corporate_action_30d": corporate_action_30d(bodies.get("corporate-actions"), d)}
+            "promoter_cut_over_2": promoter_cut_over_2(bodies.get("share-holdings")), "corporate_action_30d": corporate_action_30d(bodies.get("corporate-actions"), d),
+            "net_worth": net_worth(bodies.get("balance-sheet")), "cfo_neg2": cfo_negative_last2(bodies.get("cash-flow")), "ttm_profit": ttm_profit(bodies.get("income-statement")),
+            "net_npa": net_npa(kr)}

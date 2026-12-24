@@ -36,7 +36,9 @@ DDL = ["""create table if not exists corp_announcements (
 _names_logged = False
 
 RULES = [  # (category, polarity, all-of word groups: each group is any-of)
-    ("regulatory_action", -1, [("action(s) initiated or orders passed", "actions initiated or orders passed", "action initiated or order passed"),]),   # NSE's Reg 30 subject for actions / orders by authorities (23 Dec live check)
+    ("insolvency", -1, [("corporate insolvency", "insolvency resolution", "liquidation", "cirp", "nclt admitted", "admitted by nclt"),]),   # R-175
+    ("regulatory_action", -1, [("action(s) initiated or orders passed", "actions initiated or orders passed", "action initiated or order passed",
+                                "action(s) taken or orders passed", "actions taken or orders passed"),]),   # R-175: NSE's other Reg 30 subject (24 Dec sample: 26 missed)   # NSE's Reg 30 subject for actions / orders by authorities (23 Dec live check)
     ("pledge_released", 1, [("pledge", "encumbrance"), ("release", "revocation", "revoked", "released")]),
     ("pledge_created", -1, [("pledge", "encumbrance"), ("creation", "created", "invocation", "invoked")]),
     ("promoter_buy", 1, [("promoter", "sast", "regulation 29", "acquisition of shares"), ("acqui", "purchase", "bought")]),
@@ -59,8 +61,76 @@ RULES = [  # (category, polarity, all-of word groups: each group is any-of)
 
 
 def mode(env=None) -> str:
+    """off | shadow (collect only) | live (R-175: severe events block, the rest tilt conviction)."""
     v = ((os.environ if env is None else env).get("CORP_ANN", "off") or "off").strip().lower()
-    return v if v in ("off", "shadow") else "off"
+    return v if v in ("off", "shadow", "live") else "off"
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------- R-175 use in the decision
+# Owner, 24 Dec 2026 18:21-18:36 IST: "why announcements not being used yet, it should be used"; approved: severe negatives block (Tier 0), the rest tilt.
+# 24 Dec sample of the stored feed: "Action(s) taken / initiated or orders passed" is mostly routine GST / tax notices at large companies (UltraTech, BHEL, ONGC,
+# Bharat Forge), so a regulatory order is a TILT; only events that can restrict or end trading, or signal distress, BLOCK. Patterns read the raw subject + body.
+BLOCK_RULES = [   # (reason, any-of patterns, all of which are lower-case regex)
+    ("insolvency_or_liquidation", [r"corporate insolvency", r"insolvency resolution", r"\bcirp\b", r"liquidat", r"admitted by (the )?(hon'?ble )?nclt", r"nclt (has )?admitted"]),
+    ("default_on_debt", [r"default in (re)?payment", r"delay in (re)?payment of (interest|principal)", r"defaulted on", r"non-?payment of (interest|principal|dues)"]),
+    ("sebi_restriction", [r"\bdebar", r"restrain(ed|ing)? from (accessing|dealing)", r"prohibit(ed|ing)? from (accessing|dealing|buying)", r"impound", r"suspension of trading", r"trading (in the (equity )?shares )?(is |has been )?suspended", r"interim order.{0,40}sebi|sebi.{0,40}interim order"]),
+    ("fraud_or_forensic", [r"\bfraud", r"forensic audit", r"forensic"]),
+    ("auditor_resignation", [r"resignation of (the )?(joint )?statutory auditor", r"statutory auditors? (has |have )?resign", r"auditor.{0,30}resign"]),
+    ("rating_default", [r"rating.{0,80}\b(icra|care|crisil|ind|brickwork|acuite|infomerics)?\s*\[?\s*d\s*\]?(\s|$|\))", r"rating.{0,60}to\s+d\b", r"rating.{0,60}default grade"]),
+]
+TILT_POINTS = {"order_win": 2, "capacity_expansion": 2, "promoter_buy": 3, "pledge_released": 1, "rating_upgrade": 2, "buyback": 2,
+               "management_exit": -2, "litigation": -2, "regulatory_action": -2, "pledge_created": -3, "promoter_sell": -3, "rating_downgrade": -3,
+               "operations_disruption": -2, "fund_raise": -1}
+TILT_CAP = 5.0
+BLOCK_DAYS, TILT_DAYS = 7, 14            # about 5 and 10 sessions
+
+
+def assess(rows: list[tuple], d) -> dict:
+    """rows: (an_time, subject, body) of ONE symbol. {block: reason | None, block_text, tilt: points (capped +/- 5), why: [...]}. Pure."""
+    from datetime import date as _date
+    out = {"block": None, "block_text": None, "tilt": 0.0, "why": []}
+    seen = set()
+    for an_time, subject, body in sorted(rows or [], key=lambda r: str(r[0]), reverse=True):
+        try:
+            day = an_time.date() if hasattr(an_time, "date") else _date.fromisoformat(str(an_time)[:10])
+        except Exception:                                                               # noqa: BLE001
+            continue
+        age = (d - day).days
+        if age < 0:
+            continue
+        txt = f"{subject or ''} {body or ''}".lower()
+        if age <= BLOCK_DAYS and out["block"] is None:
+            for reason, pats in BLOCK_RULES:
+                if any(re.search(p, txt) for p in pats):
+                    out["block"], out["block_text"] = reason, f"{day}: {(subject or '').strip()[:80]}"
+                    break
+        if age <= TILT_DAYS:
+            cat = interpret(subject, body)["category"]
+            pts = TILT_POINTS.get(cat)
+            if pts and cat not in seen:
+                seen.add(cat)
+                out["tilt"] += pts
+                out["why"].append(f"{'+' if pts > 0 else ''}{pts} {cat.replace('_', ' ')} ({day})")
+    out["tilt"] = max(-TILT_CAP, min(TILT_CAP, out["tilt"]))
+    return out
+
+
+def for_symbols(conn, symbols: list[str], d) -> dict:
+    """symbol -> assess(...) for the symbols with announcements in the last TILT_DAYS days. {} when the table is missing or on any error (never raises)."""
+    try:
+        with conn.cursor() as cur:
+            cur.execute("select symbol, an_time, subject, body from corp_announcements where symbol = any(%s) and an_time >= %s::date - %s", (symbols, d, max(BLOCK_DAYS, TILT_DAYS) + 1))
+            by: dict[str, list] = {}
+            for sym, t, sub, body in cur.fetchall():
+                by.setdefault(sym, []).append((t, sub, body))
+        return {s_: assess(v, d) for s_, v in by.items()}
+    except Exception as exc:                                                            # noqa: BLE001
+        log.warning("CORPANN|ASSESS failed: %s", type(exc).__name__)
+        try:
+            conn.rollback()
+        except Exception:                                                               # noqa: BLE001
+            pass
+        return {}
 
 
 def interpret(subject: str | None, body: str | None) -> dict:

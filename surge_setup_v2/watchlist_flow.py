@@ -5,6 +5,7 @@ Display only: nothing here places an order. Never raises into the scheduler beyo
 from __future__ import annotations
 
 import json
+import os
 import logging
 from datetime import date, datetime, time as dtime, timedelta, timezone
 
@@ -154,7 +155,24 @@ def universe(ctx, i: int) -> list[str]:
             continue
         rows.append((float(b.turnover20_cr[j]), s))
     rows.sort(reverse=True)
+    if universe_unified():                                                              # R-177: one universe = every stock at or above the floor (no top-N cap)
+        return [s for tv, s in rows if tv >= universe_floor_cr()]
     return [s for tv, s in rows[:UNIVERSE_N] if tv >= LIQ_CR]
+
+
+def universe_unified(env=None) -> bool:
+    """R-177 (owner, 24 Dec 18:21-18:36 IST: "every stock should go through the scanning, signal trigger process as defined on surge desk engine, should have no
+    separation"): SURGE_UNIVERSE=unified -> one universe for all 8 setups (every stock at or above SURGE_UNIVERSE_FLOOR_CR of 20-day traded value), and the Swing
+    base breakout is found from price on every one of them (the Swing report is only an input: horizon, layer scores). off = R-163 (top 250 by traded value for the
+    setups, the Swing report's candidates for the base breakout)."""
+    return ((os.environ if env is None else env).get("SURGE_UNIVERSE", "off") or "off").strip().lower() == "unified"
+
+
+def universe_floor_cr(env=None) -> float:
+    try:
+        return float((os.environ if env is None else env).get("SURGE_UNIVERSE_FLOOR_CR", "50") or 50)
+    except ValueError:
+        return 50.0
 
 
 def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict | None = None, sector: str | None = None) -> tuple[bool | None, dict]:
@@ -196,7 +214,42 @@ def fundamentals_info(ctx, s: str, d: date, sector_median_roce: dict, up: dict |
         flags["promoter_cut_over_2"] = up["promoter_cut_over_2"]
     flags["corporate_action_30d"] = up.get("corporate_action_30d")
     flags["asm_gsm"] = None                                                             # no data source: never confirmed
+    if health_on() and sector is not None:
+        flags.update(health_flags(F.last_n(d, 4) if F else [], up, de, fin_co))
     return fq, flags
+
+
+def health_on(env=None) -> bool:
+    """R-174 (owner, 24 Dec 18:28-18:36 IST: "We must not trade the stock which is financially, fundamentally unhealthy and has the potential of regulatory
+    restriction, liquidation, bankruptcy"; "Distress-only"): SURGE_HEALTH on = the financial-health hard block. off = R-163 exactly."""
+    return ((os.environ if env is None else env).get("SURGE_HEALTH", "off") or "off").strip().lower() == "on"
+
+
+def health_flags(rows4: list[dict], up: dict, de, fin_co: bool) -> dict:
+    """Distress-only hard block (Tier 0: any True rejects). A loss alone does not block a non-lender (funded growth and turnarounds stay tradable):
+      negative_net_worth            assets - liabilities < 0
+      distress_loss_with_debt       last-four-quarter loss AND debt / equity > 1.0
+      distress_loss_and_cash_burn   last-four-quarter loss AND operating cash flow negative in both of the last two years
+      lender_loss                   a bank / NBFC / insurer with a last-four-quarter loss
+      lender_net_npa_over_3         a lender with net NPA above 3 %
+      health_no_data                no profit, no net worth and no leverage figure at all: health cannot be verified, so no trade
+    Profit: the sum of the last four quarterly PAT in swing.fundamentals_quarterly, else the Upstox income statement."""
+    pats = [r.get("pat") for r in rows4]
+    ttm = sum(pats) if len(pats) == 4 and all(x is not None for x in pats) else up.get("ttm_profit")
+    loss = None if ttm is None else bool(ttm < 0)
+    nw, burn, npa = up.get("net_worth"), up.get("cfo_neg2"), up.get("net_npa")
+    cf = [r.get("operating_cashflow") for r in rows4[-2:]]
+    if burn is None and len(cf) == 2 and all(x is not None for x in cf):
+        burn = bool(cf[0] < 0 and cf[1] < 0)
+    out = {"negative_net_worth": None if nw is None else bool(nw < 0)}
+    if fin_co:
+        out["lender_loss"] = loss
+        out["lender_net_npa_over_3"] = None if npa is None else bool(npa > 3.0)
+    else:
+        out["distress_loss_with_debt"] = None if loss is None or de is None else bool(loss and de > 1.0)
+        out["distress_loss_and_cash_burn"] = None if loss is None or burn is None else bool(loss and burn)
+    out["health_no_data"] = bool(ttm is None and nw is None and (de is None or fin_co))
+    return out
 
 
 def event_blocks(conn, symbols: list[str], d: date) -> dict:
@@ -339,12 +392,37 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
         out["swing_candidates"] = len(sw_rows)
         out["sue_scored"] = len(sue)
     surv = getattr(ctx.data, "surveillance", None) if ctx.data is not None else None
+    t2t: set[str] = set()
+    if uni and health_on():                                                              # R-174: trade-for-trade (BE / BZ ...) or inactive symbols never trade
+        try:
+            with conn.cursor() as cur:
+                cur.execute("select symbol from symbols where symbol = any(%s) and (coalesce(series, 'EQ') <> 'EQ' or is_active is false)", (sorted(set(names) | set(sw_rows)),))
+                t2t = {r[0] for r in cur.fetchall()}
+        except Exception:                                                               # noqa: BLE001
+            conn.rollback()
+            log.exception("SURGE|SETUPV2|HEALTH series check failed: no trade-for-trade block this scan")
+
+    news: dict = {}
+    if uni:                                                                              # R-175: announcements in the decision when CORP_ANN=live
+        try:
+            import corp_announcements as CA
+            if CA.mode() == "live":
+                news = CA.for_symbols(conn, sorted(set(names) | set(sw_rows)), d)
+                out["announcements"] = {"symbols": len(news), "blocked": sorted(k for k, v in news.items() if v.get("block"))[:20]}
+        except Exception:                                                               # noqa: BLE001
+            conn.rollback(); news = {}
+            log.exception("SURGE|SETUPV2|ANN announcements not readable: no announcement block / tilt this scan")
 
     def build_info(s, b, t, sec, fq, flags, ic):
+        if s in t2t:
+            flags = {**(flags or {}), "trade_for_trade_or_inactive": True}
         info = {"regime": rg, "stage": stage(b, t), "weekly_up": weekly_up(b, t, ic), "sector_strong": None if srank is None or sec not in srank.index else bool(srank[sec] >= 0.5),
                 "rs_pct": float(P.rs_pct[s].iloc[i]) if s in P.rs_pct.columns and fin(P.rs_pct[s].iloc[i]) else None,
                 "ma_slopes": bool(b.sma50_up[t] and b.sma200_up[t]), "chart_pattern": bool((fin(b.atr_contr20[t]) and b.atr_contr20[t] < 0.85) or np.any(b.bb_squeeze[max(0, t - 9):t + 1])),
                 "fund_quality": fq, "red_flags": flags, "event_block": ev.get(s), "liquid": True}
+        nw_ = news.get(s)
+        if nw_:
+            info.update({"news_block": nw_.get("block"), "news_block_text": nw_.get("block_text"), "news_tilt": nw_.get("tilt") or 0.0, "news_why": nw_.get("why") or []})
         if uni:
             sa = surv.get(s) if isinstance(surv, dict) else None
             on_list = False
@@ -433,7 +511,11 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
             log.exception("SURGE|SETUPV2|ERROR|%s", s)
     if uni and "SW_BASE_BREAKOUT" in setups_mode:
         mode_sw = setups_mode["SW_BASE_BREAKOUT"]
-        for s, (hn, sec_name, row) in sw_rows.items():
+        if universe_unified():                                                         # R-177: every universe stock, with its Swing metadata when the report has it
+            sw_iter = [(s_, sw_rows.get(s_, ("near", None, {}))) for s_ in names]
+        else:
+            sw_iter = list(sw_rows.items())
+        for s, (hn, sec_name, row) in sw_iter:
             try:
                 b = ctx.bars(s); t = ctx.bi(s, i)
                 if b is None or t is None or b.date[t] != day:
@@ -530,6 +612,35 @@ def last_closed_15m(candles: list, now: datetime) -> float | None:
     return None if best is None else best[1]
 
 
+def first_15m_close_at_or_above(candles: list, now: datetime, level: float) -> float | None:
+    """R-173: the close of the FIRST completed 15-minute bar of today's session that closed at or above `level` (any candle size: a bar's close is the close of its
+    latest candle). None when no completed bar has closed there yet."""
+    n = now.astimezone(IST)
+    start = n.replace(hour=9, minute=15, second=0, microsecond=0)
+    done = int((n - start).total_seconds() // 900)
+    if done <= 0:
+        return None
+    last: dict[int, tuple] = {}
+    for cd in candles or []:
+        try:
+            ts = datetime.fromisoformat(str(cd[0])).astimezone(IST)
+        except Exception:                                                              # noqa: BLE001
+            continue
+        bk = int((ts - start).total_seconds() // 900)
+        if 0 <= bk < done and (bk not in last or ts > last[bk][0]):
+            last[bk] = (ts, float(cd[4]))
+    for bk in sorted(last):
+        if last[bk][1] >= level:
+            return last[bk][1]
+    return None
+
+
+def day_high_on(env=None) -> bool:
+    """R-173 (owner, 24 Dec 18:13-18:36 IST): SURGE_POLL_DAY_HIGH on = a buy-stop counts as filled when TODAY'S HIGH reached it, not only when the price at the
+    15-minute check is above it (a cross at 10:05 that fell back by 10:15 was missed). off = R-163 exactly."""
+    return ((os.environ if env is None else env).get("SURGE_POLL_DAY_HIGH", "off") or "off").strip().lower() == "on"
+
+
 def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candles=None) -> dict:
     """ARMED rows of live_ui setups: LTP at or above entry -> FIRED (fill at the open when the day opened at or above entry, else at entry). Display only."""
     import surge_live as SL
@@ -553,12 +664,16 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
             if tok:
                 by_tok[tok] = v
             by_sym[str(v.get("symbol") or str(rk).split(":")[-1]).upper()] = v
-    opens = {}
+    opens, highs = {}, {}
     for sym, key in keyed:
         q = by_tok.get(key) or by_sym.get(sym.upper()) or {}
         op = (q.get("ohlc") or {}).get("open")
         if op:
             opens[sym.upper()] = float(op)
+        hi = (q.get("ohlc") or {}).get("high")
+        if hi:
+            highs[sym.upper()] = float(hi)
+    dh = day_high_on()
     out["quotes"], out["missing"] = len(ltp), unmatched
     if rows and not ltp:
         _beat(conn, "poll", {**out, "error": "no quotes"})
@@ -571,7 +686,9 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
     with conn.cursor() as cur:
         for sym, setup, sd, entry, _k in rows:
             p = ltp.get(sym)
-            if p is None or p < entry:
+            hi = highs.get(sym.upper())
+            crossed = (p is not None and p >= entry) or (dh and hi is not None and hi >= entry)   # R-173: today's high reaching the buy-stop is a fill
+            if p is None or not crossed:
                 continue
             op = opens.get(sym.upper())
             fill, kind = (op, "gap_open") if (op is not None and op >= entry) else (entry, "buy_stop")
@@ -586,6 +703,11 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
                     if fetch_candles is not None and _k:
                         try:
                             c15 = last_closed_15m(fetch_candles(_k), now)
+                        except Exception:                                              # noqa: BLE001
+                            log.exception("SURGE|SETUPV2|LTF candles %s", sym)
+                    if dh and fetch_candles is not None and _k and (c15 is None or c15 < entry):   # R-173: any completed 15-minute close at or above it today, not only the last
+                        try:
+                            c15 = first_15m_close_at_or_above(fetch_candles(_k), now, entry) or c15
                         except Exception:                                              # noqa: BLE001
                             log.exception("SURGE|SETUPV2|LTF candles %s", sym)
                     if c15 is None or c15 < entry:

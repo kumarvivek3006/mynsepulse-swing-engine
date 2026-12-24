@@ -116,6 +116,8 @@ def update(conn, ctx, i: int) -> dict:
             fam = dd.get("family")
             oa = None if dd.get("open_air") is None else bool(dd.get("open_air"))
             var = dd.get("variant")
+            if any("announcements:" in str(x) for x in ((dd.get("decision") or {}).get("tilts") or [])):   # R-175: trades with announcements in their conviction
+                var = (var + "+news") if var else "news"
         except Exception:                                                              # noqa: BLE001
             fam = None
         with conn.cursor() as cur:
@@ -155,6 +157,8 @@ def summary(conn) -> dict:
             keys.append(("targets", "open air" if r["open_air"] else "supply above"))
         if r.get("variant"):
             keys.append(("variant", f"{r['setup']} {r['variant']}"))
+            if "news" in str(r["variant"]):
+                keys.append(("announcements", "with announcements"))
         for key in keys:
             g = groups.setdefault(key, {"family": key[0], "setup": key[1], "open": 0, "closed": 0, "trade_net": [], "ctrl_net": [], "diff": [], "wins": 0})
             g["open" if r["state"] == "FIRED" else "closed"] += 1

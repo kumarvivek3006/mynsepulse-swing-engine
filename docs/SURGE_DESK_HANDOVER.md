@@ -125,6 +125,14 @@ GET /jobs/surge-setups-v2?view=...  ->  nse-spark Surge pages (one shared payloa
 
 The Surge Trade Desk uses the Swing Desk's own canonical desk and chips, so a signal appears only under those sub-categories.
 
+**Added 24 Dec 2026 (R-173..R-177):**
+- **Hard blocks added (Tier 0):**
+  - financial distress (`SURGE_HEALTH`): negative net worth; a loss with debt / equity above 1.0; a loss with two years of negative operating cash flow; lenders with a loss or net NPA above 3 %; trade-for-trade or inactive; no financial data at all. A loss alone does not block.
+  - severe announcements in the last 7 days (`CORP_ANN=live`): insolvency / liquidation, default, SEBI restraint or trading suspension, fraud / forensic audit, auditor resignation, rating to D.
+- **Tilt added:** announcements of the last 14 days, one per category, capped at ±5.
+- **One universe** (`SURGE_UNIVERSE=unified`): every stock with at least ₹50 crore of daily traded value goes through all 8 setups, the base breakout included (found from price).
+- **Trigger** (`SURGE_POLL_DAY_HIGH`): a buy-stop fills when the day's high reached it.
+
 **Conviction** = the R-123 STRICT composite plus tilts, on a 0–100 scale.
 - **Weights:** near: RS 52.5 / price action 47.5. Medium: RS 55.6 / price action 32.5 / accumulation 11.9. Long: RS 27.2 / technical 40.1 / price action 32.8.
 - **Inputs:** the Swing Desk's layer scores when the symbol is in the Swing report. Otherwise the RS percentile and a price-action proxy (weekly up, rising 50 / 200 averages, above the 20 EMA).

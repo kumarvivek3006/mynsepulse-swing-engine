@@ -55,7 +55,9 @@ def collect(conn, get=None, sleep=time.sleep, now=None, pairs=None) -> dict:
     get = get or _get
     ensure(conn)
     now = now or datetime.now(timezone.utc)
-    pairs = pairs if pairs is not None else universe_isins(conn)
+    if pairs is None:
+        from .watchlist_flow import universe_unified, universe_floor_cr                 # R-177: fundamentals for the one universe (floor, no top-250 cap)
+        pairs = universe_isins(conn, 2000, universe_floor_cr()) if universe_unified() else universe_isins(conn)
     with conn.cursor() as cur:
         cur.execute("select symbol, endpoint, fetched_at from surge_setup_v2_fundamentals where status = 200")
         fresh = {(s, e) for s, e, at in cur.fetchall() if at is not None and now - at < timedelta(days=REFRESH_DAYS)}

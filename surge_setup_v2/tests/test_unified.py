@@ -275,6 +275,55 @@ os.environ["SURGE_PULLBACK_ZONE"] = _ENV0["SURGE_PULLBACK_ZONE"]
 import inspect
 check("deadlock", "the page read path runs no schema change (R-165: 'alter table' on every read deadlocked the 23 Dec scan)", "ensure(" not in inspect.getsource(RI.read_payload), "")
 
+print("8e. R-174 financial health, distress-only (owner 24 Dec 18:28-18:36 IST)")
+HF = WF.health_flags
+_q = lambda pats, cfo=(10, 10): [{"pat": x, "operating_cashflow": c} for x, c in zip(pats, list(cfo) + [None] * 4)]
+_h = HF(_q([-5, -3, -2, -1]), {"net_worth": 500.0}, 0.4, False)
+check("health", "a funded loss-maker (loss, low debt, no cash burn) is NOT blocked (distress-only)", not any(v is True for v in _h.values()), str(_h))
+_h = HF(_q([-5, -3, -2, -1]), {"net_worth": 500.0}, 1.6, False)
+check("health", "loss AND debt / equity above 1.0 -> distress block", _h["distress_loss_with_debt"] is True, str(_h))
+_h = HF(_q([-5, -3, -2, -1]), {"net_worth": 500.0, "cfo_neg2": True}, 0.2, False)
+check("health", "loss AND operating cash flow negative two years running -> distress block", _h["distress_loss_and_cash_burn"] is True, str(_h))
+_h = HF(_q([5, 3, 2, 1]), {"net_worth": -10.0}, None, False)
+check("health", "negative net worth -> block even with a profit", _h["negative_net_worth"] is True, str(_h))
+_h = HF(_q([5, 3, 2, 1]), {"net_worth": 100.0, "cfo_neg2": True}, 3.0, False)
+check("health", "a profitable company is never blocked for debt or cash flow alone (those are the existing red flags' job)", not any(v is True for v in _h.values()), str(_h))
+_h = HF(_q([-1, 2, 3, 4]), {"net_npa": 3.4}, 0.0, True)
+check("health", "a lender: net NPA above 3 % -> block; a four-quarter profit is not a loss", _h["lender_net_npa_over_3"] is True and _h["lender_loss"] is False, str(_h))
+_h = HF([], {}, None, False)
+check("health", "no profit, net worth or leverage figure at all -> 'health cannot be verified', blocked", _h["health_no_data"] is True, str(_h))
+_c = {"setup": "PULLBACK"}
+check("health", "every health flag that is True is a Tier-0 hard gate", "t0_red_flag_distress_loss_with_debt" in U.tier0(_c, {"red_flags": {"distress_loss_with_debt": True, "lender_loss": None}}), "")
+from surge_setup_v2 import fundamentals_parse as FP
+_bs = {"history": [{"period": "Mar 2025", "total_asset": 100, "total_liability": 120}, {"period": "Mar 2024", "total_asset": 100, "total_liability": 50}]}
+_cf = {"cash_flow": [{"category": "operating", "history": [{"period": "Mar 2025", "value": -5}, {"period": "Mar 2024", "value": -2}]}]}
+_is = {"income_statement": [{"category": "Net Profit", "history": [{"period": p_, "value": v_} for p_, v_ in (("Mar 2025", -4), ("Dec 2024", 1), ("Sep 2024", -2), ("Jun 2024", 1), ("Mar 2024", 9))]}]}
+check("health", "parsers: net worth (latest), cash burn, last-four-quarter profit",
+      FP.net_worth(_bs) == -20 and FP.cfo_negative_last2(_cf) is True and FP.ttm_profit(_is) == -4, str((FP.net_worth(_bs), FP.cfo_negative_last2(_cf), FP.ttm_profit(_is))))
+
+print("8f. R-175 announcements: severe events block, the rest tilt (owner 24 Dec 18:21-18:36 IST)")
+import corp_announcements as CA
+from datetime import date as _dd
+_a = CA.assess([("2026-12-23T10:00:00+05:30", "Corporate Insolvency Resolution Process", "admitted by NCLT"),
+                ("2026-12-22T10:00:00+05:30", "Action(s) taken or orders passed", "GST demand order")], _dd(2026, 12, 24))
+check("news", "insolvency (CIRP) blocks; a routine GST order only tilts -2", _a["block"] == "insolvency_or_liquidation" and _a["tilt"] == -2.0, str(_a))
+_a = CA.assess([("2026-12-23T10:00:00+05:30", "Action(s) initiated or orders passed", "SEBI order: the company is restrained from accessing the securities market")], _dd(2026, 12, 24))
+check("news", "a SEBI restraint blocks", _a["block"] == "sebi_restriction", str(_a))
+_a = CA.assess([("2026-12-23T10:00:00+05:30", "Credit Rating", "ICRA has reaffirmed the rating at [ICRA]AA (Stable)"),
+                ("2026-12-20T10:00:00+05:30", "Updates", "The company has received a work order worth Rs 400 crore")], _dd(2026, 12, 24))
+check("news", "a reaffirmed rating does not block; an order win tilts +2", _a["block"] is None and _a["tilt"] == 2.0, str(_a))
+_a = CA.assess([("2026-12-10T10:00:00+05:30", "Corporate Insolvency Resolution Process", "x")], _dd(2026, 12, 24))
+check("news", "a block lasts about 5 sessions (7 days), not for ever", _a["block"] is None, str(_a))
+_a = CA.assess([("2026-12-23T10:00:00+05:30", "Updates", f"promoter acquisition of shares {i}") for i in range(4)] +
+               [("2026-12-23T10:00:00+05:30", "Updates", "order received from x"), ("2026-12-23T10:00:00+05:30", "Capacity addition", "commercial production commenced")], _dd(2026, 12, 24))
+check("news", "one tilt per category, the total capped at +/- 5", _a["tilt"] == 5.0, str(_a))
+check("news", "the block is a Tier-0 hard gate; the tilt a conviction tilt", "t0_announcement_default_on_debt" in U.tier0({"setup": "PULLBACK"}, {"news_block": "default_on_debt"})
+      and any("announcements" in w for w in U.tilts({"checks": {}}, {"news_tilt": -2.0, "news_why": ["-2 litigation"]}, 60.0)[1]), "")
+
+print("8g. R-177 one universe (owner 24 Dec 18:21-18:36 IST)")
+check("universe", "default off; 'unified' switches it on; the floor defaults to Rs 50 crore (the replay's line) and is settable",
+      not WF.universe_unified({}) and WF.universe_unified({"SURGE_UNIVERSE": "unified"}) and WF.universe_floor_cr({}) == 50.0 and WF.universe_floor_cr({"SURGE_UNIVERSE_FLOOR_CR": "95"}) == 95.0, "")
+
 print("9. end to end on the throwaway Postgres (both families, tree, edge meter, payload)")
 try:
     import psycopg
@@ -289,7 +338,7 @@ if conn is not None:
         WF._ENSURED = False; import surge_setup_v2.edge_meter as _EM; _EM._ENSURED = False         # R-165: the schema is created once per process
         cur.execute("create table events_calendar (symbol text, event_date date, event_type text)")
         cur.execute("create table symbols (symbol text primary key, upstox_instrument_key text)")
-        cur.execute("insert into symbols values ('TB', 'NSE_EQ|TB'), ('TC', 'NSE_EQ|TC')")
+        cur.execute("insert into symbols values ('TB', 'NSE_EQ|TB'), ('TC', 'NSE_EQ|TC'), ('TD', 'NSE_EQ|TD'), ('TE', 'NSE_EQ|TE')")
         cur.execute("create table engine_settings (key text primary key, value jsonb)")
         rep = {"horizons": {"near": {"watchlist": [{"symbol": "TB", "tier": "B", "score": 62, "key_thesis": "Stage 2 base", "layer_breakdown": {"rs": {"score": 80}, "price_action": {"score": 90}, "smart_money": {"score": 65}}}]}}}
         cur.execute("insert into engine_settings values ('surge_report', %s::jsonb)", (json.dumps(rep),))
@@ -317,9 +366,19 @@ if conn is not None:
     ctx = Ctx({"TB": rows, "TC": [(o, h, l, c_, v) for o, h, l, c_, v in rows]})
     with conn.cursor() as cur: cur.execute("set search_path to svu")
     modes = {"BOS_RETEST": "live_ui", "SW_BASE_BREAKOUT": "live_ui"}
+    _fl = os.environ.get("SURGE_UNIVERSE_FLOOR_CR"); os.environ["SURGE_UNIVERSE_FLOOR_CR"] = "0"     # R-177: the synthetic bars trade little; the floor is tested in 8g
+    _hl = os.environ.get("SURGE_HEALTH"); os.environ["SURGE_HEALTH"] = "off"                         # R-174: the synthetic stocks carry no financials (health is tested in 8e)
     out = WF.daily_scan(conn, ctx, modes, today=ctx.bb["TB"].date[-1].astype(object))
+    if _hl is None: os.environ.pop("SURGE_HEALTH", None)
+    else: os.environ["SURGE_HEALTH"] = _hl
+    if _fl is None: os.environ.pop("SURGE_UNIVERSE_FLOOR_CR", None)
+    else: os.environ["SURGE_UNIVERSE_FLOOR_CR"] = _fl
     with conn.cursor() as cur:
-        cur.execute("select setup, stage, reasons, detail->>'family', detail->'surge_row'->'surge_unified' from surge_setup_v2_signals where setup = 'SW_BASE_BREAKOUT'"); sig = cur.fetchall()
+        cur.execute("select setup, stage, reasons, detail->>'family', detail->'surge_row'->'surge_unified' from surge_setup_v2_signals where setup = 'SW_BASE_BREAKOUT' and symbol = 'TB'"); sig = cur.fetchall()
+    if WF.universe_unified():
+        with conn.cursor() as cur:
+            cur.execute("select count(distinct symbol) from surge_setup_v2_signals where setup = 'SW_BASE_BREAKOUT'"); _nsw = cur.fetchone()[0]
+        check("universe", "R-177 unified: every universe stock gets the base-breakout check, not only the Swing report's (TB from the report, TC from price)", _nsw == 2, str(_nsw))
     check("e2e", "the Swing Desk's candidate appears on Surge as the Swing family", sig and sig[0][3] == "swing", str(sig))
     check("e2e", "its card carries the decision tree (family, core, tilts, conviction)", sig and sig[0][4] and sig[0][4].get("family") == "swing" and sig[0][4].get("core"), str(sig and sig[0][4]))
     check("e2e", "the scan reports the Swing candidates and the SUE deciles it read", out.get("swing_candidates") == 1 and "sue_scored" in out, str(out))
@@ -370,6 +429,31 @@ if conn is not None:
     with conn.cursor() as cur:
         cur.execute("select state, fill_price, fill_kind from surge_setup_v2_state where symbol = 'TB'"); r = cur.fetchone()
     check("e2e", "a completed 15-minute close above -> FIRED at that close", r[0] == "FIRED" and abs(r[1] - 100.8) < 1e-6 and r[2] == "ltf_15m_close", str(r))
+    # R-173: the day's high reached the buy-stop between two checks, the price at the check is back under it
+    with conn.cursor() as cur:
+        cur.execute("delete from surge_setup_v2_state")
+        cur.execute("insert into surge_setup_v2_state (symbol, setup, setup_date, state, as_of, mode, entry, stop0, t1, inval, horizon, valid) values "
+                    "('TD','SW_BASE_BREAKOUT','2026-12-23','ARMED','2026-12-23','live_ui',100,95,110,95,40,5), ('TE','BOS_RETEST','2026-12-23','ARMED','2026-12-23','live_ui',100,95,110,95,60,3)")
+    conn.commit()
+    qh = lambda keys: {"NSE_EQ:TD": {"instrument_token": "NSE_EQ|TD", "last_price": 99.2, "ohlc": {"open": 98.0, "high": 100.6}, "symbol": "TD"},
+                       "NSE_EQ:TE": {"instrument_token": "NSE_EQ|TE", "last_price": 99.4, "ohlc": {"open": 98.5, "high": 101.0}, "symbol": "TE"}}
+    c_te = lambda k: [["2026-12-24T09:30:00+05:30", 0, 0, 0, 99.0, 0, 0], ["2026-12-24T09:44:00+05:30", 0, 0, 0, 100.4, 0, 0], ["2026-12-24T10:14:00+05:30", 0, 0, 0, 99.3, 0, 0]]
+    _old_dh = os.environ.get("SURGE_POLL_DAY_HIGH")
+    os.environ["SURGE_POLL_DAY_HIGH"] = "off"
+    WF.poll(conn, qh, datetime(2026, 12, 24, 10, 30, tzinfo=WF.IST), ["BOS_RETEST", "SW_BASE_BREAKOUT"], fetch_candles=c_te)
+    with conn.cursor() as cur:
+        cur.execute("select symbol, state from surge_setup_v2_state order by symbol"); st0 = cur.fetchall()
+    check("e2e", "R-173 off: a cross that fell back before the check is missed (R-163 behaviour, kept when the switch is off)", [x[1] for x in st0] == ["ARMED", "ARMED"], str(st0))
+    os.environ["SURGE_POLL_DAY_HIGH"] = "on"
+    WF.poll(conn, qh, datetime(2026, 12, 24, 10, 30, tzinfo=WF.IST), ["BOS_RETEST", "SW_BASE_BREAKOUT"], fetch_candles=c_te)
+    with conn.cursor() as cur:
+        cur.execute("select symbol, state, fill_price, fill_kind from surge_setup_v2_state order by symbol"); st1 = cur.fetchall()
+    check("e2e", "R-173 on: today's high reached the buy-stop -> FIRED at the buy-stop even though the price at the check is below it",
+          st1[0][1] == "FIRED" and abs(st1[0][2] - 100.0) < 1e-6 and st1[0][3] == "buy_stop", str(st1))
+    check("e2e", "R-173 on: a smart-money setup fires at the FIRST completed 15-minute close above the buy-stop (09:30-09:45 bar, 100.4), not only the last bar",
+          st1[1][1] == "FIRED" and abs(st1[1][2] - 100.4) < 1e-6 and st1[1][3] == "ltf_15m_close", str(st1))
+    if _old_dh is None: os.environ.pop("SURGE_POLL_DAY_HIGH", None)
+    else: os.environ["SURGE_POLL_DAY_HIGH"] = _old_dh
     conn.close()
 
 print(f"\nper group: {COUNT}")

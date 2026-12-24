@@ -43,6 +43,12 @@ try:                                                                       # R-1
     read_guard.install(app)
 except Exception:                                                          # noqa: BLE001
     log.exception("read_guard not installed (service unaffected)")
+try:                                                                       # R-176: gzip large responses (the Surge page payload is ~1.9 MB of repetitive JSON); same bytes after decoding
+    if os.environ.get("HTTP_GZIP", "on").strip().lower() != "off":
+        from starlette.middleware.gzip import GZipMiddleware
+        app.add_middleware(GZipMiddleware, minimum_size=2000)
+except Exception:                                                          # noqa: BLE001
+    log.exception("gzip not installed (service unaffected)")
 
 STATE_PATH = Path("/data/oauth_state.json")
 STATE_TTL = timedelta(minutes=10)
