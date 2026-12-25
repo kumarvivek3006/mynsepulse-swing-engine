@@ -29,6 +29,8 @@ NAME = "SW_BASE_BREAKOUT"
 HORIZON = {"near": 40, "medium": 130}
 VALID = 5
 NEAR_PIVOT = 0.95
+NEAR_PIVOT_FIX = 0.97      # R-190 (SURGE_SETUP_FIX has SW_BASE_BREAKOUT; audit F1): the chase limit is 3 %, so arming 3-5 % below the pivot only filed rows as Skipped
+VOL_CONFIRM = 1.4          # R-190 (review R-189): the breakout day's volume over the 50-day average; fills on >= 1.4x made +0.106R vs +0.023R in the R-189 proxy
 MIN_RR = 1.5
 
 
@@ -87,11 +89,15 @@ def candidate(b, t: int, P, hn: str, row: dict) -> dict:
     common = {"setup": NAME, "t": t, "atr": atr, "close": c, "stop": float(stop), "stop_basis": stop_basis, "inval": float(base["last_low"]), "leg": (base["base_low"], piv),
               "t1_struct": base["measured_move"], "t1_name": "measured move of the base", "checks": checks, "base": base, "candle": candle(b, t, atr), **base_info}
     zone = (round(piv - 0.5 * atr, 2), round(piv, 2))
+    fix = U.fix_on(NAME)                                                                 # R-190: arm within 3 % (audit F1) and confirm on a daily close with volume
+    near = NEAR_PIVOT_FIX if fix else NEAR_PIVOT
+    if fix:
+        common["fill_rule"] = f"a daily close at or above the buy-stop on at least {VOL_CONFIRM:g}x the 50-day volume (fill at that close)"
     if base["status"] == "intact":
         entry = round(piv * ENTRY_BUFFER, 4)
-        if c >= NEAR_PIVOT * piv:
+        if c >= near * piv:
             return {**common, "stage": "ARMED", "setup_bar": t, "entry": entry}
-        return {**common, "stage": "FORMING", "entry_probable": entry, "waiting": f"price within 5 % of the base pivot {piv:.2f} (now {100 * (1 - c / piv):.1f} % below)", "zone": zone}
+        return {**common, "stage": "FORMING", "entry_probable": entry, "waiting": f"price within {100 * (1 - near):.0f} % of the base pivot {piv:.2f} (now {100 * (1 - c / piv):.1f} % below)", "zone": zone}
     ent = round(float(b.h[t]) * ENTRY_BUFFER, 4)
     if ent <= piv * CHASE_MAX:
         return {**common, "stage": "ARMED", "setup_bar": t, "entry": ent}

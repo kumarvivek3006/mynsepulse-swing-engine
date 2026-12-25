@@ -32,9 +32,46 @@ def breakout_gap(b, k: int):
     return None
 
 
+def evaluate_v2(b, t: int, P, x=None) -> dict | None:
+    """R-190 (SURGE_SETUP_FIX has BO_FVG; review R-189): the same breakout and gap, then the shared pullback-and-turn step: zone top = the gap's 50 % fill,
+    invalidation = the lower of the gap bottom and the pivot - 0.5 ATR (close basis), a reversal bar within 5 sessions of the fill whose close holds that
+    level - 0.25 ATR; stop under the pullback low - 0.5 ATR."""
+    from . import retest as RT
+    from .bo_pullback import breakouts
+    atr = b.atr14[t]
+    if not fin(atr) or atr <= 0:
+        return None
+    for k, pivot, blo, n, vr in breakouts(b, t, RT.HORIZON):
+        gap = breakout_gap(b, k)
+        if gap is None or gap[0] > t:
+            continue
+        j, glo, ghi = gap
+        ak = float(b.atr14[k]); half = glo + 0.5 * (ghi - glo); floor = min(glo, pivot)
+        if j == t:
+            return None
+        r = RT.run(b, t, k, floor, ak, top=half, min_pull_atr=0.0, start=j + 1)
+        if r["state"] in ("dead", "new_structure", "expired", "stale"):
+            continue
+        if r["state"] == "done":
+            return None
+        common = dict(zone=(glo, ghi), pivot=pivot, fvg_bar=j, breakout_bar=k, base_low=blo, rt_t1=pivot + (pivot - blo), **RT.forming_fields(r))
+        if r["state"] == "wait_zone":
+            return forming(NAME, t, f"a pullback into the breakout gap {glo:.2f}-{ghi:.2f} (50 % fill at {half:.2f}) holding above {r['inv']:.2f}", **common)
+        if r["state"] == "wait_rev":
+            return forming(NAME, t, f"a reversal candle in the breakout gap (pullback low {r['pull_low']:.2f}) holding above {r['inv']:.2f}", **common)
+        checks = {"trigger": True, "volume": bool(vr >= 1.5), "close_quality": close_top(b, t, 0.30), "candle": True, "hold": True, "breakout_volume_ratio": vr,
+                  "pullback_volume_ratio": r["pull_vol"], "reversal": r["rev"], "base_len": n, "gap": [round(glo, 2), round(ghi, 2)]}
+        return armed(NAME, b, t, r["stop"], pivot + (pivot - blo), "measured move (pivot + base height)", (blo, r["H"]), r["inv"], checks, half,
+                     zone=(glo, ghi), pivot=pivot, fvg_bar=j, breakout_bar=k, fill_bar=r["z"], reversal=r["rev"], stop_basis="the pullback low - 0.5 ATR")
+    return None
+
+
 def evaluate(b, t: int, P, x=None) -> dict | None:
     """Breakouts are read oldest first within the last LOOKBACK sessions: after a real breakout, the base rule can also accept a window that contains the
     breakout bar itself (a "base" whose high is the breakout bar's high), and reading newest first would stop on that false breakout."""
+    from .unified import fix_on
+    if fix_on(NAME):
+        return evaluate_v2(b, t, P, x)
     atr = b.atr14[t]
     if not fin(atr) or atr <= 0:
         return None

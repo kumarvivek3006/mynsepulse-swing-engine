@@ -177,6 +177,70 @@ for _k, _v in _env.items():
     if _v is None: os.environ.pop(_k, None)
     else: os.environ[_k] = _v
 
+print("4d. R-190 setup fixes (SURGE_SETUP_FIX): the shared pullback-and-turn step and the fixed setups")
+from surge_setup_v2 import retest as RT, bo_pullback as BP2, liquidity_sweep as LS2, wyckoff_acc as WY2, pullback as PB2, order_block as OB2, swing_family as SF2
+from surge_setup_v2 import watchlist_flow as WF2, bos_retest as bos_retest_m, bo_fvg as bo_fvg_m, projection as PJ
+_fx0 = os.environ.get("SURGE_SETUP_FIX")
+_BASE = S.background() + S.flat(30, 100) + S.flat(10, 100, vol=0.5e6) + [(100.6, 101.9, 100.5, 101.85, 2e6), (101.9, 103.2, 101.8, 103.1, 1e6), (103.1, 103.6, 102.9, 103.4, 1e6)]
+_PBK = [(103.3, 103.4, 102.2, 102.3, 0.6e6), (102.3, 102.4, 101.1, 101.2, 0.6e6), (101.2, 101.3, 100.4, 100.6, 0.6e6)]
+_HAM = (100.8, 101.2, 99.6, 101.1, 0.7e6)
+def _rt(rows):
+    _b = S.bars(rows); _k = len(S.background()) + 40
+    return RT.run(_b, _b.n - 1, _k, 100.5, float(_b.atr14[_k]), min_pull_atr=1.0), _b
+_r, _b = _rt(_BASE + _PBK + [_HAM])
+check("r190", "retest: breakout, 1 ATR pullback into the zone, hammer -> armed on the hammer", _r["state"] == "armed" and _r["rev"] == "hammer" and _r["q"] == _b.n - 1, str(_r.get("state")))
+check("r190", "retest: stop = the lowest low from the touch to the turn (99.6) - 0.5 ATR of the turn bar", abs(_r["stop"] - (99.6 - 0.5 * float(_b.atr14[_b.n - 1]))) < 1e-9 and _r["pull_low"] == 99.6, str(_r.get("stop")))
+check("r190", "retest: a close under pivot - 0.5 ATR kills the structure", _rt(_BASE + _PBK + [(100.6, 100.7, 99.2, 99.4, 0.7e6)])[0]["state"] == "dead", "")
+check("r190", "retest: a dip of 1 ATR that missed the zone, then a close above the high = a new structure (owner 25 Dec)",
+      _rt(_BASE + [(103.3, 103.4, 102.4, 102.5, 0.6e6), (102.5, 104.0, 102.4, 103.9, 1e6)])[0]["state"] == "new_structure", "")
+check("r190", "retest: no reversal within 5 sessions of the touch = expired", _rt(_BASE + _PBK + [(101.0, 101.1, 100.6, 100.7, 0.5e6)] * 6)[0]["state"] == "expired", "")
+check("r190", "retest: one bar before the turn the row is waiting for the reversal", _rt(_BASE + _PBK)[0]["state"] == "wait_rev", "")
+def _ev(m, rows, fix):
+    os.environ["SURGE_SETUP_FIX"] = fix; _bb = S.bars(rows); return m.evaluate(_bb, _bb.n - 1, Pivots(_bb))
+_c = _ev(BP2, _BASE + _PBK + [_HAM], "BO_PULLBACK")
+check("r190", "BO_PULLBACK fixed: ARMED on the reversal, stop under the pullback low, the stop basis says so", _c and _c["stage"] == "ARMED" and _c["stop_basis"] == "the pullback low - 0.5 ATR" and _c.get("reversal") == "hammer", str(_c and _c.get("stage")))
+_c = _ev(BP2, _BASE + _PBK, "BO_PULLBACK")
+check("r190", "BO_PULLBACK fixed, before the turn: FORMING with a zone for the projection", _c and _c["stage"] == "FORMING" and _c.get("rt_zone") and _c.get("rt_state") == "wait_rev", str(_c and _c.get("waiting")))
+_bb = S.bars(_BASE + _PBK); _pj = PJ.project("BO_PULLBACK", _c, _bb, _bb.n - 1, Pivots(_bb))
+check("r190", "projection of a fixed forming row: stop = the pullback low - 0.5 ATR", _pj and abs(_pj["stop"] - round(_c["rt_low"] - 0.5 * float(_bb.atr14[_bb.n - 1]), 4)) < 1e-3, str(_pj and _pj.get("stop")))
+for _nm, _m in (("BOS_RETEST", bos_retest_m), ("ORDER_BLOCK", OB2), ("BO_FVG", bo_fvg_m)):
+    _c = _ev(_m, C.CASES[_nm][0](), _nm)
+    check("r190", f"{_nm} fixed: the textbook case (it ends on a reversal bar) still arms, now with the reversal named", _c and _c["stage"] == "ARMED" and _c.get("reversal"), str(_c and _c.get("stage")))
+_c = _ev(OB2, C.order_block(), "ORDER_BLOCK"); _ob = S.bars(C.order_block())
+check("r190", "ORDER_BLOCK fixed: stop never above the block low - 0.5 ATR; volume read on the displacement", _c["stop"] <= _c["inval"] + 1e-9 and "displacement_volume_ratio" in _c["checks"], str((_c["stop"], _c["inval"])))
+_SW = S.background() + S.flat(45, 100) + [(99.6, 100, 98, 99.8, 1e6)] + S.flat(7, 100) + [(99.6, 99.8, 97.4, 97.8, 1.8e6), (97.9, 99.7, 97.7, 99.6, 1.3e6)]
+_c = _ev(LS2, _SW, "LIQUIDITY_SWEEP")
+check("r190", "LIQUIDITY_SWEEP fixed: a 40-day low swept and reclaimed waits for the structure shift (close above 100.50)", _c and _c["stage"] == "FORMING" and abs(_c["mss_level"] - 100.5) < 1e-9, str(_c and _c.get("waiting")))
+_c = _ev(LS2, _SW + [(99.8, 101.4, 99.7, 101.3, 1.5e6)], "LIQUIDITY_SWEEP")
+check("r190", "LIQUIDITY_SWEEP fixed: the shift bar arms, stop = the sweep low 97.4 - 0.5 ATR", _c and _c["stage"] == "ARMED" and _c["checks"]["significant_low"] == "40-day low", str(_c and _c.get("stage")))
+check("r190", "LIQUIDITY_SWEEP fixed: the textbook case's low is not a 40-day low or an equal low -> nothing", _ev(LS2, C.liquidity_sweep(), "LIQUIDITY_SWEEP") is None, "")
+_W = (S.background(320, 60, 125) + S.flat(40, 124, drift=-0.6) + [(101.5, 102, 99, 99.5, 3e6)] + S.flat(8, 100.5, drift=1.1) + S.flat(40, 104, rng=1.5)
+      + [(101, 101.2, 98.4, 100.8, 1.5e6)] + S.flat(8, 104, rng=1.5) + [(105, 110.5, 104.9, 110.3, 2.5e6)])
+_bw = S.bars(_W); _rv = WY2.range_v2(_bw, _bw.n - 1)
+check("r190", "WYCKOFF range_v2: decline, climax, AR = creek 108.7, 58-session range, spring 98.4, SOS through the creek", _rv and _rv["creek"] == 108.7 and _rv["phase_c"] == "spring" and _rv["range_len"] == 58, str(_rv))
+_c = _ev(WY2, _W + [(110.3, 112.0, 110.0, 111.8, 1e6), (111.8, 112.6, 111.5, 112.3, 1e6), (112.2, 112.3, 110.6, 110.8, 0.6e6), (110.8, 110.9, 109.2, 109.4, 0.6e6), (109.5, 109.85, 108.3, 109.8, 0.7e6)], "WYCKOFF_ACC")
+check("r190", "WYCKOFF fixed: the last point of support (pullback to the creek + hammer) arms; T1 = creek + range height 118.4", _c and _c["stage"] == "ARMED" and abs(_c["t1_struct"] - 118.4) < 1e-9 and _c.get("reversal") == "hammer", str(_c and _c.get("stage")))
+check("r190", "WYCKOFF fixed: the old 10-bar 'range' textbook case is not an accumulation -> nothing", _ev(WY2, C.wyckoff_acc(), "WYCKOFF_ACC") is None, "")
+_pr = C.pullback(); _pb = S.bars(_pr); _t = _pb.n - 1
+_sup = PB2.supports(_pb, _t, Pivots(_pb), 90.0, 120.0, 0, _t - 7, True, "both", True)
+check("r190", "PULLBACK fixed: supports are the owner's set only (no 50-day average, no Fib retracements)", not any(("50-day" in n or "retracement" in n) for _v, n in _sup), str([n for _v, n in _sup]))
+check("r190", "PULLBACK fixed: confluence counts families", PB2.family("weekly Fib pivot S1") == "weekly Fib pivot" and PB2.family("monthly Fib pivot P") == "monthly Fib pivot" and PB2.family("20 EMA") == "20 EMA", "")
+_c = _ev(PB2, _pr, "PULLBACK")
+check("r190", "PULLBACK fixed: the textbook case arms as variant zone_v3", _c and _c["stage"] == "ARMED" and _c.get("variant") == "zone_v3", str(_c and _c.get("variant")))
+_rows = S.background() + S.flat(60, 100) + [(100.2, 101.5, 100.0, 101.0, 1.0e6), (101.0, 102.0, 100.8, 101.8, 2.0e6)]
+_bb = S.bars(_rows); _row = {"state": "ARMED", "entry": 100.75, "setup": "SW_BASE_BREAKOUT", "stop0": 95.0, "inval": 96.0, "symbol": "TEST", "valid": 5, "horizon": 130}
+os.environ["SURGE_SETUP_FIX"] = ""
+_o = WF2._advance_unified(dict(_row), _bb, [_bb.n - 2, _bb.n - 1], {"fired_eod": 0, "closed": 0})
+check("r190", "base breakout, fix off: fills at the buy-stop on the first day the high reaches it (unchanged)", _o["fill_kind"] == "buy_stop" and _o["fill_price"] == 100.75, str(_o))
+os.environ["SURGE_SETUP_FIX"] = "SW_BASE_BREAKOUT"
+_o = WF2._advance_unified(dict(_row), _bb, [_bb.n - 2, _bb.n - 1], {"fired_eod": 0, "closed": 0})
+check("r190", "base breakout, fix on: the 1.0x-volume day does not fill; the 2.0x day closing above fills at its close", _o["fill_kind"] == "daily_close_volume" and _o["fill_price"] == 101.8 and _o["sessions_waited"] == 1, str(_o))
+check("r190", "base breakout, fix on: arms within 3 % of the pivot (audit F1)", SF2.NEAR_PIVOT_FIX == 0.97 and SF2.VOL_CONFIRM == 1.4, "")
+os.environ["SURGE_SETUP_FIX"] = ""
+check("r190", "SURGE_SETUP_FIX unset: fix_on is False for every setup; ALL turns every one on", not any(U.fix_on(n) for n in U.SETUP_FIX_NAMES) and all(U.fix_on(n, {"SURGE_SETUP_FIX": "all"}) for n in U.SETUP_FIX_NAMES), "")
+if _fx0 is None: os.environ.pop("SURGE_SETUP_FIX", None)
+else: os.environ["SURGE_SETUP_FIX"] = _fx0
+
 print("5. exits: the Swing ladder, no partials, laggard-only time stop, net R (audit E1, E2, F4, F5)")
 class B:
     def __init__(self, o, h, l, c):

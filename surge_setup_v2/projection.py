@@ -26,6 +26,16 @@ SETUP_BAR_RANGE_ATR = 0.75           # assumed setup-bar range: a typical revers
 
 def _zone(name: str, c: dict, b, t: int, atr: float):
     """(zone low the setup bar touches, stop, structural T1 or None, leg) or None when the zone is unknown."""
+    if c.get("rt_zone"):                                                                 # R-190: rows from the shared pullback-and-turn step (SURGE_SETUP_FIX)
+        inv, top = (float(x) for x in c["rt_zone"])
+        low = c.get("rt_low")
+        zl = float(low) if fin(low) else top                                             # the reversal bar forms at the pullback low, else at the zone top
+        stop = (float(low) if fin(low) else (float(c["rt_level"]) if fin(c.get("rt_level")) else top)) - 0.5 * atr
+        if fin(c.get("rt_floor")):
+            stop = min(stop, float(c["rt_floor"]))                                       # an order block keeps its stop under the block
+        t1 = float(c["rt_t1"]) if fin(c.get("rt_t1")) else None
+        lo = c.get("base_low") if fin(c.get("base_low")) else (c.get("sc") if fin(c.get("sc")) else None)
+        return zl, stop, t1, (float(lo) if lo is not None else None, None)
     if name == "BOS_RETEST" and fin(c.get("level")):
         z = float(c["level"]); return z, z - 0.5 * atr, None, (None, None)
     if name == "ORDER_BLOCK" and c.get("zone"):
@@ -64,13 +74,13 @@ def project(name: str, c: dict, b, t: int, P) -> dict | None:
         if not (fin(entry) and fin(stop) and entry > stop):
             return None
         R = entry - stop
-        if name == "WYCKOFF_ACC":
+        if name == "WYCKOFF_ACC" and not c.get("rt_zone"):
             t1s = entry + 2.0 * R
         elif t1s is None or t1s <= entry:
             t1s = nearest_pivot_high_above(b, P, t, entry)
         from . import unified as U
         if U.on():                                                                       # R-163: probable levels from structure only (no R floors, no 2R Wyckoff target)
-            if name == "WYCKOFF_ACC":
+            if name == "WYCKOFF_ACC" and not c.get("rt_zone"):
                 t1s = None
             own = [(t1s, (c.get("t1_name") if U.targets_v2() else None) or "setup structural target")] if t1s is not None and t1s > entry else []
             from .definitions import SPEC as _SPEC

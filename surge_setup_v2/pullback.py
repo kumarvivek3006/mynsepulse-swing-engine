@@ -13,6 +13,9 @@ MIN_PULLBACK_ATR = 1.0                 # at least one ATR off the high, or it is
 def evaluate(b, t: int, P, x=None) -> dict | None:
     from .unified import pullback_zone_mode                                              # the switch is read in unified (this module stays pure)
     mode = pullback_zone_mode()
+    from .unified import fix_on
+    if fix_on(NAME):                                                                     # R-190: the owner's support set (SUPPORT_FAMILIES), distinct-family confluence
+        return evaluate_zone(b, t, P, x, dict(V2, fix=True))
     if mode == "on":
         return evaluate_zone(b, t, P, x)
     if mode == "v2":
@@ -110,14 +113,25 @@ def rejection(b, t: int) -> bool:
     return bool(rng > 0 and lower >= 1.5 * body and lower >= 0.4 * rng and (b.c[t] - b.l[t]) / rng >= 0.5)
 
 
-def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int, full: bool = False, pivots: str = "both") -> list[tuple[float, str]]:
+def family(name: str) -> str:
+    """R-190: the support family of a support name - confluence counts distinct families, not levels."""
+    for f in ("weekly Fib pivot", "monthly Fib pivot"):
+        if name.startswith(f.split(" Fib")[0]) and "Fib pivot" in name:
+            return f
+    return name
+
+
+def supports(b, t: int, P, L: float, H: float, lo_bar: int, hb: int, full: bool = False, pivots: str = "both", fix: bool = False) -> list[tuple[float, str]]:
+    """fix (R-190, review R-189: 15 supports covered 94 % of the leg): the owner's set only - the 20 EMA, the weekly and monthly Fib pivots, the old breakout level;
+    the 50-day average and the Fib retracements are left out."""
     out: list[tuple[float, str]] = []
     if fin(b.ema20[t]):
         out.append((float(b.ema20[t]), "20 EMA"))
-    if fin(b.sma50[t]):
-        out.append((float(b.sma50[t]), "50-day average"))
-    for f in FIB_RETRACE:
-        out.append((H - f * (H - L), f"{100 * f:.1f} % retracement"))
+    if not fix:
+        if fin(b.sma50[t]):
+            out.append((float(b.sma50[t]), "50-day average"))
+        for f in FIB_RETRACE:
+            out.append((H - f * (H - L), f"{100 * f:.1f} % retracement"))
     for per, nm in ((("month", "monthly"),) if pivots == "monthly" else (("week", "weekly"), ("month", "monthly"))):
         fp = fib_pivots(b, t, per, full)
         if fp:
@@ -176,7 +190,7 @@ def evaluate_zone(b, t: int, P, x=None, opts: dict | None = None) -> dict | None
     L, H = float(b.l[lo]), float(b.h[hb])
     if not (H / L - 1.0 >= 0.08 or H - L >= 3.0 * atr):
         return None
-    sup = supports(b, t, P, L, H, int(lo), hb, o["levels"] == "v2", o["pivots"])
+    sup = supports(b, t, P, L, H, int(lo), hb, o["levels"] == "v2", o["pivots"], bool(o.get("fix")))
     low2 = float(min(b.l[t - 1], b.l[t])) if t - 1 > hb else float(b.l[t])               # a two-bar reversal (engulfing, piercing) may hold its low on bar t-1
     depth = (H - low2) / (H - L) if H > L else 0.0
     depth_atr = (H - low2) / atr
@@ -204,10 +218,11 @@ def evaluate_zone(b, t: int, P, x=None, opts: dict | None = None) -> dict | None
     rmin = float(np.nanmin(b.rsi14[hb + 1:t + 1]))
     dry = sum(1 for q in pb if (vr := vol_ratio50(b, q)) is not None and vr < 0.8)
     names = [n for _v, n in hits]
+    nconf = len({family(n) for n in names}) if o.get("fix") else len(names)
     checks = {"trigger": bool(40.0 <= rmin <= 55.0), "volume": bool(dry >= 2), "close_quality": close_top(b, t, 0.30), "candle": True, "hold": True,
               "depth": round(float(depth), 3), "depth_atr": round(float(depth_atr), 2), "rsi_reset_min": round(rmin, 1), "dry_days": dry, "reversal": rev,
-              "supports": names, "confluence": len(names)}
+              "supports": names, "confluence": nconf}
     t1 = nearest_pivot_high_above(b, P, t, b.h[t] * 1.0025) or (H if H > b.h[t] * 1.0025 else None)
-    return armed(NAME, b, t, stop, t1, "prior 5-5 pivot high", (L, H), stop, checks, float(zone_lo), swing_high=H, variant="zone" if o == V1 else "zone_v2", confluence=len(names),
+    return armed(NAME, b, t, stop, t1, "prior 5-5 pivot high", (L, H), stop, checks, float(zone_lo), swing_high=H, variant="zone_v3" if o.get("fix") else ("zone" if o == V1 else "zone_v2"), confluence=nconf,
                  zone_support=round(float(hits[0][0]), 4), zone_name=hits[0][1], reversal=rev, support_levels=[[n, round(float(v), 2)] for v, n in hits],
                  stop_basis="the lower of the reversal low and the support zone - 0.5 ATR")

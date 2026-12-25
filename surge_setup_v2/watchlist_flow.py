@@ -78,6 +78,16 @@ def _d(x) -> date:
 
 
 # ------------------------------------------------------------------ per-symbol context
+def _bb_volume_rule() -> bool:
+    from .unified import fix_on
+    return fix_on("SW_BASE_BREAKOUT")
+
+
+def _bb_vol() -> float:
+    from .swing_family import VOL_CONFIRM
+    return VOL_CONFIRM
+
+
 def _advance_unified(row: dict, b, ks: list, out: dict) -> dict:
     """R-163: one open row through the new daily bars. ARMED: a gap open more than 3 % above the buy-stop expires the row (not an entry, audit X1); the smart-money
     setups fill only on a daily CLOSE at or above the buy-stop when the intraday monitor missed it (the daily form of the 15-minute confirmation); the others fill on
@@ -97,6 +107,14 @@ def _advance_unified(row: dict, b, ks: list, out: dict) -> dict:
                 fill = (o, "gap_open")
             elif h >= e and (r["setup"] not in LTF_SETUPS or c >= e):
                 fill = (e, "buy_stop" if r["setup"] not in LTF_SETUPS else "daily_close_confirmation")
+            if r["setup"] == "SW_BASE_BREAKOUT" and _bb_volume_rule():                     # R-190: only a daily close at or above the buy-stop on >= 1.4x volume fills, at the close
+                fill = None
+                va = float(b.vavg50[k]) if fin(b.vavg50[k]) else None
+                if h >= e and c >= e and va and float(b.v[k]) >= _bb_vol() * va:
+                    if c > e * CHASE_MAX:
+                        ch_all.update({"state": "EXPIRED", "reason": f"closed {100 * (c / e - 1):.1f} % above the buy-stop on breakout volume: not an entry (chase limit 3 %)"})
+                        break
+                    fill = (c, "daily_close_volume")
             if fill is not None:
                 ch_all.update({"state": FIRED, "fill_price": round(fill[0], 4), "fill_kind": fill[1], "fill_date": b.date[k].astype(object), "fire_source": "eod",
                                "stop_now": r["stop0"], "rung": 0.0, "max_r": 0.0})
@@ -901,6 +919,10 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
                     cur.execute("update surge_setup_v2_state set state = 'EXPIRED', reason = %s, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'",
                                 (f"gapped {100 * (op / entry - 1):.1f} % above the buy-stop: not an entry (chase limit 3 %)", sym, setup, sd))
                     out["expired_gap"].append(sym)
+                    continue
+                if setup == "SW_BASE_BREAKOUT" and _bb_volume_rule():                  # R-190: confirmed at the daily close with volume, never intraday
+                    cur.execute("update surge_setup_v2_state set ltf_pending = true, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'", (sym, setup, sd))
+                    out["ltf_pending"].append(sym)
                     continue
                 if setup in LTF_SETUPS and kind != "gap_open":                           # R-163 (audit R4): a completed 15-minute bar must close at or above the buy-stop
                     c15 = None

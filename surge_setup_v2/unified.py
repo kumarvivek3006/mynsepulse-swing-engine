@@ -100,6 +100,17 @@ def wyckoff_lps_stop(env=None) -> bool:
     return ((os.environ if env is None else env).get(WYCKOFF_STOP_SWITCH, "off") or "off").strip().lower() == "lps"
 
 
+SETUP_FIX_SWITCH = "SURGE_SETUP_FIX"         # R-190 (owner approved 25 Dec 2026 16:56 IST): a comma list of setup names (or ALL) that run their R-188 / R-189 fix
+SETUP_FIX_NAMES = ("BO_PULLBACK", "BO_FVG", "BOS_RETEST", "ORDER_BLOCK", "WYCKOFF_ACC", "LIQUIDITY_SWEEP", "PULLBACK", "SW_BASE_BREAKOUT")
+
+
+def fix_on(name: str, env=None) -> bool:
+    """SURGE_SETUP_FIX: unset / empty = every setup exactly as before R-190. Names from SETUP_FIX_NAMES, comma separated, or ALL."""
+    raw = (os.environ if env is None else env).get(SETUP_FIX_SWITCH, "") or ""
+    items = {x.strip().upper() for x in raw.split(",") if x.strip()}
+    return "ALL" in items or name.upper() in items
+
+
 PULLBACK_ZONE_SWITCH = "SURGE_PULLBACK_ZONE"   # R-165 (owner, 24 Dec 2026 00:47-00:53 IST): off | on - the support-zone pullback (pullback.evaluate_zone)
 
 

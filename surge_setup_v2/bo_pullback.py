@@ -21,7 +21,57 @@ def base_before(b, k: int):
     return best
 
 
+def breakouts(b, t: int, lookback: int):
+    """Volume breakouts of a tight base, oldest first, within the last `lookback` sessions before t: (k, pivot, base low, base length, volume ratio).
+    R-190: no cap on how far the breakout bar closed above the pivot (the entry is on the pullback, so the breakout bar's extension does not matter)."""
+    for k in range(max(61, t - lookback), t):
+        if not (b.c[k] > float(np.max(b.h[k - 15:k])) and close_top(b, k, 0.25)):
+            continue                                                                   # cheap screen: a base high is the high of at least 15 sessions
+        vr = vol_ratio(b, k)
+        if vr is None or vr < 1.5:
+            continue
+        base = base_before(b, k)
+        if base is None:
+            continue
+        pivot, blo, n = base
+        if not (b.c[k] > pivot and b.c[k - 1] <= pivot):
+            continue
+        yield k, pivot, blo, n, vr
+
+
+def evaluate_v3(b, t: int, P, x=None) -> dict | None:
+    """R-190 (SURGE_SETUP_FIX has BO_PULLBACK; review R-188): the volume breakout of a tight base, read oldest first, then the shared pullback-and-turn step
+    (retest.run): zone = pivot - 0.5 ATR to the higher of the pivot and the rising 20 EMA + 0.25 ATR, a pullback of at least 1 ATR off the high, a reversal
+    bar within 5 sessions of the touch; stop under the pullback low - 0.5 ATR; a close under pivot - 0.5 ATR or a new high after a dip that missed the zone
+    ends the structure."""
+    from . import retest as RT
+    atr = b.atr14[t]
+    if not fin(atr) or atr <= 0:
+        return None
+    for k, pivot, blo, n, vr in breakouts(b, t, RT.HORIZON):
+        ak = float(b.atr14[k])
+        r = RT.run(b, t, k, pivot, ak, min_pull_atr=1.0)
+        if r["state"] in ("dead", "new_structure", "expired", "stale"):
+            continue
+        if r["state"] == "done":
+            return None
+        common = dict(pivot=pivot, breakout_bar=k, base_low=blo, rt_t1=pivot + (pivot - blo), **RT.forming_fields(r))
+        if r["state"] == "wait_zone":
+            return forming(NAME, t, f"a pullback of at least 1 ATR into the support zone {r['inv']:.2f}-{r['zone_top']:.2f} (breakout pivot {pivot:.2f} / rising 20 EMA)", **common)
+        if r["state"] == "wait_rev":
+            return forming(NAME, t, f"a reversal candle in the support zone {r['inv']:.2f}-{r['zone_top']:.2f} (pullback low {r['pull_low']:.2f})", **common)
+        checks = {"trigger": True, "volume": r["dry"], "close_quality": close_top(b, t, 0.30), "candle": True, "hold": True, "breakout_volume_ratio": vr,
+                  "pullback_volume_ratio": r["pull_vol"], "reversal": r["rev"], "base_len": n}
+        return armed(NAME, b, t, r["stop"], pivot + (pivot - blo), "measured move (pivot + base height)", (blo, r["H"]), r["inv"], checks, pivot,
+                     pivot=pivot, breakout_bar=k, base_low=blo, reversal=r["rev"], rt_zone=(round(r["inv"], 4), round(float(r["zone_top"]), 4)),
+                     stop_basis="the pullback low - 0.5 ATR")
+    return None
+
+
 def evaluate(b, t: int, P, x=None) -> dict | None:
+    from .unified import fix_on
+    if fix_on(NAME):
+        return evaluate_v3(b, t, P, x)
     atr = b.atr14[t]
     if not fin(atr) or atr <= 0:
         return None
