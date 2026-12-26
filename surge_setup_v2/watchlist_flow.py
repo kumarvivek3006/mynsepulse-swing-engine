@@ -88,6 +88,27 @@ def _bb_vol() -> float:
     return VOL_CONFIRM
 
 
+def bb_pace_fill(ltp, entry: float, day_volume, avg50, now: datetime) -> tuple:
+    """R-192 (owner, 26 Dec 2026: build a live volume check at the moment of the breakout): the base breakout fills at the 15-minute check when the price is at or
+    above the buy-stop and within the 3 % chase limit, and today's volume so far is at least VOL_CONFIRM x the 50-day average scaled by the time-of-day curve
+    (surge_l12.day_fraction, the Swing Desk's U-curve; not read before surge_l12.MIN_FRAC of a day has traded). Returns (fill price, "volume_pace") or (None, reason)."""
+    import surge_l12 as L12
+    from .definitions import CHASE_MAX
+    if ltp is None or not fin(ltp) or ltp < entry:
+        return None, "below_buy_stop"
+    if ltp > entry * CHASE_MAX:
+        return None, "above_chase_limit"
+    if day_volume is None or not fin(day_volume) or avg50 is None or not fin(avg50) or float(avg50) <= 0:
+        return None, "volume_unavailable"
+    frac = L12.day_fraction(now.astimezone(IST))
+    if frac < L12.MIN_FRAC:
+        return None, "too_early_for_volume_read"
+    pace = float(day_volume) / (float(avg50) * frac)
+    if pace < _bb_vol():
+        return None, f"volume_pace_{pace:.2f}x_below_{_bb_vol():g}x"
+    return float(ltp), "volume_pace"
+
+
 def _advance_unified(row: dict, b, ks: list, out: dict) -> dict:
     """R-163: one open row through the new daily bars. ARMED: a gap open more than 3 % above the buy-stop expires the row (not an entry, audit X1); the smart-money
     setups fill only on a daily CLOSE at or above the buy-stop when the intraday monitor missed it (the daily form of the 15-minute confirmation); the others fill on
@@ -773,7 +794,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                 cand["surge_row"] = CR.surge_row(cand, b, t, info, sec)
             except Exception:                                                           # noqa: BLE001
                 log.exception("SURGE|SETUPV2|card row %s %s", cand.get("symbol"), cand.get("setup"))
-    keep = ("watch_setup", "level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
+    keep = ("watch_setup", "vol_avg50", "fill_rule", "level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
             "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row", "proj",
             "family", "decision", "conviction", "weak", "t2_rule", "open_air", "stop_basis", "base", "swing_horizon", "swing_tier", "swing_score", "swing_thesis", "late",
             "variant", "zone_support", "zone_name", "reversal", "confluence", "t1_projection")                     # R-165 keys (present only when their switch is on)
@@ -881,9 +902,11 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
     import surge_live as SL
     ensure(conn)
     with conn.cursor() as cur:
-        cur.execute("select s.symbol, s.setup, s.setup_date, s.entry, y.upstox_instrument_key from surge_setup_v2_state s left join symbols y on y.symbol = s.symbol "
+        cur.execute("select s.symbol, s.setup, s.setup_date, s.entry, y.upstox_instrument_key, s.detail->>'vol_avg50' from surge_setup_v2_state s left join symbols y on y.symbol = s.symbol "
                     "where s.state = 'ARMED' and s.setup = any(%s) and s.setup_date < %s", (live_setups, now.astimezone(IST).date()))
         rows = cur.fetchall()
+    avg50s = {(r[0], r[1], r[2]): r[5] for r in rows}
+    rows = [r[:5] for r in rows]
     out = {"at": now.isoformat(), "armed": len(rows), "quotes": 0, "fired": []}
     keyed = [(r[0], r[4]) for r in rows if r[4]]
     if not keyed:
@@ -933,10 +956,16 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
                                 (f"gapped {100 * (op / entry - 1):.1f} % above the buy-stop: not an entry (chase limit 3 %)", sym, setup, sd))
                     out["expired_gap"].append(sym)
                     continue
-                if setup == "SW_BASE_BREAKOUT" and _bb_volume_rule():                  # R-190: confirmed at the daily close with volume, never intraday
-                    cur.execute("update surge_setup_v2_state set ltf_pending = true, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'", (sym, setup, sd))
-                    out["ltf_pending"].append(sym)
-                    continue
+                if setup == "SW_BASE_BREAKOUT" and _bb_volume_rule():                  # R-192: the volume-pace check at the 15-minute poll (the daily close rule stays the fallback)
+                    q = by_tok.get(_k) or by_sym.get(sym.upper()) or {}
+                    av = avg50s.get((sym, setup, sd))
+                    pf, why = bb_pace_fill(p, float(entry), q.get("volume"), float(av) if av not in (None, "") else None, now)
+                    if pf is None:
+                        cur.execute("update surge_setup_v2_state set ltf_pending = true, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'", (sym, setup, sd))
+                        out["ltf_pending"].append(sym)
+                        out.setdefault("pace_wait", {})[sym] = why
+                        continue
+                    fill, kind = pf, why
                 if setup in LTF_SETUPS and kind != "gap_open":                           # R-163 (audit R4): a completed 15-minute bar must close at or above the buy-stop
                     c15 = None
                     if fetch_candles is not None and _k:

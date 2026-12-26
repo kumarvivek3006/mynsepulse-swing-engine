@@ -92,7 +92,11 @@ def candidate(b, t: int, P, hn: str, row: dict) -> dict:
     fix = U.fix_on(NAME)                                                                 # R-190: arm within 3 % (audit F1) and confirm on a daily close with volume
     near = NEAR_PIVOT_FIX if fix else NEAR_PIVOT
     if fix:
-        common["fill_rule"] = f"a daily close at or above the buy-stop on at least {VOL_CONFIRM:g}x the 50-day volume (fill at that close)"
+        common["fill_rule"] = (f"volume pace: price at or above the buy-stop (within 3 %) while today's volume so far is at least {VOL_CONFIRM:g}x the 50-day average "
+                               "scaled to the time of day (15-minute check, R-192); else a daily close at or above it on that volume")
+        va = float(np.mean(b.v[max(0, t - 49):t + 1]))
+        if np.isfinite(va) and va > 0:
+            common["vol_avg50"] = round(va, 1)
     if base["status"] == "intact":
         entry = round(piv * ENTRY_BUFFER, 4)
         if c >= near * piv:

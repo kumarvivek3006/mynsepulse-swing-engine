@@ -836,6 +836,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("min15_store not scheduled (live scheduler unaffected)")
 
+    try:                                              # 26 Dec 2026 (R-192): one-off 15-minute validation of the base breakout volume-pace fill; log only; off unless R192_PACE_REPLAY=on
+        import r192_pace_replay
+        r192_pace_replay.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("r192_pace_replay not scheduled (live scheduler unaffected)")
+
     try:                                              # 17 Dec 2026 (R-100): quarterly results XBRL -> EPS facts for the seasonal random-walk SUE; nothing in the live report reads it; XBRL_FETCH=off disables
         import results_xbrl
         results_xbrl.schedule(_scheduler, _guarded, IST)
