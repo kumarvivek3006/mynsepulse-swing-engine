@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 26 Dec 2026, about 12:45 IST)
+# Surge Desk: handover (as of 26 Dec 2026, about 14:30 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
