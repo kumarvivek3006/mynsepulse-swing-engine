@@ -836,6 +836,12 @@ def start() -> BackgroundScheduler | None:
     except Exception:                                 # noqa: BLE001
         log.exception("min15_store not scheduled (live scheduler unaffected)")
 
+    try:                                              # 26 Dec 2026 (R-196): one-off 1-hour / 4-hour timeframe study in a separate low-priority process; log only; off unless R196_TF_STUDY=on
+        import r196_timeframes
+        r196_timeframes.schedule(_scheduler, _guarded, IST)
+    except Exception:                                 # noqa: BLE001
+        log.exception("r196_timeframes not scheduled (live scheduler unaffected)")
+
     try:                                              # 26 Dec 2026 (R-192): one-off 15-minute validation of the base breakout volume-pace fill; log only; off unless R192_PACE_REPLAY=on
         import r192_pace_replay
         r192_pace_replay.schedule(_scheduler, _guarded, IST)
