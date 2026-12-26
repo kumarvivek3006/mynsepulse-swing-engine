@@ -9,6 +9,8 @@ from .definitions import SPEC, fin
 
 LABEL = {"BOS_RETEST": "BOS retest", "ORDER_BLOCK": "Order block", "LIQUIDITY_SWEEP": "Liquidity sweep", "FVG_FILL": "FVG fill", "PULLBACK": "Pullback in a strong trend",
          "BO_PULLBACK": "Breakout pullback", "WYCKOFF_ACC": "Wyckoff accumulation", "SW_BASE_BREAKOUT": "Swing base breakout", "BO_FVG": "Breakout + FVG pullback"}
+WATCH_NOTE = ("Watch only: this setup is off the trade desk (owner, 26 Dec 2026) - it lost money in every replay (R-182 / R-187 / R-190); shown for reference, "
+              "never traded")
 STOP_BASIS = {"BOS_RETEST": "retest bar low - 0.5 ATR", "ORDER_BLOCK": "order block low - 0.5 ATR", "LIQUIDITY_SWEEP": "sweep low - 0.5 ATR", "FVG_FILL": "gap bottom (bar 1 high) - 0.5 ATR",
               "PULLBACK": "pullback bar low - 0.5 ATR", "BO_PULLBACK": "breakout pivot - 0.5 ATR", "WYCKOFF_ACC": "spring low - 1.0 ATR",
               "SW_BASE_BREAKOUT": "base contraction low - 1.25 ATR", "BO_FVG": "the lower of the gap bottom and the pivot - 0.5 ATR"}
@@ -166,6 +168,9 @@ def unified(row: dict, c: dict, b, t: int, info: dict) -> dict:
             desk_note = f"0R: stop too far, risk {pj.get('risk_pct'):.1f} % over the limit (structure too far)" if fin(pj.get("risk_pct")) else "0R: stop too far (structure too far)"
         else:
             desk_note = "0R: levels could not be set"
+    if c.get("watch_setup") and desk != "skipped":                                     # R-191: the setup runs in watch_only mode (owner, 26 Dec 2026)
+        desk = "watch_only"
+        desk_note = WATCH_NOTE
     sinfo = STRUCTURE.get(c["setup"], "")
     if str(c.get("variant") or "").startswith("zone"):
         sinfo = ("Pullback in a strong trend, support-zone version: after an advance, price pulls back into a support zone (20 EMA, 50-day average, 38.2-61.8 % "

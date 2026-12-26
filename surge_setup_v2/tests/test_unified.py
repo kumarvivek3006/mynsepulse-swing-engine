@@ -645,6 +645,38 @@ if conn is not None:
           RI.setup_mode("FVG_FILL", {"SURGE_SETUP_V2_ENGINE": "live_ui", "SURGE_SETUP_V2_FVG_FILL": "retired"}) == "retired"
           and "FVG_FILL" in RI.enabled({"SURGE_SETUP_V2_ENGINE": "live_ui", "SURGE_SETUP_V2_FVG_FILL": "retired"}) and '"live_ui", "retired"' in inspect.getsource(RI.poll_job)
           and '"live_ui", "retired"' in inspect.getsource(RI.read_payload), "")
+    print("9g3. R-191 a watch_only setup is detected and shown 0R, never stored ARMED (database)")
+    _envs = {k: os.environ.get(k) for k in ("SURGE_UNIVERSE", "SURGE_UNIVERSE_FLOOR_CR", "SURGE_HEALTH")}
+    os.environ.update({"SURGE_UNIVERSE": "unified", "SURGE_UNIVERSE_FLOOR_CR": "0", "SURGE_HEALTH": "off"})
+    _cw = Ctx({"TW": C.CASES["BO_PULLBACK"][0]()})
+    _dw = _cw.bb["TW"].date[-1].astype(object)
+    with conn.cursor() as cur: cur.execute("set search_path to svu"); cur.execute("delete from surge_setup_v2_signals"); cur.execute("delete from surge_setup_v2_state where symbol = 'TW'")
+    _w1 = WF.daily_scan(conn, _cw, {"BO_PULLBACK": "live_ui"}, today=_dw)
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from surge_setup_v2_state where symbol = 'TW' and setup = 'BO_PULLBACK'"); _sa = cur.fetchone()[0]
+        cur.execute("delete from surge_setup_v2_signals"); cur.execute("delete from surge_setup_v2_state where symbol = 'TW'")
+    _w2 = WF.daily_scan(conn, _cw, {"BO_PULLBACK": "watch_only"}, today=_dw)
+    with conn.cursor() as cur:
+        cur.execute("select count(*) from surge_setup_v2_state where symbol = 'TW' and setup = 'BO_PULLBACK'"); _sw = cur.fetchone()[0]
+        cur.execute("select stage, detail->'surge_row'->>'desk_state', detail->'surge_row'->>'size_multiple', waiting, detail->>'watch_setup' from surge_setup_v2_signals where symbol = 'TW' and setup = 'BO_PULLBACK'")
+        _rw = cur.fetchone()
+    check("r191", "watch_only in a full scan: the row is stored with the watch flag, no ARMED state row (the synthetic stock is refused as illiquid, so it stays skipped)",
+          _sw == 0 and _rw is not None and _rw[4] == "true" and _rw[0] in ("FORMING", "REJECTED"), str((_sw, _rw)))
+    _cv = WF.watch_convert({"setup": "BO_PULLBACK", "stage": "ARMED", "entry": 102.26, "stop": 99.92}, "watch_only")
+    check("r191", "watch_convert: an ARMED candidate becomes FORMING with its would-be levels in the waiting text, flagged watch_setup",
+          _cv["stage"] == "FORMING" and _cv["watch_setup"] and "buy-stop 102.26, stop 99.92; not traded" in _cv["waiting"] and _cv["entry_probable"] == 102.26, str(_cv))
+    _cl = WF.watch_convert({"setup": "BO_PULLBACK", "stage": "ARMED", "entry": 102.26, "stop": 99.92}, "live_ui")
+    _wc = CR.surge_row({**O.scan_symbol(S.bars(C.CASES["FVG_FILL"][0]()), S.bars(C.CASES["FVG_FILL"][0]()).n - 1, dict(INFO), ["FVG_FILL"])[0], "stage": "FORMING", "symbol": "X", "watch_setup": True},
+                       S.bars(C.CASES["FVG_FILL"][0]()), S.bars(C.CASES["FVG_FILL"][0]()).n - 1, dict(INFO), "X")
+    check("r191", "card: a watch-setup row is watch_only, size 0, with the off-the-trade-desk note in its levels", _wc["desk_state"] == "watch_only" and _wc["size_multiple"] == 0
+          and "off the trade desk" in _wc["layer_breakdown"]["Levels"]["note"], str((_wc["desk_state"], _wc["layer_breakdown"]["Levels"]["note"][-120:])))
+    check("r191", "watch_convert: any other mode leaves the candidate untouched", _cl["stage"] == "ARMED" and "watch_setup" not in _cl, str(_cl))
+    for k, v in _envs.items():
+        if v is None: os.environ.pop(k, None)
+        else: os.environ[k] = v
+    with conn.cursor() as cur: cur.execute("set search_path to svu")
+    check("r191", "the per-setup switch accepts watch_only; poll and page include it", RI.setup_mode("BO_PULLBACK", {"SURGE_SETUP_V2_ENGINE": "live_ui", "SURGE_SETUP_V2_BO_PULLBACK": "watch_only"}) == "watch_only"
+          and '"watch_only"' in inspect.getsource(RI.poll_job) and '"watch_only"' in inspect.getsource(RI.read_payload), "")
     print("9h. R-179 filings and the standalone fallback (database)")
     with conn.cursor() as cur:
         cur.execute("set search_path to svu")

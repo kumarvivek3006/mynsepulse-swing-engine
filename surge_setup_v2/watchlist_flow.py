@@ -478,6 +478,18 @@ def event_blocks(conn, symbols: list[str], d: date) -> dict:
 
 
 # ------------------------------------------------------------------ daily scan
+def watch_convert(cand: dict, mode: str) -> dict:
+    """R-191 (owner, 26 Dec 2026: "Take the breakout pull back off and show them watch only"): a setup in watch_only mode is detected and shown as a 0R
+    watch-only card, never stored ARMED, so it can never fire. An ARMED candidate becomes FORMING with its would-be levels in the waiting text."""
+    if mode == "watch_only":
+        cand["watch_setup"] = True
+        if cand.get("stage") == "ARMED":
+            e_, s_ = cand.get("entry"), cand.get("stop")
+            cand.update({"stage": "FORMING", "entry_probable": e_,
+                         "waiting": "watch only (off the trade desk): the setup armed today" + (f", buy-stop {e_:.2f}, stop {s_:.2f}" if fin(e_) and fin(s_) else "") + "; not traded"})
+    return cand
+
+
 def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     """setups_mode: setup -> 'shadow' | 'live_ui' | 'retired' (enabled setups only). R-184: a retired setup finds no new candidates; its open rows are still advanced."""
     ensure(conn)
@@ -661,6 +673,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
 
     def handle(s, cand, b, t, info, sec, mode):
         cand["symbol"] = s
+        watch_convert(cand, mode)
         st_ = cand["stage"]
         key = (s, cand["setup"])
         if st_ == "ARMED" and stale:
@@ -760,7 +773,7 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                 cand["surge_row"] = CR.surge_row(cand, b, t, info, sec)
             except Exception:                                                           # noqa: BLE001
                 log.exception("SURGE|SETUPV2|card row %s %s", cand.get("symbol"), cand.get("setup"))
-    keep = ("level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
+    keep = ("watch_setup", "level", "zone", "break_bar", "sweep_bar", "fvg_bar", "fill_bar", "ob_bar", "pivot", "breakout_bar", "swing_high", "sc", "ar", "spring", "st", "t1_name", "t1_rule", "candle", "fib",
             "checks", "gates", "promoters", "reasons", "horizon", "valid", "risk_pct", "leg", "surge_row", "proj",
             "family", "decision", "conviction", "weak", "t2_rule", "open_air", "stop_basis", "base", "swing_horizon", "swing_tier", "swing_score", "swing_thesis", "late",
             "variant", "zone_support", "zone_name", "reversal", "confluence", "t1_projection")                     # R-165 keys (present only when their switch is on)
