@@ -43,6 +43,9 @@ def trade(b, c, P, t, take_all=False):
     if "reject" in lv: return {"rejected": lv["reject"]}
     if not chase_ok(c["entry"], c["close"]): return {"rejected": "chase"}
     e, st = float(c["entry"]), float(c["stop"])
+    if os.environ.get("R198_WIDE") == "1":                                               # R-199 check: the stop at least 2 ATR under the entry (the wider of the two)
+        st = min(st, e - 2.0 * float(b.atr14[t]))
+        if (e - st) / e > 0.12: return {"rejected": "risk_over_limit_structure_too_far"}
     for k in range(t + 1, min(t + 1 + VALID, b.n)):
         if b.o[k] > e * 1.03: return {"rejected": "gap_over_3pct"}
         if b.h[k] < e: continue
@@ -82,5 +85,5 @@ for i, s in enumerate(syms):
             if res.get("rejected") not in GATE_REJECTS: last[vn] = t
             _rec(out, vn, s, b, t, c, ck, res)
     if i % 25 == 0: print(part, i, len(syms), len(out), round(time.time() - t0), flush=True)
-pickle.dump(out, open(f"/home/claude/r198/p_{part}.pkl", "wb")); print("done", part, len(out), round(time.time() - t0), flush=True)
+pickle.dump(out, open(f"/home/claude/r198/{os.environ.get('R198_OUT', 'p')}_{part}.pkl", "wb")); print("done", part, len(out), round(time.time() - t0), flush=True)
 

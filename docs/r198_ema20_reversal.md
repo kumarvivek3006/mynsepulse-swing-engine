@@ -1,5 +1,7 @@
 # R-198: reversal candles at the 20 EMA in an uptrend; ICICI Bank (28 Dec 2026)
 
+> **Superseded by R-199 (`docs/r199_pullback_research.md`, same day):** the "20-EMA textbook" filter below did not hold on five independent sets of pullback signals, so it is most likely chance. The proposal at the end is withdrawn.
+
 **Owner, 28 Dec 13:57 IST (ICICI Bank chart):** "Trend up, price has taken a downturn, took a support close to 20 EMA and now formed a reversal candle pattern. Review the effectiveness of such reversals with similar pattern if good to take entries when formed and report the outcome."
 
 ## Test
