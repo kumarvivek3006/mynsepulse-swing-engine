@@ -128,6 +128,18 @@ def poll_job() -> dict:
         _poll_lock.release()
 
 
+def poll_every(env=None) -> int:
+    """28 Dec 2026 (owner: an armed card showed the price past the buy-stop while the row waited for the next 15-minute check): SURGE_POLL_MINUTES = 5, 10 or 15
+    (unset / anything else = 15, as before). Only how often the armed rows are checked; the fill rules are unchanged."""
+    v = ((os.environ if env is None else env).get("SURGE_POLL_MINUTES") or "").strip()
+    return int(v) if v in ("5", "10", "15") else 15
+
+
+def poll_minutes_cron(env=None) -> str:
+    n = poll_every(env)
+    return ",".join(str(m) for m in range(0, 60, n))
+
+
 def schedule(scheduler, guarded, ist) -> None:
     if not enabled():
         log.info("surge_setup_v2 not scheduled (SURGE_SETUP_V2_ENGINE=off, no setup override)")
@@ -143,10 +155,10 @@ def schedule(scheduler, guarded, ist) -> None:
     scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour=18, minute=45, timezone=ist), args=["surge_setup_v2_fund", fund_job], id="surge_setup_v2_fund_daily",
                       replace_existing=True, misfire_grace_time=1800)
     if any(m == "live_ui" for m in modes().values()):
-        scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour="9-15", minute="0,15,30,45", timezone=ist), args=["surge_setup_v2_poll", poll_job],
+        scheduler.add_job(guarded, CronTrigger(day_of_week="mon-fri", hour="9-15", minute=poll_minutes_cron(), timezone=ist), args=["surge_setup_v2_poll", poll_job],
                           id="surge_setup_v2_poll", replace_existing=True, misfire_grace_time=300)
     log.info("Scheduled surge_setup_v2 (modes %s, ui %s): Upstox fundamentals once 3 minutes after start + Mon-Fri 18:45 IST; scan once 10 minutes after start + Mon-Fri 19:50 IST; poll %s", modes(), ui_on(),
-             "every 15 minutes 09:15-15:30 IST" if any(m == "live_ui" for m in modes().values()) else "off (no live_ui setup)")
+             f"every {poll_every()} minutes 09:15-15:30 IST" if any(m == "live_ui" for m in modes().values()) else "off (no live_ui setup)")
 
 
 # ------------------------------------------------------------------ route payload (setup_v2_* namespace)

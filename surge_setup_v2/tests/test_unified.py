@@ -677,6 +677,9 @@ if conn is not None:
     with conn.cursor() as cur: cur.execute("set search_path to svu")
     check("r191", "the per-setup switch accepts watch_only; poll and page include it", RI.setup_mode("BO_PULLBACK", {"SURGE_SETUP_V2_ENGINE": "live_ui", "SURGE_SETUP_V2_BO_PULLBACK": "watch_only"}) == "watch_only"
           and '"watch_only"' in inspect.getsource(RI.poll_job) and '"watch_only"' in inspect.getsource(RI.read_payload), "")
+    check("poll", "SURGE_POLL_MINUTES: unset / invalid = every 15 minutes exactly as before; 5 and 10 accepted",
+          RI.poll_minutes_cron({}) == "0,15,30,45" and RI.poll_minutes_cron({"SURGE_POLL_MINUTES": "7"}) == "0,15,30,45"
+          and RI.poll_minutes_cron({"SURGE_POLL_MINUTES": "5"}) == ",".join(str(m) for m in range(0, 60, 5)) and RI.poll_every({"SURGE_POLL_MINUTES": "10"}) == 10, "")
     print("9h. R-179 filings and the standalone fallback (database)")
     with conn.cursor() as cur:
         cur.execute("set search_path to svu")
