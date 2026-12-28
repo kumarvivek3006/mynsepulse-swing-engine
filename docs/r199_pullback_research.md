@@ -1,5 +1,14 @@
 # R-199: pullback setups of the best-known traders, researched and replayed on NSE (28 Dec 2026)
 
+> **Correction (28 Dec 2026 ~17:45 IST, R-199b, `research_21dec/r199b_rsi2_standalone.py`):** the RSI(2) < 5 figures in Section 2C came from a subset of the RSI(2) < 10 trade sequence, not from the rule run on its own.
+>
+> Run on its own (one open trade per stock, the same universe and 0.5 % cost), 5,907 trades:
+> - **Bought at the signal day's close:** +0.11 % a trade [−0.01, +0.23], 61 % win, 2024–26 +0.08 % [−0.06, +0.22].
+> - **Bought at the next open** (what a user of the evening scan can do): +0.02 % [−0.10, +0.14], 2024–26 −0.00 %.
+> - **By year (close entry):** 2020 −0.89, 2021 +0.50, 2022 −0.05, 2023 +0.33, 2024 +0.35, 2025 −0.29, 2026 −0.01.
+>
+> So RSI(2) < 5 is **not** proven on NSE either. Conclusion 4 and the recommendation to forward-test it are withdrawn: no pullback rule tested here has a proven edge.
+
 **Owner, 28 Dec 15:00 IST:** "before we proceed with any changes, do a complete research on the pullback structure based on the available theories and practices being adopted by the top pro traders in the world and share what is the best set up to be considered which is proven one as well."
 
 ## 1. The published pullback methods
