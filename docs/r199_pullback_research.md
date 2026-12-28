@@ -67,7 +67,9 @@
 | Rule | n | Net per trade | Win % | Outside 2023 | 2024–26 | Held |
 |---|---|---|---|---|---|---|
 | RSI(2) < 10 | 10,824 | −0.03 % | 60 | −0.10 % | −0.11 % | 4 days |
-| **RSI(2) < 5** | 2,542 | **+0.23 %** [+0.03, +0.42] | 62 | +0.22 % | **+0.21 %** (1,369) | 4 days |
+| RSI(2) < 5, subset of the < 10 sequence (superseded) | 2,542 | +0.23 % [+0.03, +0.42] | 62 | +0.22 % | +0.21 % (1,369) | 4 days |
+| **RSI(2) < 5 run on its own, buy at the close (R-199b)** | 5,907 | **+0.11 %** [−0.01, +0.23] | 61 | +0.08 % | **+0.08 %** (3,278) | 4 days |
+| **RSI(2) < 5 run on its own, buy at the next open (R-199b)** | 5,907 | **+0.02 %** [−0.10, +0.14] | 58 | −0.00 % | **−0.00 %** | 4 days |
 
 - **RSI(2) < 5 by year:** 2020 −0.54 %, 2021 +0.66 %, 2022 +0.10 %, 2023 +0.32 %, 2024 +0.37 %, 2025 −0.02 %, 2026 +0.17 %.
 - **Cost-sensitive:** gross +0.73 % a trade, of which 0.5 % is cost.
@@ -81,8 +83,8 @@
 1. **No published pullback pattern is proven to add an edge over being in an uptrend with a sensible stop.** That holds on liquid NSE stocks 2019–2026, and it matches the independent evidence on candlesticks and Fibonacci levels. The returns come from the trend and the trailing exit; that trend return was flat to slightly negative in 2024–26 (Section 17 of the Surge handover: regime).
 2. **Stop width matters more than the pattern.** Textbook stops under the signal bar lose on daily NSE data; about 2 ATR (or a structural stop of similar width, as ours already is) does not.
 3. **Our live zone pullback is already as good as any published version.** Replacing it with Holy Grail, Elder, O'Neil, Kullamägi or Brooks rules would not improve it.
-4. **The one rule with a consistent record here, including 2024–26, is Connors' RSI(2) < 5** above the 200-day, exiting on a close above the 5-day. It is published since 2008, so its rules were not fitted to our data, though the < 5 threshold was chosen after < 10 failed. It is a different trade (3–5 day mean reversion, no stop), the edge is small and depends on costs, and 2020 lost.
-5. **Recommendation:** no change to the live pullback. Forward-test RSI(2) < 5 as a separate short-term setup in watch-only mode, and decide on its own live record after 30+ signals. Do not build the R-198 variant.
+4. ~~The one rule with a consistent record here, including 2024–26, is Connors' RSI(2) < 5~~ (withdrawn by R-199b: run on its own it is not proven) above the 200-day, exiting on a close above the 5-day. It is published since 2008, so its rules were not fitted to our data, though the < 5 threshold was chosen after < 10 failed. It is a different trade (3–5 day mean reversion, no stop), the edge is small and depends on costs, and 2020 lost.
+5. **Recommendation (revised by R-199b):** no change to the live pullback; no new pullback setup. Neither RSI(2) < 5 nor the R-198 variant has a proven edge.
 
 **Limits:**
 - Survivor-only data, which flatters 2019–21.
