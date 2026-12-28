@@ -71,8 +71,8 @@
 | **RSI(2) < 5 run on its own, buy at the close (R-199b)** | 5,907 | **+0.11 %** [−0.01, +0.23] | 61 | +0.08 % | **+0.08 %** (3,278) | 4 days |
 | **RSI(2) < 5 run on its own, buy at the next open (R-199b)** | 5,907 | **+0.02 %** [−0.10, +0.14] | 58 | −0.00 % | **−0.00 %** | 4 days |
 
-- **RSI(2) < 5 by year:** 2020 −0.54 %, 2021 +0.66 %, 2022 +0.10 %, 2023 +0.32 %, 2024 +0.37 %, 2025 −0.02 %, 2026 +0.17 %.
-- **Cost-sensitive:** gross +0.73 % a trade, of which 0.5 % is cost.
+- **RSI(2) < 5 by year (superseded subset):** 2020 −0.54 %, 2021 +0.66 %, 2022 +0.10 %, 2023 +0.32 %, 2024 +0.37 %, 2025 −0.02 %, 2026 +0.17 %. Run on its own, close entry (R-199b): 2020 −0.89, 2021 +0.50, 2022 −0.05, 2023 +0.33, 2024 +0.35, 2025 −0.29, 2026 −0.01.
+- **Cost-sensitive:** the subset's gross was +0.73 % a trade, of which 0.5 % is cost.
 
 **D. Cross-checks:**
 - **The R-198 "20-EMA textbook" filter does not carry over** (pullback ≥ 2 ATR, RSI(14) reset 40–55). On the five independent signal sets: met +0.166R vs not met +0.139R, and 2024–26 −0.085 vs −0.099. On baseline days, 2024–26 is worse when the filter is met (−0.086 vs +0.024). The R-198 result was most likely chance; that proposal is withdrawn.
