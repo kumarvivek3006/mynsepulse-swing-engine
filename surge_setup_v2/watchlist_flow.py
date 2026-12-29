@@ -897,6 +897,38 @@ def day_high_on(env=None) -> bool:
     return ((os.environ if env is None else env).get("SURGE_POLL_DAY_HIGH", "off") or "off").strip().lower() == "on"
 
 
+AVG50_SQL = ("select avg(v)::float8, count(*) from (select volume::float8 v from ohlcv_daily where symbol = %s and trade_date <= %s "
+             "and volume is not null order by trade_date desc limit 50) x")
+
+
+def backfill_avg50(conn, rows: list, avg50s: dict) -> list[str]:
+    """R-200 (owner, 29 Dec 2026: DIVISLAB stayed ARMED all morning above its buy-stop with pace_wait volume_unavailable): a base breakout armed before R-192
+    has no vol_avg50 on its row, so bb_pace_fill could never fill it. Work it out the way swing_family does at arming (mean daily volume of the 50 sessions up to
+    and including the setup day, from ohlcv_daily), store it on the row and use it. Fewer than 50 sessions, or a failed read, leaves it missing (never guessed)."""
+    done = []
+    for r in rows:
+        sym, setup, sd, av = r[0], r[1], r[2], r[5]
+        if setup != "SW_BASE_BREAKOUT" or av not in (None, ""):
+            continue
+        try:
+            with conn.cursor() as cur:
+                cur.execute(AVG50_SQL, (sym, sd))
+                va, n = cur.fetchone() or (None, 0)
+                if va is None or n < 50 or not fin(va) or va <= 0:
+                    continue
+                va = round(float(va), 1)
+                cur.execute("update surge_setup_v2_state set detail = coalesce(detail, '{}'::jsonb) || jsonb_build_object('vol_avg50', %s::float8, 'vol_avg50_backfill', %s::text) "
+                            "where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'", (va, "poll: 50 sessions to the setup day (R-200)", sym, setup, sd))
+            conn.commit()
+            avg50s[(sym, setup, sd)] = va
+            done.append(sym)
+            log.info("SURGE|SETUPV2|AVG50_BACKFILL %s %s %s vol_avg50 %s", sym, setup, sd, va)
+        except Exception:                                                              # noqa: BLE001
+            conn.rollback()
+            log.exception("SURGE|SETUPV2|AVG50_BACKFILL %s", sym)
+    return done
+
+
 def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candles=None) -> dict:
     """ARMED rows of live_ui setups: LTP at or above entry -> FIRED (fill at the open when the day opened at or above entry, else at entry). Display only."""
     import surge_live as SL
@@ -906,6 +938,8 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
                     "where s.state = 'ARMED' and s.setup = any(%s) and s.setup_date < %s", (live_setups, now.astimezone(IST).date()))
         rows = cur.fetchall()
     avg50s = {(r[0], r[1], r[2]): r[5] for r in rows}
+    if _bb_volume_rule():
+        backfill_avg50(conn, rows, avg50s)
     rows = [r[:5] for r in rows]
     out = {"at": now.isoformat(), "armed": len(rows), "quotes": 0, "fired": []}
     keyed = [(r[0], r[4]) for r in rows if r[4]]

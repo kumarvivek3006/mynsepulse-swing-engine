@@ -622,6 +622,46 @@ if conn is not None:
           st1[1][1] == "FIRED" and abs(st1[1][2] - 100.4) < 1e-6 and st1[1][3] == "ltf_15m_close", str(st1))
     if _old_dh is None: os.environ.pop("SURGE_POLL_DAY_HIGH", None)
     else: os.environ["SURGE_POLL_DAY_HIGH"] = _old_dh
+    # R-200: a base breakout armed before R-192 (no vol_avg50 on the row) gets the 50-day average from ohlcv_daily at the poll, instead of waiting forever
+    import surge_l12 as _L12
+    _old_fix = os.environ.get("SURGE_SETUP_FIX")
+    os.environ["SURGE_SETUP_FIX"] = "SW_BASE_BREAKOUT"
+    nowv = datetime(2026, 12, 29, 11, 15, tzinfo=WF.IST)
+    frv = _L12.day_fraction(nowv)
+    with conn.cursor() as cur:
+        cur.execute("delete from surge_setup_v2_state")
+        cur.execute("create table if not exists ohlcv_daily (symbol text, trade_date date, close numeric, adj_close numeric)")
+        cur.execute("alter table ohlcv_daily add column if not exists volume numeric")
+        cur.execute("delete from ohlcv_daily where symbol in ('TV', 'TW', 'TX')")
+        cur.execute("delete from symbols where symbol in ('TV', 'TW', 'TX')")
+        cur.execute("insert into symbols values ('TV', 'NSE_EQ|TV'), ('TW', 'NSE_EQ|TW'), ('TX', 'NSE_EQ|TX')")
+        sd0 = date(2026, 12, 23)
+        for i in range(50):
+            cur.execute("insert into ohlcv_daily (symbol, trade_date, close, adj_close, volume) values ('TV', %s, 100, 100, 100000), ('TW', %s, 100, 100, 100000)", (sd0 - timedelta(days=i), sd0 - timedelta(days=i)))
+        cur.execute("insert into ohlcv_daily (symbol, trade_date, close, adj_close, volume) values ('TV', '2026-12-24', 100, 100, 9e9)")   # after the setup day: not in the average
+        for i in range(10):
+            cur.execute("insert into ohlcv_daily (symbol, trade_date, close, adj_close, volume) values ('TX', %s, 100, 100, 100000)", (sd0 - timedelta(days=i),))
+        cur.execute("insert into surge_setup_v2_state (symbol, setup, setup_date, state, as_of, mode, entry, stop0, t1, inval, horizon, valid, detail) values "
+                    "('TV','SW_BASE_BREAKOUT','2026-12-23','ARMED','2026-12-28','live_ui',100,95,110,95,40,5,'{}'::jsonb), "
+                    "('TW','SW_BASE_BREAKOUT','2026-12-23','ARMED','2026-12-28','live_ui',100,95,110,95,40,5,'{}'::jsonb), "
+                    "('TX','SW_BASE_BREAKOUT','2026-12-23','ARMED','2026-12-28','live_ui',100,95,110,95,40,5,'{}'::jsonb)")
+    conn.commit()
+    qv = lambda keys: {f"NSE_EQ:{s}": {"instrument_token": f"NSE_EQ|{s}", "last_price": 100.6, "ohlc": {"open": 99.0, "high": 100.8}, "symbol": s,
+                                       "volume": (1.6 if s != "TW" else 1.0) * 1e5 * frv} for s in ("TV", "TW", "TX")}
+    pv = WF.poll(conn, qv, nowv, ["SW_BASE_BREAKOUT"])
+    with conn.cursor() as cur:
+        cur.execute("select symbol, state, fill_price, fill_kind, ltf_pending, (detail->>'vol_avg50')::float8 from surge_setup_v2_state order by symbol"); sv = cur.fetchall()
+    check("poll", "R-200: no vol_avg50 on the row -> worked out from the 50 sessions to the setup day (100000; a later bar is ignored), stored, and the pace check fills at the LTP",
+          sv[0][1] == "FIRED" and abs(sv[0][2] - 100.6) < 1e-6 and sv[0][3] == "volume_pace" and abs(sv[0][5] - 100000) < 1e-6, str(sv))
+    check("poll", "R-200: the backfilled average still applies the 1.4x pace rule (1.0x -> waits, ltf_pending, average stored)",
+          sv[1][1] == "ARMED" and sv[1][4] is True and abs(sv[1][5] - 100000) < 1e-6 and "volume_pace_1.00x" in (pv.get("pace_wait") or {}).get("TW", ""), str((sv, pv.get("pace_wait"))))
+    check("poll", "R-200: fewer than 50 sessions of history -> nothing guessed, still volume_unavailable",
+          sv[2][1] == "ARMED" and sv[2][5] is None and (pv.get("pace_wait") or {}).get("TX") == "volume_unavailable", str((sv, pv.get("pace_wait"))))
+    with conn.cursor() as cur:
+        cur.execute("delete from surge_setup_v2_state"); cur.execute("delete from ohlcv_daily where symbol in ('TV', 'TW', 'TX')"); cur.execute("delete from symbols where symbol in ('TV', 'TW', 'TX')")
+    conn.commit()
+    if _old_fix is None: os.environ.pop("SURGE_SETUP_FIX", None)
+    else: os.environ["SURGE_SETUP_FIX"] = _old_fix
     print("9g2. R-184 a retired setup finds nothing new; BO_FVG runs in the same scan (database)")
     _envs = {k: os.environ.get(k) for k in ("SURGE_UNIVERSE", "SURGE_UNIVERSE_FLOOR_CR", "SURGE_HEALTH")}
     os.environ.update({"SURGE_UNIVERSE": "unified", "SURGE_UNIVERSE_FLOOR_CR": "0", "SURGE_HEALTH": "off"})
