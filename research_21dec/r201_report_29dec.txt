@@ -1,0 +1,100 @@
+trades 1932, symbols 330, 2020-01-08 to 2026-12-23
+                    n   mean  open_air
+setup                                 
+BOS_RETEST        548  0.327     0.828
+BO_FVG             10  0.870     0.900
+LIQUIDITY_SWEEP   409  0.141     0.007
+ORDER_BLOCK        92  0.466     0.793
+PULLBACK          641  0.178     0.836
+SW_BASE_BREAKOUT  215  0.305     0.991
+WYCKOFF_ACC        17  0.705     0.941
+all: mean net R +0.249; open air share 67.5%
+
+blank target today (open air, no base projection): 715 of 1932 (37.0%)
+setup
+BOS_RETEST          0.498
+BO_FVG              0.800
+LIQUIDITY_SWEEP     0.002
+ORDER_BLOCK         0.652
+PULLBACK            0.565
+SW_BASE_BREAKOUT    0.005
+WYCKOFF_ACC         0.588
+
+Target source: available % | median distance R | reached before the ladder exit % | median sessions to reach
+   source avail med_R reached med_sess    n
+supply_t1   32%  1.22     50%        7  626
+  base_mm   56%  1.33     40%        6 1085
+ leg_high   27%  1.44     47%        8  528
+ ext_1272   74%  0.73     57%        3 1437
+ ext_1618   92%  1.21     48%        5 1787
+ ext_2618   99%  3.02     25%       17 1914
+     abcd   56%  1.26     49%        6 1090
+    wk_R1   22%  0.58     67%        3  418
+    wk_R2   36%  0.50     68%        2  704
+    wk_R3   62%  0.61     63%        4 1189
+    mo_R1   26%  1.42     47%        8  508
+    mo_R2   48%  1.05     53%        3  930
+    mo_R3   77%  1.09     45%        5 1496
+
+Reach by distance (all candidate targets pooled):
+                      size   mean
+bucket                           
+(0.0, 0.5]            3175  0.789
+(0.5, 1.0]            2908  0.595
+(1.0, 1.5]            2145  0.490
+(1.5, 2.0]            1443  0.399
+(2.0, 3.0]            1693  0.290
+(3.0, 5.0]            1533  0.140
+(5.0, 10.0]            739  0.053
+(10.0, 1000000000.0]    76  0.000
+
+Proposed ladder (supply first, else projections >= 0.5R apart):
+  T1: available 99.6% (open air 99.5%), median 0.33R, reached 70.2%
+     sources: {'supply_t1': 626, 'ext_1272': 262, 'wk_R3': 223, 'wk_R2': 172, 'mo_R3': 157, 'mo_R2': 156}
+  T2: available 92.9% (open air 92.1%), median 1.23R, reached 45.1%
+     sources: {'ext_2618': 401, 'ext_1618': 299, 'ext_1272': 255, 'mo_R3': 216, 'wk_R3': 143, 'base_mm': 142}
+  T3: available 66.6% (open air 57.1%), median 2.55R, reached 25.2%
+     sources: {'ext_2618': 485, 'ext_1618': 287, 'mo_R3': 144, 'base_mm': 92, 'abcd': 84, 'ext_1272': 72}
+  rows with at least T1 under the proposal: 99.6%; among today's blank rows: 99.0%
+
+Exit variants (paired on the same fills; 95 % CI month-clustered):
+  p33   all       n=1932 base +0.249 variant +0.216 diff -0.033 [-0.056, -0.010]
+  p33   open air  n=1304 base +0.283 variant +0.256 diff -0.027 [-0.051, -0.006]
+  p33   ex-2023   n=1662 base +0.124 variant +0.106 diff -0.018 [-0.040, +0.002]
+  p33   2024-26   n=1026 base -0.027 variant -0.033 diff -0.006 [-0.026, +0.012]
+  be1   all       n=1932 base +0.249 variant +0.189 diff -0.059 [-0.110, -0.013]
+  be1   open air  n=1304 base +0.283 variant +0.222 diff -0.061 [-0.118, -0.009]
+  be1   ex-2023   n=1662 base +0.124 variant +0.087 diff -0.037 [-0.090, +0.012]
+  be1   2024-26   n=1026 base -0.027 variant -0.027 diff -0.001 [-0.064, +0.060]
+  be15  all       n=1932 base +0.249 variant +0.221 diff -0.028 [-0.059, -0.000]
+  be15  open air  n=1304 base +0.283 variant +0.249 diff -0.034 [-0.069, -0.002]
+  be15  ex-2023   n=1662 base +0.124 variant +0.110 diff -0.014 [-0.041, +0.011]
+  be15  2024-26   n=1026 base -0.027 variant -0.037 diff -0.011 [-0.054, +0.025]
+  be1: trades whose result changed 21.2%
+  be15: trades whose result changed 7.3%
+
+by setup, base vs be1 / be15 / p33:
+                  net_r    be1   be15    p33
+setup                                       
+BOS_RETEST        0.327  0.296  0.321  0.281
+BO_FVG            0.870  0.934  0.870  0.842
+LIQUIDITY_SWEEP   0.141  0.088  0.124  0.118
+ORDER_BLOCK       0.466  0.314  0.336  0.443
+PULLBACK          0.178  0.098  0.144  0.138
+SW_BASE_BREAKOUT  0.305  0.245  0.265  0.305
+WYCKOFF_ACC       0.705  0.797  0.650  0.705
+
+reached >= +1R then exited at the initial stop: 204 (10.6%); >= +1.5R: 70
+exit reasons: {'stop': 957, 'trail': 626, 'time_stop': 191, 'stop_gap': 70, 'trail_gap': 55, 'open_at_end': 30, 'fill_day': 3}
+median R as % of price: 6.96
+
+Ladder with a 1R floor and 1R spacing (from the same candidates):
+  T1: available 89.3% (today's blank rows 85.9%), median 1.29R, reached 45.6%; sources {'supply_t1': 626, 'ext_2618': 472, 'ext_1618': 214, 'mo_R3': 135, 'abcd': 85}
+  T2: available 57.7% (today's blank rows 49.8%), median 2.94R, reached 22.5%; sources {'ext_2618': 466, 'ext_1618': 229, 'mo_R3': 98, 'ext_1272': 89, 'mo_R2': 67}
+  T3: available 31.3% (today's blank rows 12.0%), median 4.36R, reached 11.4%; sources {'ext_2618': 263, 'base_mm': 104, 'mo_R3': 86, 'ext_1618': 67, 'mo_R2': 30}
+     2024-26 T1 reached 42.7% (n 909)
+     2024-26 T2 reached 18.0% (n 616)
+     2024-26 T3 reached 8.5% (n 341)
+     open air T1 reached 42.8% (n 1097)
+     open air T2 reached 18.6% (n 542)
+     open air T3 reached 5.0% (n 120)
