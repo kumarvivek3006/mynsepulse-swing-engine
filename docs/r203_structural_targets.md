@@ -2,7 +2,7 @@
 
 **Owner, 29 Dec 10:41 IST:** many signals show T1 blank or "open air: trail"; "Must not be a manufactured target/SL, should be basis price action, technicals, structure of the set up."
 
-**Status:** built behind `SURGE_U_ORGANIC` (off by default, not live). Replaces the R-201 proposal (T1 at least 1R away, 1R spacing), which the owner rejected as manufactured.
+**Status:** live from 29 Dec 2026, about 15:50 IST (`SURGE_U_ORGANIC=on`, owner approval 11:28 IST). Replaces the R-201 proposal (T1 at least 1R away, 1R spacing), which the owner rejected as manufactured.
 
 ## Rules
 

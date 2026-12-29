@@ -1,4 +1,4 @@
-# Surge Desk: handover (as of 28 Dec 2026, about 14:00 IST)
+# Surge Desk: handover (as of 29 Dec 2026, about 15:50 IST)
 
 This is the single reference for the Surge Desk. The platform-wide record stays in `PROJECT_HANDOVER.md` (decisions R-152 to R-163, deploy log, switch inventory); this file explains the Surge Desk end to end. The Swing Desk is not described here, except where Surge reads from it. **The Swing Desk is unchanged and keeps operating as it is** (owner, 23 Dec 23:01 IST).
 
@@ -238,6 +238,12 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
   - **The run is never capped:** the exit is the ladder in every case (Section 8).
   - Example: URBANCO 23 Dec, buy-stop 208.52 under its all-time high 208.90 (too close to count), base 3-17 Dec (pivot 201.09, low 184.27): T1 217.91 projection, R:R 0.49 reference, stays armed.
   - Open-air trades are a separate group on the Performance page ("targets / open air" vs "supply above").
+- **R-203 structural targets (`SURGE_U_ORGANIC=on`, live 29 Dec 2026; `docs/r203_structural_targets.md`).** Owner: targets must come from price action, technicals and the setup's structure, never manufactured. R is not used to place or space a target.
+  - Real supply above: T1, and still the only R:R gate.
+  - Otherwise the setup's own measured move: base height, or the first leg projected from the pullback low (60 %, 100 %, 161.8 %). Beyond those: the top of the rising channel, monthly pivots R1-R3.
+  - Levels within 0.5 ATR are one zone. No leg or pullback = nothing projected.
+  - The evening and boot scan fill blank targets on open rows and, once the final target is reached, roll to the next level (`watchlist_flow.refresh_targets`; log `SURGE|SETUPV2|TARGETS`).
+  - Reference only: price does not reliably turn at these levels. Stops and exits unchanged.
 - **Probable levels (FORMING), owner's request:** the same rules applied to the setup bar the setup is waiting for. For the setups, that bar is assumed to form at the zone with a 0.75 ATR range; for the Swing family, the buy-stop is at the pivot. They are labelled "Probable levels (not an entry yet)". They are never stored as an entry and never arm anything.
 
 ## 7. Triggering
@@ -245,6 +251,7 @@ The seven detectors are as specified in `docs/SETUP_V2_ARCHITECTURE.md`. Unified
 **Poll.** Every 5 minutes, 09:15–15:30 IST (`SURGE_POLL_MINUTES`, R-197; 15 before 28 Dec). LTP at or above the buy-stop, or (R-173, `SURGE_POLL_DAY_HIGH=on`) today's high at or above it, leads to:
 - **Gap open more than 3 % above the buy-stop:** EXPIRED ("not an entry"). Audit X1.
 - **BOS retest, order block, FVG fill, liquidity sweep:** fire only when a completed 15-minute bar closes at or above the buy-stop (R-173: the first such bar today, not only the latest). The fill is that close, taken from Upstox intraday candles. Until then the row is flagged `ltf_pending`. Audit R4.
+- **R-202 (29 Dec): the 15-minute confirmation now reads 15-minute candles.** From 23 to 29 Dec it was given one daily bar, so these setups could never fire intraday (ENGINERSIN). The poll logs `ltf_wait` (best 15-minute close so far); `LTF_NO_BARS` (ERROR) means candles are missing. From 15:30 to 16:00 the poll re-checks only these confirmations.
 - **The others** (Swing base breakout, pullback, breakout pullback, Wyckoff): the validated buy-stop fill.
 
 **End of day** (missed polls):
@@ -360,6 +367,7 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 | `SURGE_SETUP_V2_BO_PULLBACK` | **`watch_only`** (R-191, 26 Dec) | New mode: the breakout pullback is detected and shown as a 0R watch-only card with the note "off the trade desk"; an armed candidate becomes FORMING with its would-be levels and is never stored ARMED, so it cannot fire (`watchlist_flow.watch_convert`) |
 | `SURGE_SETUP_V2_WYCKOFF` | **`watch_only`** (R-195, 26 Dec) | Wyckoff accumulation shown as a 0R watch-only card, never armed: none of the method's claimed edge sources (relative strength, market context, cause length, absorption, secondary tests, sign-of-strength volume) shows an edge on liquid NSE stocks 2019–2026 (`docs/r195_wyckoff_edge_research.md`) |
 | `SURGE_POLL_MINUTES` | **`5`** (R-197, 28 Dec, owner) | How often the armed rows are checked 09:15–15:30 IST (5, 10 or 15; unset = 15). The fill rules are unchanged: a pullback / base breakout fires when the price or the day's high reaches the buy-stop; BOS retest, order block, liquidity sweep and Breakout + FVG wait for a completed 15-minute close at or above it, and the card then says "Touched buy-stop ₹x · fires on a 15-minute close at or above it" |
+| `SURGE_U_ORGANIC` | **`on`** (R-203, 29 Dec, owner) | Open-air targets from the setup's own structure (Section 6); needs `SURGE_U_TARGETS=v2`; `off` = the R-165 targets exactly |
 | `R196_TF_STUDY` | **off** (ran once 26 Dec 13:11–14:24 IST, R-196) | One-off: Upstox hourly candles 2022 on for 277 liquid symbols; the unified detectors and exit ladder run on 1-hour and 4-hour bars with a 5-day hard exit; log only (`r196_timeframes.py`) |
 | `R192_PACE_REPLAY` | **off** (ran once 26 Dec 10:20 IST, R-192) | One-off: fetch 15-minute candles for the 622 base-breakout signals and log when the live volume-pace fill (`watchlist_flow.bb_pace_fill`: price at or above the buy-stop within 3 %, today's volume so far ≥ 1.4× the 50-day average scaled by the time-of-day curve) would have filled. Log only |
 | ~~`SURGE_LATE_RETEST`~~ | removed (R-187) | The R-185 structure-based late retest replayed worse; the owner dropped it 25 Dec 04:10 IST and the code is gone |
@@ -373,7 +381,7 @@ A loss alone does not block. At approval 9 of 206 desk stocks had a four-quarter
 
 **Engine:**
 - `python3 test_r192_pace.py`: 16/16 (R-192: the volume-pace fill and the validation job).
-- `python -m surge_setup_v2.tests.test_unified`: 180/180 (R-191: watch_only mode, 5 checks); earlier 175/175 (R-190: 4d, 26 checks of the shared retest step and every fix); earlier 149/149 (R-187: the R-185 tests removed, 4c R-187 added); earlier 147/147 with the switches off (R-185); 154/154 with every switch on; earlier 133/133 (R-181); 140/140 with v2 / v2 / unified / health v2 (earlier: 118/118 off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
+- `python -m surge_setup_v2.tests.test_unified`: 211/211 with the live switches, 204/204 with them off (R-203); earlier 180/180 (R-191: watch_only mode, 5 checks); earlier 175/175 (R-190: 4d, 26 checks of the shared retest step and every fix); earlier 149/149 (R-187: the R-185 tests removed, 4c R-187 added); earlier 147/147 with the switches off (R-185); 154/154 with every switch on; earlier 133/133 (R-181); 140/140 with v2 / v2 / unified / health v2 (earlier: 118/118 off; 125/125 with v2 / v2 / unified, health v2 (and with health on), day high on, announcements live.
 - `python -m surge_setup_v2.tests.test_setup_v2`: 354/354 (R-190: the purity check covers retest.py; golden hash unchanged); earlier 353/353 (R-187: unchanged, golden hash too; R-184: the BO_FVG textbook case added).
 - `python3 test_surge_live.py`: 26/26 (R-187).
 - Golden `python3 test_surge_v3_whole.py`: 46/46, hash `fa3684fb…ab703` unchanged.
@@ -417,6 +425,7 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 | 21 | R-186 levels audit (`docs/r186_levels_audit.md`) | F1 base breakout 3–5 % below the pivot armed then rejected as chase (fix NEAR_PIVOT 0.97): offered, waits for the owner. F2 / F4 built and replayed by R-187 (`docs/r187_bopullback_wyckoff_fixes.md`): both worse, both off. F5 R:R to first supply (by design); F6 pivot confirmation lag; F7 order-block stops widest |
 | 22 | Standalone breakout pullback loses in every replay (R-182 / R-187: −0.17R, 2024–26 −0.34R on 40; only 2023 positive) | The owner kept it live (25 Dec 02:29 IST); his call whether to retire it |
 | 23 | Replay harness cooldown (found by R-190) | Every replay since R-177 started the per-setup cooldown on any detector ARMED; live starts it only for a row stored ARMED (after levels and chase). With the live cooldown: base breakout +0.198R (2024–26 −0.098), not +0.473; zone pullback +0.192R (2024–26 −0.139), not +0.300. Read the live record against the corrected numbers; future replays use `research_21dec/r190c_all_setups_replay_live_cooldown.py` |
+| 26 | 29 Dec (owner) | R-200: a missing 50-day average volume is computed at the poll (DIVISLAB). R-202: 15-minute candles (ENGINERSIN). R-203: structural targets. R-204: a fired card's Entry stays the original buy-stop, the fill is named beneath. R-205: the site never shares an engine read between visitors ("the engine could not be reached") |
 | 25 | R-194 items 2 and 3 (owner, 26 Dec 12:34 IST) | Wyckoff edge research done (`docs/r195_wyckoff_edge_research.md`): no edge in any of the method's five claimed sources; long causes and springs do worse; the one positive tilt (sign-of-strength volume ≥ 2.5×) is 2023 only. Wyckoff set to watch-only (R-195). 1-hour / 4-hour timeframe study done (R-196, `docs/r196_timeframes.md`): at realistic cost no setup has a positive net edge on 1-hour or 4-hour bars that holds outside 2023 and in 2024–26 (9,154 trades, 2022–26); daily beats both; no short-timeframe desk recommended |
 | 24 | R-190 decisions (owner, 26 Dec 09:56 IST) | Done: BOS_RETEST and BO_FVG fixes on; breakout pullback watch-only; Wyckoff stays live as is; other fixes off. Base breakout volume-pace fill built (R-192, off) and validated on 15-minute data (`docs/r192_volume_pace_validation.md`: +0.255R vs +0.219R per trade, 2024–26 −0.035 vs −0.085; the skipped breakouts averaged −0.117R): switched ON 26 Dec 12:34 IST (R-194). 200 EMA support-and-accumulation study done (`docs/r193_ema200_support_study.md`): no edge, not tradable under the live rules, not recommended |
 | 19 | The six other setups, replayed under the current rules (R-182, `docs/r182_six_setups_replay.md`; absolute net R, ex-2023 / 2024–26) | BOS retest +0.33 (+0.16 / +0.03, 612 fills); order block +0.48 (+0.41 / +0.43, 84); liquidity sweep +0.13 (+0.09 / −0.08, 385); FVG fill +0.14 (−0.08 / −0.15, 287); breakout pullback −0.17 (−0.47 / −0.34, 71); Wyckoff 5 fills. FVG fill and breakout pullback are candidates for shadow (owner's call) |
@@ -425,6 +434,7 @@ Postgres-backed parts use the throwaway database (`host=/tmp/pg port=5544 dbname
 
 ## 16. Decisions behind this desk (owner, 23 Dec 2026, IST)
 
+- 29 Dec 10:41 IST (R-203): "Must not be a manufactured target/SL, should be basis price action, technicals, structure of the set up." 11:05 IST (R-204): the entry "should always be the levels signal have triggered originally". 11:28 IST: "yes, approved" (structural targets live after the close).
 - 26 Dec 12:34 IST (R-194): "Switch on the breakout volume check. Wychoff not working is a concern, research more how it creates an edge and then take an appropriate action. Additionally, check if these structures work well on shorter timeframes(1 hour, 4 hours) for ultra short term trades like for intraday to 5 days."
 - 26 Dec 09:56 IST (R-191): "1. Yes 2. Yes 3. Take the breakout pull black off and show them watch only. Leave Wyckoff on and run another query how it works when a stock in downtrend takes a support at either daily/weekly/monthly 200 ema and then accumulation starts for trend reversal towards upward direction forming a reversal pattern. 4. I agree"
 - 25 Dec 16:38–16:56 IST (R-188 / R-189 / R-190): "Let’s do the same excercise for all the remaining structures and based on the outcome we will fix all in one go ... Remember these are winning set ups in stock markets, if not working there must be some flaw." then "Approved" (build all eight fixes behind switches, one replay, decide setup by setup).
