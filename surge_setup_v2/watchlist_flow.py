@@ -511,6 +511,99 @@ def watch_convert(cand: dict, mode: str) -> dict:
     return cand
 
 
+def organic_for_row(b, P, row: dict) -> dict | None:
+    """R-203: T1 / T2 of an open row from its own setup, read again at its setup bar (only bars known then), measured from the stored buy-stop. None when the setup
+    cannot be read back; the row then keeps what it has."""
+    from . import unified as U
+    from .definitions import SPEC
+    from .orchestrator import MODULES
+    t = next((k for k in range(b.n) if b.date[k] == np.datetime64(_d(row["setup_date"]), "D")), None)
+    if t is None:
+        return None
+    if row["setup"] == "SW_BASE_BREAKOUT":
+        from . import swing_family as SF
+        c = SF.candidate(b, t, P, "near", {})
+    elif row["setup"] in MODULES:
+        c = MODULES[row["setup"]].evaluate(b, t, P, None)
+    else:
+        return None
+    if not c or not c.get("leg"):
+        return None
+    e = float(row["entry"])
+    own = [(c["t1_struct"], c.get("t1_name") or "setup structural target")] if c.get("t1_struct") is not None else []
+    pool, proj = U.target_pools(b, P, t, e, own, leg=c["leg"])
+    lv = U.levels(e, float(row["stop0"]), int(row.get("horizon") or SPEC[row["setup"]]["h"]), None, pool, c["leg"], proj, U.zone_gap(b, t))
+    return None if lv.get("t1") is None else {**{k: lv.get(k) for k in ("t1", "t1_rule", "t2", "t2_rule")}, "levels": sorted(set([(p, l) for p, l in pool] + list(proj or [])))}
+
+
+def roll_targets(row: dict, b, k: int, P, levels: list) -> dict | None:
+    """R-203: when the current target has been reached, the next structural level above the trade's highest price becomes the target. Levels: the setup's own
+    (`levels`) plus the chart as it stands at bar k. Forward only; the stop and the exit are not touched."""
+    from . import unified as U
+    hit = row.get("t2") if row.get("t2_hit") else (row.get("t1") if row.get("t1_hit") and not row.get("t2") else None)
+    if hit is None or not fin(b.atr14[k]):
+        return None
+    fk = next((q for q in range(k + 1) if row.get("fill_date") is not None and b.date[q] >= np.datetime64(_d(row["fill_date"]), "D")), k)
+    top = max(float(hit), float(np.max(b.h[fk:k + 1])))
+    pool = U.structural_levels(b, P, k, top) + list(levels or []) + U.chart_levels(b, P, k)
+    nxt = min(((float(p), l) for p, l in pool if p > top + U.MIN_GAP_ATR * float(b.atr14[k])), default=None)
+    return None if nxt is None else {"t1": round(float(hit), 2), "t2": round(nxt[0], 2), "t2_rule": nxt[1], "t1_hit": True, "t2_hit": False}
+
+
+def refresh_targets(conn, ctx, today_bar) -> dict:
+    """R-203: after the daily advance, every ARMED / FIRED row with a blank target gets its structural one and a reached target rolls to the next. Display only."""
+    from .pivot_detector import Pivots
+    out = {"filled": [], "rolled": [], "blank": []}
+    with conn.cursor() as cur:
+        cur.execute("select symbol, setup, setup_date, state, entry, stop0, horizon, t1, t2, t1_hit, t2_hit, fill_date, detail->'surge_row' as detail_row from surge_setup_v2_state where state in ('ARMED','FIRED')")
+        cols = [c.name for c in cur.description]; rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    for row in rows:
+        try:
+            b = ctx.bars(row["symbol"])
+            if b is None:
+                continue
+            P = Pivots(b); og = organic_for_row(b, P, row)
+            up, what = {}, None
+            if og and row["t1"] is None:
+                up, what = {k: og[k] for k in ("t1", "t2", "t1_rule", "t2_rule")}, "filled"
+            elif og and row["t2"] is None and not row["t1_hit"]:
+                n = next(((p, l) for p, l in og["levels"] if p > float(row["t1"]) * 1.001 and (og["t2"] is None or p >= og["t2"])), None)
+                if n:
+                    up, what = {"t2": n[0], "t2_rule": n[1]}, "filled"
+            elif row["state"] == FIRED:
+                ks = [k for k in range(b.n) if b.date[k] <= today_bar]
+                up = roll_targets(row, b, ks[-1], P, (og or {}).get("levels")) or {}
+                what = "rolled" if up else None
+            if not up:
+                if row["t1"] is None:
+                    out["blank"].append(row["symbol"])
+                continue
+            e, R = float(row["entry"]), float(row["entry"]) - float(row["stop0"])
+            sr = {}
+            for n in ("1", "2"):
+                if up.get("t" + n) is not None:
+                    v = float(up["t" + n]); sr.update({f"t{n}_price": round(v, 2), f"t{n}_pct": round(100 * (v / e - 1), 3), f"rr_to_t{n}": round((v - e) / R, 3) if R > 0 else None})
+                if up.get(f"t{n}_rule"):
+                    sr[f"t{n}_basis"] = up[f"t{n}_rule"]
+            srow = row.get("detail_row") or {}
+            if isinstance(srow.get("surge_unified"), dict) and srow["surge_unified"].get("open_air"):
+                sr["surge_unified"] = {**srow["surge_unified"], "t1_projection": True}   # the card prints the level instead of "open air: trail"
+            dt = {k: v for k, v in up.items() if k.endswith("_rule") and v}
+            if what == "rolled":
+                dt["target_reached"] = up["t1"]
+            sets = {k: v for k, v in up.items() if k in ("t1", "t2", "t1_hit", "t2_hit")}
+            with conn.transaction(), conn.cursor() as cur:
+                cur.execute("update surge_setup_v2_state set " + ", ".join(f"{k} = %s" for k in sets) + ", detail = coalesce(detail, '{}'::jsonb) || %s::jsonb "
+                            "|| case when jsonb_typeof(detail->'surge_row') = 'object' then jsonb_build_object('surge_row', (detail->'surge_row') || %s::jsonb) else '{}'::jsonb end, updated_at = now() "
+                            "where symbol = %s and setup = %s and setup_date = %s", (*sets.values(), json.dumps(dt), json.dumps(sr), row["symbol"], row["setup"], row["setup_date"]))
+            out[what].append(row["symbol"])
+        except Exception:                                                              # noqa: BLE001 - a target never blocks the scan
+            log.exception("SURGE|SETUPV2|TARGETS %s", row["symbol"])
+    conn.commit()
+    log.info("SURGE|SETUPV2|TARGETS %s", json.dumps(out))
+    return out
+
+
 def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
     """setups_mode: setup -> 'shadow' | 'live_ui' | 'retired' (enabled setups only). R-184: a retired setup finds no new candidates; its open rows are still advanced."""
     ensure(conn)
@@ -581,6 +674,8 @@ def daily_scan(conn, ctx, setups_mode: dict, today: date | None = None) -> dict:
                         [*[(float(v) if isinstance(v, (np.floating,)) else v) for v in ch_all.values()], row["symbol"], row["setup"], row["setup_date"]])
         out["advanced"] += 1
     conn.commit()
+    if _U.organic_on():                                                                  # R-203: off = nothing runs
+        out["targets"] = refresh_targets(conn, ctx, day)
     # 2. new candidates on the universe
     names = universe(ctx, i)
     if universe_unified() and mcap_floor_cr() > 0:                                       # R-181: minimum market cap (known caps only; unknown stays in)

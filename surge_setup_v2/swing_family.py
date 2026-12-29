@@ -114,8 +114,8 @@ def finish(cand: dict, b, t: int, P, info: dict) -> dict:
     entry = cand.get("entry") if cand["stage"] == "ARMED" else cand.get("entry_probable")
     if entry is None or cand["stage"] == "REJECTED":
         return cand
-    pool, proj = U.target_pools(b, P, t, entry, [(cand["t1_struct"], cand["t1_name"])])  # R-165: off = structural_levels(...) exactly
-    lv = U.levels(entry, cand["stop"], cand["horizon"], MIN_RR, pool, cand["leg"], proj)
+    pool, proj = U.target_pools(b, P, t, entry, [(cand["t1_struct"], cand["t1_name"])], leg=cand["leg"])  # R-165: off = structural_levels(...) exactly
+    lv = U.levels(entry, cand["stop"], cand["horizon"], MIN_RR, pool, cand["leg"], proj, U.zone_gap(b, t))
     R = entry - cand["stop"]
     cand["no_overhead"] = (not any(entry < p <= entry + R for p, _l in pool)) if R > 0 else None
     rsi = float(b.rsi14[t]) if fin(b.rsi14[t]) else None

@@ -302,6 +302,31 @@ print("6. 15-minute confirmation (audit R4)")
 now = datetime(2026, 12, 24, 10, 7, tzinfo=WF.IST)
 cs = [["2026-12-24T09:15:00+05:30", 0, 0, 0, 99.0, 0, 0], ["2026-12-24T09:44:00+05:30", 0, 0, 0, 101.0, 0, 0], ["2026-12-24T09:59:00+05:30", 0, 0, 0, 102.0, 0, 0]]
 check("ltf", "the latest COMPLETED 15-minute bar's close (09:45-10:00 bucket), not the running bar", WF.last_closed_15m(cs, now) == 102.0, str(WF.last_closed_15m(cs, now)))
+# R-203: open-air targets from the setup's own structure
+class _B: pass
+_b = _B(); _b.n = 40; _b.h = np.full(40, 90.0); _b.l = np.full(40, 85.0); _b.h[20] = 100.0; _b.l[21:] = 95.0; _b.l[26] = 92.0; _b.h[21:] = 98.0; _b.atr14 = np.full(40, 2.0)
+_lm = U.leg_moves(_b, 39, (80.0, 100.0))
+check("organic", "R-203: the 80-100 leg from the pullback low 92 gives 104 / 112 / 124.36", [round(p, 2) for p, _l in _lm] == [104.0, 112.0, 124.36], str(_lm))
+check("organic", "R-203: no leg, no pullback yet, or a pullback under the leg's start gives nothing (never invented)",
+      U.leg_moves(_b, 39, None) == [] and U.leg_moves(_b, 20, (80.0, 100.0)) == [] and U.leg_moves(_b, 39, (93.0, 100.0)) == [])
+_old = {k: os.environ.get(k) for k in ("SURGE_U_TARGETS", "SURGE_U_ORGANIC")}
+os.environ["SURGE_U_TARGETS"] = "v2"; os.environ.pop("SURGE_U_ORGANIC", None)
+check("organic", "R-203: off by default, and the T1-T2 rule is then unchanged", not U.organic_on() and U.zone_gap(_b, 39) is None)
+os.environ["SURGE_U_ORGANIC"] = "on"
+check("organic", "R-203: on = targets are spaced by one zone (half an ATR), not by R", U.organic_on() and U.zone_gap(_b, 39) == 1.0)
+_lv = U.levels(100.0, 90.0, 60, 1.5, [], (80.0, 100.0), [(104.0, "a"), (106.0, "b")], 1.0)
+check("organic", "R-203: T2 is the next level even at 0.2R from T1, and the stop distance moves no target", (_lv["t1"], _lv["t2"]) == (104.0, 106.0)
+      and (lambda x: (x["t1"], x["t2"]))(U.levels(100.0, 96.0, 60, 1.5, [], (80.0, 100.0), [(104.0, "a"), (106.0, "b")], 1.0)) == (104.0, 106.0), str(_lv))
+check("organic", "R-203: a projection never rejects; real supply under the minimum still does", "reject" not in _lv and U.levels(100.0, 90.0, 60, 1.5, [(104.0, "swing high")], None, [], 1.0).get("reject") == "rr_below_min_structural")
+_so, _cl_ = U.structural_levels, U.chart_levels
+U.structural_levels = lambda *a, **k: []; U.chart_levels = lambda *a, **k: []
+_b.date = np.arange("2026-11-01", "2026-12-11", dtype="datetime64[D]"); _rw = {"t1": 98.0, "t2": None, "t1_hit": True, "t2_hit": False, "fill_date": date(2026, 12, 1)}
+_ro = WF.roll_targets(_rw, _b, 39, None, [(98.2, "near"), (104.0, "60 %"), (112.0, "full leg")])
+check("organic", "R-203: T1 reached -> the next level above the trade's high becomes the target, T1 stays marked reached", _ro == {"t1": 98.0, "t2": 104.0, "t2_rule": "60 %", "t1_hit": True, "t2_hit": False}, str(_ro))
+check("organic", "R-203: nothing rolls before a target is reached", WF.roll_targets({**_rw, "t1_hit": False}, _b, 39, None, [(104.0, "x")]) is None)
+U.structural_levels, U.chart_levels = _so, _cl_
+for _k, _v in _old.items():
+    os.environ.pop(_k, None) if _v is None else os.environ.__setitem__(_k, _v)
 import inspect as _insp
 _calls = []
 class _Cl:

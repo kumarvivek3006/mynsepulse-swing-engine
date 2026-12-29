@@ -128,7 +128,52 @@ def is_projection(label: str | None) -> bool:
     return any(w in (label or "").lower() for w in PROJECTION_WORDS)
 
 
-def target_pools(b, P, t: int, entry: float, own: list[tuple[float, str]] | None = None, base_mm: bool = True):
+ORGANIC_SWITCH = "SURGE_U_ORGANIC"             # R-203 (owner, 29 Dec 2026 10:41 IST): off | on - open-air targets from the setup's own structure, never from R
+ZONE_ATR = 0.5                                 # two levels closer than this are one zone (the engine's own touch tolerance)
+LEG_FRACTIONS = ((0.6, "60 % measured move"), (1.0, "measured move"), (1.618, "1.618 measured move"))      # 60 %: Bulkowski's measure rule for a second leg up
+
+
+def organic_on(env=None) -> bool:
+    return targets_v2(env) and ((os.environ if env is None else env).get(ORGANIC_SWITCH, "off") or "off").strip().lower() == "on"
+
+
+def zone_gap(b, t: int) -> float | None:
+    """The T1 -> T2 spacing under R-203: half an ATR (one zone), replacing 0.5R. None = the R-165 rule."""
+    return ZONE_ATR * float(b.atr14[t]) if organic_on() and fin(b.atr14[t]) else None
+
+
+def leg_moves(b, t: int, leg: tuple | None) -> list[tuple[float, str]]:
+    """The setup's first leg L -> H projected from the pullback low C (the lowest low after H). Nothing when there is no real leg or pullback: never invented."""
+    if not leg or leg[0] is None or leg[1] is None or not fin(leg[0], leg[1]) or leg[1] <= leg[0]:
+        return []
+    L, H = float(leg[0]), float(leg[1])
+    ks = [k for k in range(max(0, t - 120), t + 1) if abs(float(b.h[k]) - H) <= 1e-4 * H]
+    if not ks or ks[-1] >= t:
+        return []
+    C = float(np.min(b.l[ks[-1] + 1:t + 1]))
+    if not L < C < H:
+        return []
+    return [(C + f * (H - L), f"{n} of the {L:.2f}-{H:.2f} leg from the pullback low {C:.2f}") for f, n in LEG_FRACTIONS]
+
+
+def chart_levels(b, P, t: int) -> list[tuple[float, str]]:
+    """What a chart shows above a stock with no supply: the top of its rising channel (the line through the last two rising swing lows, drawn parallel through the
+    highest high since) and the monthly Fibonacci pivots R1-R3 of the previous completed month."""
+    out = []
+    lows = [int(k) for k in P.usable("swing", "low", t) if k > t - 150]
+    if len(lows) >= 2 and b.l[lows[-1]] > b.l[lows[-2]]:
+        a, z = lows[-2], lows[-1]
+        m = float(b.l[z] - b.l[a]) / (z - a)
+        off = max(float(b.h[k]) - (float(b.l[a]) + m * (k - a)) for k in range(a, t + 1))
+        out.append((float(b.l[a]) + m * (t - a) + off, "top of the rising channel"))
+    from .pullback import fib_pivots
+    fp = fib_pivots(b, t, "month", True)
+    if fp:
+        out += [(float(fp[r]), f"monthly pivot {r}") for r in ("R1", "R2", "R3")]
+    return [(p, l) for p, l in out if fin(p)]
+
+
+def target_pools(b, P, t: int, entry: float, own: list[tuple[float, str]] | None = None, base_mm: bool = True, leg: tuple | None = None):
     """(supply pool, projection pool or None). Off: (structural_levels(... own), None), byte for byte the R-163 call. v2: the setup's own projection targets
     leave the supply pool; the measured move of the stock's real base (find_base, audit R1/R2) is added to the projections for every setup."""
     own = list(own or [])
@@ -145,6 +190,24 @@ def target_pools(b, P, t: int, entry: float, own: list[tuple[float, str]] | None
             prj.append((float(fb["measured_move"]), f"measured move of the base {fb['pivot']:.2f} + {fb['pivot'] - fb['base_low']:.2f} (projection)"))
     atr = float(b.atr14[t]) if fin(b.atr14[t]) else 0.0
     floor = entry + MIN_GAP_ATR * atr
+    if organic_on():
+        seen: dict = {}
+        for p, l in prj:                                                                 # the same base read twice (the setup's own and find_base) is one reason: keep the detailed one
+            k = round(float(p), 2)
+            if k not in seen or len(l) > len(seen[k]):
+                seen[k] = l
+        prj = [(k, l.replace(" (projection)", "")) for k, l in seen.items()]
+                                                                                         # R-203: the setup's own leg, then the chart levels beyond (or alone when there is nothing else)
+        prj += leg_moves(b, t, leg)
+        top = max((p for p, _l in prj if p > floor), default=floor)
+        prj += [(p, l) for p, l in chart_levels(b, P, t) if p > top]
+        z: list[tuple[float, str]] = []
+        for p, l in sorted((float(p), l) for p, l in prj if p > floor):
+            if z and p < z[-1][0] + ZONE_ATR * atr:
+                z[-1] = (z[-1][0], f"{z[-1][1]} + {l}")                                  # one zone: the nearer price stands, both reasons are named
+            else:
+                z.append((round(p, 2), l))
+        return structural_levels(b, P, t, entry, sup), z
     prj = sorted({round(float(p), 2): l for p, l in sorted(prj, key=lambda x: -x[0]) if p > floor}.items())
     out: list[tuple[float, str]] = []
     for p, l in prj:
@@ -153,7 +216,7 @@ def target_pools(b, P, t: int, entry: float, own: list[tuple[float, str]] | None
     return structural_levels(b, P, t, entry, sup), out
 
 def levels(entry: float, stop: float, horizon_sessions: int, min_rr: float | None, pool: list[tuple[float, str]], leg: tuple | None = None,
-           proj: list[tuple[float, str]] | None = None) -> dict:
+           proj: list[tuple[float, str]] | None = None, gap: float | None = None) -> dict:
     """Entry / stop / targets from structure only. Returns reject (bad_levels | risk_over_limit_structure_too_far | rr_below_min_structural) or the levels.
     T1 = the first real level above the entry; T2 = the next one at least 0.5R above T1, else the 1.272 extension of the setup's own swing leg (L, H) when it lies above T1."""
     R = entry - stop
@@ -165,7 +228,7 @@ def levels(entry: float, stop: float, horizon_sessions: int, min_rr: float | Non
     if risk > MAX_RISK_PCT[hb]:
         return {**base, "reject": "risk_over_limit_structure_too_far"}
     if proj is not None:                                                                 # R-165 (SURGE_U_TARGETS=v2)
-        return _levels_v2(entry, R, base, min_rr, pool, proj, leg)
+        return _levels_v2(entry, R, base, min_rr, pool, proj, leg, gap)
     if not pool:
         return {**base, "t1": None, "t1_rule": "open air: no structural level above, trail only", "t2": None, "t2_rule": None, "rr": None, "open_air": True}
     t1, t1_rule = pool[0]
@@ -185,18 +248,18 @@ def levels(entry: float, stop: float, horizon_sessions: int, min_rr: float | Non
 
 
 
-def _levels_v2(entry: float, R: float, base: dict, min_rr: float | None, pool: list, proj: list, leg: tuple | None) -> dict:
+def _levels_v2(entry: float, R: float, base: dict, min_rr: float | None, pool: list, proj: list, leg: tuple | None, gap: float | None = None) -> dict:
     """R-165. Supply decides the R:R gate; projections never reject.
     Supply above: T1 = the first supply level, min_rr applies to it; T2 = the next supply or projection at least 0.5R above T1, else the 1.272 extension.
     No supply above (open air): T1 = the nearest projection, labelled a reference (no gate, R:R shown for information); T2 = the next projection 0.5R above it,
     else the 1.272 extension; with no projection either, open air: trail only. The exit is the ladder in every case (no partials), so a run is never capped."""
     def t2_after(t1: float, cands: list) -> tuple:
         for p, lbl in sorted(cands):
-            if p >= t1 + T2_MIN_GAP_R * R:
+            if p >= t1 + (T2_MIN_GAP_R * R if gap is None else gap):
                 return p, lbl
         if leg is not None and leg[0] is not None and leg[1] is not None and leg[1] > leg[0]:
             x = extension(float(leg[0]), float(leg[1]), 1.272)
-            if x >= t1 + T2_MIN_GAP_R * R:
+            if x >= t1 + (T2_MIN_GAP_R * R if gap is None else gap):
                 return x, "1.272 extension of the setup's swing leg (projection)"
         return None, None
     if pool:

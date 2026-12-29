@@ -84,8 +84,8 @@ def project(name: str, c: dict, b, t: int, P) -> dict | None:
                 t1s = None
             own = [(t1s, (c.get("t1_name") if U.targets_v2() else None) or "setup structural target")] if t1s is not None and t1s > entry else []
             from .definitions import SPEC as _SPEC
-            _pool, _proj = U.target_pools(b, P, t, entry, own)                           # R-165: off = structural_levels(...) exactly
-            lv = U.levels(entry, stop, _SPEC[name]["h"], _SPEC[name]["min_rr"], _pool, leg, _proj)
+            _pool, _proj = U.target_pools(b, P, t, entry, own, leg=leg)                           # R-165: off = structural_levels(...) exactly
+            lv = U.levels(entry, stop, _SPEC[name]["h"], _SPEC[name]["min_rr"], _pool, leg, _proj, U.zone_gap(b, t))
             lv.setdefault("t1", lv.get("t1")); lv.setdefault("t2", lv.get("t2"))
             out = {"projected": True, "probable": True, "entry": entry, "stop": round(float(stop), 4), "zone_low": round(zl, 4), "atr": atr,
                    "basis": f"probable: the setup bar forming at {zl:.2f} with a {SETUP_BAR_RANGE_ATR} ATR range; final levels are set by that bar"}
