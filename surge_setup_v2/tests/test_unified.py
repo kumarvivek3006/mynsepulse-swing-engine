@@ -257,6 +257,37 @@ check("exits", "+2R reached -> stop to entry + 0.5R from the next bar", ch["rung
 bb.o[-1], bb.h[-1], bb.l[-1], bb.c[-1] = 94.0, 96.0, 93.0, 95.5
 ch = X.step(rowx, bb, n - 1)
 check("exits", "a gap open below the stop exits at the open; net R carries the 0.5 % cost", ch["state"] == "CLOSED" and ch["exit_price"] == 94.0 and abs(ch["realized_r"] - (-1.2)) < 1e-6 and ch["net_r"] < ch["realized_r"])
+# R-201 (owner, 29 Dec: "make sure the trailing stop loss is working effectively for the active signals"): one trade walked bar by bar through every rung, the state
+# carried between bars exactly as the daily scan stores it (stop_now, rung, max_r, sessions_held), then a reversal that must exit on the trail with the gains locked.
+pre = 60
+up = [100.0 * (1.0 + 0.012) ** i for i in range(1, 231)]                               # a steady 1.2 % a day trend from the fill: about +3,000 % (~+300R with R = 5)
+wig = [x * (1 + 0.004 * ((i % 4) - 1.5)) for i, x in enumerate(up)]                    # small pullbacks so the swing lows exist
+down = [wig[-1] * (0.97 ** i) for i in range(1, 25)]
+cl = list(np.linspace(80, 99, pre)) + [100.0] + wig + down
+bw = B([cl[0]] + cl[:-1], [x * 1.006 for x in cl], [x * 0.994 for x in cl], cl)
+rw = {"fill_price": 100.0, "stop0": 95.0, "stop_now": 95.0, "t1": None, "t2": None, "horizon": 400, "sessions_held": 0, "rung": 0.0, "max_r": 0.0}
+first = {}; stops = []; closed = None
+for k in range(pre + 1, len(cl)):
+    ch = X.step(rw, bw, k)
+    if ch.get("state") == "CLOSED":
+        closed = (k, ch); break
+    for r_ in (2.0, 3.0, 5.0, 10.0, 20.0):
+        if ch["rung"] >= r_ and r_ not in first:
+            first[r_] = (k, ch["stop_now"])
+    stops.append(ch["stop_now"]); rw = {**rw, **ch}
+check("exits", "R-201 trail: every rung is reached in order on a trending trade (+2R, +3R, +5R, +10R, +20R)", sorted(first) == [2.0, 3.0, 5.0, 10.0, 20.0] and
+      [first[r_][0] for r_ in sorted(first)] == sorted(first[r_][0] for r_ in first), str(first))
+check("exits", "R-201 trail: the stop never loosens from bar to bar", all(b_ >= a_ - 1e-9 for a_, b_ in zip(stops, stops[1:])))
+check("exits", "R-201 trail: +2R moves the stop to entry + 0.5R (102.5)", first.get(2.0) and first[2.0][1] >= 102.5 - 1e-9, str(first.get(2.0)))
+k3 = first[3.0][0]
+check("exits", "R-201 trail: +3R trails the higher of the swing low and the 20-day EMA",
+      abs(first[3.0][1] - max(102.5, max(x for x in (X._ema(bw.c, k3, 20), X._swing_low(bw, k3)) if x is not None))) < 1e-3, str((first[3.0], X._ema(bw.c, k3, 20), X._swing_low(bw, k3))))
+k5 = first[5.0][0]
+check("exits", "R-201 trail: +5R trails the 10-day EMA (stop at or above it)", first[5.0][1] >= X._ema(bw.c, k5, 10) - 1e-3, str((first[5.0], X._ema(bw.c, k5, 10))))
+k10 = first[10.0][0]
+check("exits", "R-201 trail: +10R trails the 5-day EMA (stop at or above it)", first[10.0][1] >= X._ema(bw.c, k10, 5) - 1e-3, str((first[10.0], X._ema(bw.c, k10, 5))))
+check("exits", "R-201 trail: the reversal exits on the TRAIL (not the initial stop) with most of the gain locked in",
+      closed is not None and closed[1]["exit_reason"] in ("trail", "trail_gap") and closed[1]["realized_r"] > 0.5 * (closed[1]["max_r"]) and closed[1]["max_r"] > 20, str(closed))
 bb.o[-1], bb.h[-1], bb.l[-1], bb.c[-1] = 101.0, 104.0, 100.5, 103.0
 ch = X.step({**rowx, "sessions_held": 39, "max_r": 1.0}, bb, n - 1)
 check("exits", "time stop only for a laggard: never +2R and below +1R at the horizon", ch.get("state") == "CLOSED" and ch["exit_reason"] == "time_stop")
