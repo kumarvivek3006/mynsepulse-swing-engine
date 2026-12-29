@@ -257,6 +257,37 @@ check("exits", "+2R reached -> stop to entry + 0.5R from the next bar", ch["rung
 bb.o[-1], bb.h[-1], bb.l[-1], bb.c[-1] = 94.0, 96.0, 93.0, 95.5
 ch = X.step(rowx, bb, n - 1)
 check("exits", "a gap open below the stop exits at the open; net R carries the 0.5 % cost", ch["state"] == "CLOSED" and ch["exit_price"] == 94.0 and abs(ch["realized_r"] - (-1.2)) < 1e-6 and ch["net_r"] < ch["realized_r"])
+# R-201 (owner, 29 Dec: "make sure the trailing stop loss is working effectively for the active signals"): one trade walked bar by bar through every rung, the state
+# carried between bars exactly as the daily scan stores it (stop_now, rung, max_r, sessions_held), then a reversal that must exit on the trail with the gains locked.
+pre = 60
+up = [100.0 * (1.0 + 0.012) ** i for i in range(1, 231)]                               # a steady 1.2 % a day trend from the fill: about +3,000 % (~+300R with R = 5)
+wig = [x * (1 + 0.004 * ((i % 4) - 1.5)) for i, x in enumerate(up)]                    # small pullbacks so the swing lows exist
+down = [wig[-1] * (0.97 ** i) for i in range(1, 25)]
+cl = list(np.linspace(80, 99, pre)) + [100.0] + wig + down
+bw = B([cl[0]] + cl[:-1], [x * 1.006 for x in cl], [x * 0.994 for x in cl], cl)
+rw = {"fill_price": 100.0, "stop0": 95.0, "stop_now": 95.0, "t1": None, "t2": None, "horizon": 400, "sessions_held": 0, "rung": 0.0, "max_r": 0.0}
+first = {}; stops = []; closed = None
+for k in range(pre + 1, len(cl)):
+    ch = X.step(rw, bw, k)
+    if ch.get("state") == "CLOSED":
+        closed = (k, ch); break
+    for r_ in (2.0, 3.0, 5.0, 10.0, 20.0):
+        if ch["rung"] >= r_ and r_ not in first:
+            first[r_] = (k, ch["stop_now"])
+    stops.append(ch["stop_now"]); rw = {**rw, **ch}
+check("exits", "R-201 trail: every rung is reached in order on a trending trade (+2R, +3R, +5R, +10R, +20R)", sorted(first) == [2.0, 3.0, 5.0, 10.0, 20.0] and
+      [first[r_][0] for r_ in sorted(first)] == sorted(first[r_][0] for r_ in first), str(first))
+check("exits", "R-201 trail: the stop never loosens from bar to bar", all(b_ >= a_ - 1e-9 for a_, b_ in zip(stops, stops[1:])))
+check("exits", "R-201 trail: +2R moves the stop to entry + 0.5R (102.5)", first.get(2.0) and first[2.0][1] >= 102.5 - 1e-9, str(first.get(2.0)))
+k3 = first[3.0][0]
+check("exits", "R-201 trail: +3R trails the higher of the swing low and the 20-day EMA",
+      abs(first[3.0][1] - max(102.5, max(x for x in (X._ema(bw.c, k3, 20), X._swing_low(bw, k3)) if x is not None))) < 1e-3, str((first[3.0], X._ema(bw.c, k3, 20), X._swing_low(bw, k3))))
+k5 = first[5.0][0]
+check("exits", "R-201 trail: +5R trails the 10-day EMA (stop at or above it)", first[5.0][1] >= X._ema(bw.c, k5, 10) - 1e-3, str((first[5.0], X._ema(bw.c, k5, 10))))
+k10 = first[10.0][0]
+check("exits", "R-201 trail: +10R trails the 5-day EMA (stop at or above it)", first[10.0][1] >= X._ema(bw.c, k10, 5) - 1e-3, str((first[10.0], X._ema(bw.c, k10, 5))))
+check("exits", "R-201 trail: the reversal exits on the TRAIL (not the initial stop) with most of the gain locked in",
+      closed is not None and closed[1]["exit_reason"] in ("trail", "trail_gap") and closed[1]["realized_r"] > 0.5 * (closed[1]["max_r"]) and closed[1]["max_r"] > 20, str(closed))
 bb.o[-1], bb.h[-1], bb.l[-1], bb.c[-1] = 101.0, 104.0, 100.5, 103.0
 ch = X.step({**rowx, "sessions_held": 39, "max_r": 1.0}, bb, n - 1)
 check("exits", "time stop only for a laggard: never +2R and below +1R at the horizon", ch.get("state") == "CLOSED" and ch["exit_reason"] == "time_stop")
@@ -271,6 +302,13 @@ print("6. 15-minute confirmation (audit R4)")
 now = datetime(2026, 12, 24, 10, 7, tzinfo=WF.IST)
 cs = [["2026-12-24T09:15:00+05:30", 0, 0, 0, 99.0, 0, 0], ["2026-12-24T09:44:00+05:30", 0, 0, 0, 101.0, 0, 0], ["2026-12-24T09:59:00+05:30", 0, 0, 0, 102.0, 0, 0]]
 check("ltf", "the latest COMPLETED 15-minute bar's close (09:45-10:00 bucket), not the running bar", WF.last_closed_15m(cs, now) == 102.0, str(WF.last_closed_15m(cs, now)))
+import inspect as _insp
+_calls = []
+class _Cl:
+    def _get(self, path): _calls.append(path); return {"data": {"candles": []}}
+RI.intraday_15m(_Cl(), "NSE_EQ|X")
+check("ltf", "R-202: the live poll job reads 15-minute candles, not the one daily bar", _calls == ["/v3/historical-candle/intraday/NSE_EQ|X/minutes/15"]
+      and "intraday_15m(cl, k)" in _insp.getsource(RI.poll_job), str(_calls))
 check("ltf", "before 09:30 nothing has completed", WF.last_closed_15m(cs, datetime(2026, 12, 24, 9, 20, tzinfo=WF.IST)) is None)
 
 print("7. announcements interpreter (shadow)")
@@ -597,6 +635,23 @@ if conn is not None:
     with conn.cursor() as cur:
         cur.execute("select state, fill_price, fill_kind from surge_setup_v2_state where symbol = 'TB'"); r = cur.fetchone()
     check("e2e", "a completed 15-minute close above -> FIRED at that close", r[0] == "FIRED" and abs(r[1] - 100.8) < 1e-6 and r[2] == "ltf_15m_close", str(r))
+    # R-202: a daily candle can never confirm a 15-minute close; it must be reported as missing data, and the live job must ask for 15-minute bars
+    with conn.cursor() as cur:
+        cur.execute("update surge_setup_v2_state set state = 'ARMED', fired_at = null, fill_price = null, fill_kind = null where symbol = 'TB'")
+    conn.commit()
+    p = WF.poll(conn, q, nowp, ["BOS_RETEST"], fetch_candles=lambda k: [["2026-12-24T00:00:00+05:30", 99, 101, 98, 100.9, 0, 0]])
+    check("e2e", "R-202: a daily bar in place of 15-minute bars is flagged no_15m_bars, not 'no close yet'", p.get("ltf_wait") == {"TB": "no_15m_bars"} and not p["fired"], str(p))
+    p = WF.poll(conn, q, nowp, ["BOS_RETEST"], fetch_candles=below)
+    check("e2e", "R-202: a genuine wait names the best close so far", p.get("ltf_wait") == {"TB": "best_15m_close_99.50_below_100.00"}, str(p))
+    late = datetime(2026, 12, 24, 15, 35, tzinfo=WF.IST)
+    m15 = lambda k: [["2026-12-24T15:15:00+05:30", 0, 0, 0, 99.1, 0, 0], ["2026-12-24T10:00:00+05:30", 0, 0, 0, 100.6, 0, 0], ["2026-12-24T09:45:00+05:30", 0, 0, 0, 99.4, 0, 0]]
+    _odh = os.environ.get("SURGE_POLL_DAY_HIGH"); os.environ["SURGE_POLL_DAY_HIGH"] = "on"      # as live
+    p = WF.poll(conn, q, late, ["BOS_RETEST", "SW_BASE_BREAKOUT"], fetch_candles=m15, late=True)
+    os.environ.pop("SURGE_POLL_DAY_HIGH") if _odh is None else os.environ.__setitem__("SURGE_POLL_DAY_HIGH", _odh)
+    with conn.cursor() as cur:
+        cur.execute("select state, fill_price, fill_kind from surge_setup_v2_state where symbol = 'TB'"); r = cur.fetchone()
+    check("e2e", "R-202: the after-close check still books today's first 15-minute close at or above the buy-stop", r[0] == "FIRED" and abs(r[1] - 100.6) < 1e-6 and r[2] == "ltf_15m_close", str(r))
+    check("e2e", "R-202: the late window is 15:30-16:00 only", WF.in_late_window(late) and not WF.in_late_window(nowp) and not WF.in_late_window(late.replace(hour=16, minute=0)) and WF.in_window(late.replace(minute=30)))
     # R-173: the day's high reached the buy-stop between two checks, the price at the check is back under it
     with conn.cursor() as cur:
         cur.execute("delete from surge_setup_v2_state")
@@ -622,6 +677,46 @@ if conn is not None:
           st1[1][1] == "FIRED" and abs(st1[1][2] - 100.4) < 1e-6 and st1[1][3] == "ltf_15m_close", str(st1))
     if _old_dh is None: os.environ.pop("SURGE_POLL_DAY_HIGH", None)
     else: os.environ["SURGE_POLL_DAY_HIGH"] = _old_dh
+    # R-200: a base breakout armed before R-192 (no vol_avg50 on the row) gets the 50-day average from ohlcv_daily at the poll, instead of waiting forever
+    import surge_l12 as _L12
+    _old_fix = os.environ.get("SURGE_SETUP_FIX")
+    os.environ["SURGE_SETUP_FIX"] = "SW_BASE_BREAKOUT"
+    nowv = datetime(2026, 12, 29, 11, 15, tzinfo=WF.IST)
+    frv = _L12.day_fraction(nowv)
+    with conn.cursor() as cur:
+        cur.execute("delete from surge_setup_v2_state")
+        cur.execute("create table if not exists ohlcv_daily (symbol text, trade_date date, close numeric, adj_close numeric)")
+        cur.execute("alter table ohlcv_daily add column if not exists volume numeric")
+        cur.execute("delete from ohlcv_daily where symbol in ('TV', 'TW', 'TX')")
+        cur.execute("delete from symbols where symbol in ('TV', 'TW', 'TX')")
+        cur.execute("insert into symbols values ('TV', 'NSE_EQ|TV'), ('TW', 'NSE_EQ|TW'), ('TX', 'NSE_EQ|TX')")
+        sd0 = date(2026, 12, 23)
+        for i in range(50):
+            cur.execute("insert into ohlcv_daily (symbol, trade_date, close, adj_close, volume) values ('TV', %s, 100, 100, 100000), ('TW', %s, 100, 100, 100000)", (sd0 - timedelta(days=i), sd0 - timedelta(days=i)))
+        cur.execute("insert into ohlcv_daily (symbol, trade_date, close, adj_close, volume) values ('TV', '2026-12-24', 100, 100, 9e9)")   # after the setup day: not in the average
+        for i in range(10):
+            cur.execute("insert into ohlcv_daily (symbol, trade_date, close, adj_close, volume) values ('TX', %s, 100, 100, 100000)", (sd0 - timedelta(days=i),))
+        cur.execute("insert into surge_setup_v2_state (symbol, setup, setup_date, state, as_of, mode, entry, stop0, t1, inval, horizon, valid, detail) values "
+                    "('TV','SW_BASE_BREAKOUT','2026-12-23','ARMED','2026-12-28','live_ui',100,95,110,95,40,5,'{}'::jsonb), "
+                    "('TW','SW_BASE_BREAKOUT','2026-12-23','ARMED','2026-12-28','live_ui',100,95,110,95,40,5,'{}'::jsonb), "
+                    "('TX','SW_BASE_BREAKOUT','2026-12-23','ARMED','2026-12-28','live_ui',100,95,110,95,40,5,'{}'::jsonb)")
+    conn.commit()
+    qv = lambda keys: {f"NSE_EQ:{s}": {"instrument_token": f"NSE_EQ|{s}", "last_price": 100.6, "ohlc": {"open": 99.0, "high": 100.8}, "symbol": s,
+                                       "volume": (1.6 if s != "TW" else 1.0) * 1e5 * frv} for s in ("TV", "TW", "TX")}
+    pv = WF.poll(conn, qv, nowv, ["SW_BASE_BREAKOUT"])
+    with conn.cursor() as cur:
+        cur.execute("select symbol, state, fill_price, fill_kind, ltf_pending, (detail->>'vol_avg50')::float8 from surge_setup_v2_state order by symbol"); sv = cur.fetchall()
+    check("poll", "R-200: no vol_avg50 on the row -> worked out from the 50 sessions to the setup day (100000; a later bar is ignored), stored, and the pace check fills at the LTP",
+          sv[0][1] == "FIRED" and abs(sv[0][2] - 100.6) < 1e-6 and sv[0][3] == "volume_pace" and abs(sv[0][5] - 100000) < 1e-6, str(sv))
+    check("poll", "R-200: the backfilled average still applies the 1.4x pace rule (1.0x -> waits, ltf_pending, average stored)",
+          sv[1][1] == "ARMED" and sv[1][4] is True and abs(sv[1][5] - 100000) < 1e-6 and "volume_pace_1.00x" in (pv.get("pace_wait") or {}).get("TW", ""), str((sv, pv.get("pace_wait"))))
+    check("poll", "R-200: fewer than 50 sessions of history -> nothing guessed, still volume_unavailable",
+          sv[2][1] == "ARMED" and sv[2][5] is None and (pv.get("pace_wait") or {}).get("TX") == "volume_unavailable", str((sv, pv.get("pace_wait"))))
+    with conn.cursor() as cur:
+        cur.execute("delete from surge_setup_v2_state"); cur.execute("delete from ohlcv_daily where symbol in ('TV', 'TW', 'TX')"); cur.execute("delete from symbols where symbol in ('TV', 'TW', 'TX')")
+    conn.commit()
+    if _old_fix is None: os.environ.pop("SURGE_SETUP_FIX", None)
+    else: os.environ["SURGE_SETUP_FIX"] = _old_fix
     print("9g2. R-184 a retired setup finds nothing new; BO_FVG runs in the same scan (database)")
     _envs = {k: os.environ.get(k) for k in ("SURGE_UNIVERSE", "SURGE_UNIVERSE_FLOOR_CR", "SURGE_HEALTH")}
     os.environ.update({"SURGE_UNIVERSE": "unified", "SURGE_UNIVERSE_FLOOR_CR": "0", "SURGE_HEALTH": "off"})

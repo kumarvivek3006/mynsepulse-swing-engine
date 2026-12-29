@@ -849,6 +849,30 @@ def in_window(now: datetime) -> bool:
     return n.weekday() < 5 and dtime(9, 15) <= n.time() <= dtime(15, 30)
 
 
+def in_late_window(now: datetime) -> bool:
+    """R-202: 15:30-16:00 on a weekday. The poll then only looks for the 15-minute confirmations of today's bars (the 15:15-15:30 bar completes at the bell, and a
+    close missed earlier in the day is still today's fill); nothing else is checked."""
+    n = now.astimezone(IST)
+    return n.weekday() < 5 and dtime(15, 30) < n.time() < dtime(16, 0)
+
+
+def best_15m_close(candles: list, now: datetime) -> tuple[int, float | None]:
+    """R-202: (number of completed 15-minute bars today, the highest close among them), so a waiting row can say why it waits: 0 bars = no data, not 'no close yet'."""
+    n = now.astimezone(IST)
+    start = n.replace(hour=9, minute=15, second=0, microsecond=0)
+    done = int((n - start).total_seconds() // 900)
+    last: dict[int, tuple] = {}
+    for cd in candles or []:
+        try:
+            ts = datetime.fromisoformat(str(cd[0])).astimezone(IST); cl = float(cd[4])
+        except Exception:                                                              # noqa: BLE001
+            continue
+        bk = int((ts - start).total_seconds() // 900)
+        if 0 <= bk < done and (bk not in last or ts > last[bk][0]):
+            last[bk] = (ts, cl)
+    return len(last), (max(v[1] for v in last.values()) if last else None)
+
+
 def last_closed_15m(candles: list, now: datetime) -> float | None:
     """Close of the latest COMPLETED 15-minute bar of today's session from Upstox intraday candles ([ts, o, h, l, c, v, oi], any order, any minute size). None when no bar has completed."""
     n = now.astimezone(IST)
@@ -897,15 +921,51 @@ def day_high_on(env=None) -> bool:
     return ((os.environ if env is None else env).get("SURGE_POLL_DAY_HIGH", "off") or "off").strip().lower() == "on"
 
 
-def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candles=None) -> dict:
+AVG50_SQL = ("select avg(v)::float8, count(*) from (select volume::float8 v from ohlcv_daily where symbol = %s and trade_date <= %s "
+             "and volume is not null order by trade_date desc limit 50) x")
+
+
+def backfill_avg50(conn, rows: list, avg50s: dict) -> list[str]:
+    """R-200 (owner, 29 Dec 2026: DIVISLAB stayed ARMED all morning above its buy-stop with pace_wait volume_unavailable): a base breakout armed before R-192
+    has no vol_avg50 on its row, so bb_pace_fill could never fill it. Work it out the way swing_family does at arming (mean daily volume of the 50 sessions up to
+    and including the setup day, from ohlcv_daily), store it on the row and use it. Fewer than 50 sessions, or a failed read, leaves it missing (never guessed)."""
+    done = []
+    for r in rows:
+        sym, setup, sd, av = r[0], r[1], r[2], r[5]
+        if setup != "SW_BASE_BREAKOUT" or av not in (None, ""):
+            continue
+        try:
+            with conn.cursor() as cur:
+                cur.execute(AVG50_SQL, (sym, sd))
+                va, n = cur.fetchone() or (None, 0)
+                if va is None or n < 50 or not fin(va) or va <= 0:
+                    continue
+                va = round(float(va), 1)
+                cur.execute("update surge_setup_v2_state set detail = coalesce(detail, '{}'::jsonb) || jsonb_build_object('vol_avg50', %s::float8, 'vol_avg50_backfill', %s::text) "
+                            "where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'", (va, "poll: 50 sessions to the setup day (R-200)", sym, setup, sd))
+            conn.commit()
+            avg50s[(sym, setup, sd)] = va
+            done.append(sym)
+            log.info("SURGE|SETUPV2|AVG50_BACKFILL %s %s %s vol_avg50 %s", sym, setup, sd, va)
+        except Exception:                                                              # noqa: BLE001
+            conn.rollback()
+            log.exception("SURGE|SETUPV2|AVG50_BACKFILL %s", sym)
+    return done
+
+
+def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candles=None, late: bool = False) -> dict:
     """ARMED rows of live_ui setups: LTP at or above entry -> FIRED (fill at the open when the day opened at or above entry, else at entry). Display only."""
     import surge_live as SL
     ensure(conn)
+    if late:                                                                           # R-202: after the bell only the 15-minute confirmations are read
+        live_setups = [x for x in live_setups if x in LTF_SETUPS]
     with conn.cursor() as cur:
         cur.execute("select s.symbol, s.setup, s.setup_date, s.entry, y.upstox_instrument_key, s.detail->>'vol_avg50' from surge_setup_v2_state s left join symbols y on y.symbol = s.symbol "
                     "where s.state = 'ARMED' and s.setup = any(%s) and s.setup_date < %s", (live_setups, now.astimezone(IST).date()))
         rows = cur.fetchall()
     avg50s = {(r[0], r[1], r[2]): r[5] for r in rows}
+    if _bb_volume_rule():
+        backfill_avg50(conn, rows, avg50s)
     rows = [r[:5] for r in rows]
     out = {"at": now.isoformat(), "armed": len(rows), "quotes": 0, "fired": []}
     keyed = [(r[0], r[4]) for r in rows if r[4]]
@@ -967,20 +1027,24 @@ def poll(conn, fetch_quotes, now: datetime, live_setups: list[str], fetch_candle
                         continue
                     fill, kind = pf, why
                 if setup in LTF_SETUPS and kind != "gap_open":                           # R-163 (audit R4): a completed 15-minute bar must close at or above the buy-stop
-                    c15 = None
+                    c15, bars, best, cds = None, 0, None, None
                     if fetch_candles is not None and _k:
                         try:
-                            c15 = last_closed_15m(fetch_candles(_k), now)
-                        except Exception:                                              # noqa: BLE001
-                            log.exception("SURGE|SETUPV2|LTF candles %s", sym)
-                    if dh and fetch_candles is not None and _k and (c15 is None or c15 < entry):   # R-173: any completed 15-minute close at or above it today, not only the last
-                        try:
-                            c15 = first_15m_close_at_or_above(fetch_candles(_k), now, entry) or c15
+                            cds = fetch_candles(_k)
+                            bars, best = best_15m_close(cds, now)
+                            c15 = (first_15m_close_at_or_above(cds, now, entry) if dh else None) or last_closed_15m(cds, now)   # R-173: the FIRST completed close at or above it today
                         except Exception:                                              # noqa: BLE001
                             log.exception("SURGE|SETUPV2|LTF candles %s", sym)
                     if c15 is None or c15 < entry:
+                        n_ = now.astimezone(IST)
+                        if bars == 0 and n_.time() >= dtime(9, 35):                    # R-202: missing bars are a fault, never "no close yet" (the 23-29 Dec bug was silent)
+                            why = "no_15m_bars"
+                            log.error("SURGE|SETUPV2|LTF_NO_BARS %s %s: %d candles returned, none is a completed 15-minute bar of today", sym, setup, len(cds or []))
+                        else:
+                            why = "no_bar_completed" if best is None else f"best_15m_close_{best:.2f}_below_{entry:.2f}"
                         cur.execute("update surge_setup_v2_state set ltf_pending = true, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'", (sym, setup, sd))
                         out["ltf_pending"].append(sym)
+                        out.setdefault("ltf_wait", {})[sym] = why
                         continue
                     if c15 > entry * CHASE_MAX:
                         cur.execute("update surge_setup_v2_state set state = 'EXPIRED', reason = %s, updated_at = now() where symbol = %s and setup = %s and setup_date = %s and state = 'ARMED'",

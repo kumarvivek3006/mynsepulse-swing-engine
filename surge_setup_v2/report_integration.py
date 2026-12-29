@@ -94,13 +94,20 @@ def fund_job() -> dict:
         conn.close()
 
 
+def intraday_15m(cl, key: str) -> list:
+    """R-202 (owner 29 Dec 2026, ENGINERSIN over its buy-stop but never fired): today's 15-minute candles, newest first. From R-163 to here the poll was given
+    UpstoxClient.intraday_today, which is ONE daily bar, so no 15-minute confirmation could ever pass and every smart-money setup waited for the daily close."""
+    return ((cl._get(f"/v3/historical-candle/intraday/{key}/minutes/15") or {}).get("data") or {}).get("candles") or []
+
+
 def poll_job() -> dict:
     from . import watchlist_flow as WF
     live = [n for n, m in modes().items() if m in ("live_ui", "retired", "watch_only")]   # R-184 / R-191: a retired or watch-only setup's armed rows still fill / expire
     now = datetime.now(WF.IST)
     if not live:
         return {"skipped": "no live_ui setup"}
-    if not WF.in_window(now):
+    late = WF.in_late_window(now)                                                       # R-202: 15:30-16:00, only the 15-minute confirmations of today's completed bars
+    if not (WF.in_window(now) or late):
         return {"skipped": "outside_market_hours"}
     if not _poll_lock.acquire(blocking=False):
         return {"skipped": "already running"}
@@ -120,7 +127,7 @@ def poll_job() -> dict:
                 raise RuntimeError("token_invalid")
             cl = UpstoxClient(store=store)
             from . import unified as U
-            return WF.poll(conn, cl.quotes, now, live, fetch_candles=cl.intraday_today if U.on() else None)
+            return WF.poll(conn, cl.quotes, now, live, fetch_candles=(lambda k: intraday_15m(cl, k)) if U.on() else None, late=late)
         finally:
             conn.close()
             GENERATION[0] += 1
